@@ -33,19 +33,58 @@ def _env_int(name: str, default: int) -> int:
 class Config:
     """Runtime configuration for the trading engine."""
 
-    broker: str = "paper"  # paper | kiwoom | ibkr
+    broker: str = "paper"  # paper | kis | tossinvest | kiwoom | ibkr
     symbols: List[str] = field(default_factory=list)
     interval: str = "1d"
     lookback: int = 60
     bars_limit: int = 60
     max_order_value: Optional[float] = None  # optional notional cap per order
 
-    initial_cash: float = 100_000.0
-    max_position_pct: float = 0.20  # per-symbol exposure as % of equity
+    initial_cash: float = 10_000_000.0  # default 10M KRW for KRX paper trading
+    max_position_pct: float = 0.25  # per-symbol exposure as % of equity
     max_positions: int = 5
-    stop_loss_pct: float = 0.05  # 5% below avg cost triggers a full sell
+    take_profit_pct: float = 0.05  # +5% triggers intraday take-profit sell
+    stop_loss_pct: float = 0.03  # -3% triggers intraday stop-loss sell
 
     dry_run: bool = True  # when True, signals are logged but no orders placed
+
+    # --- Surge Screener & Day-Trading Schedule (KST) ---
+    timezone: str = "Asia/Seoul"
+    scan_times: List[str] = field(default_factory=lambda: ["08:00", "09:00"])
+    liquidation_time: str = "15:15"  # liquidate day-traded positions before 15:20 close
+    top_n: int = 10
+    max_buy_count: int = 3  # max surging stocks to auto-buy after 09:00 scan
+    min_volume: int = 100_000  # minimum daily volume filter
+    min_return_pct: float = 2.0  # minimum intraday return % filter
+    min_price: float = 1_000.0  # exclude sub-1,000 KRW penny stocks
+    exclude_etf_spac: bool = True
+    require_both_scans: bool = False  # if True, only buy stocks present in BOTH 08:00 & 09:00
+    enable_technical_analysis: bool = True  # analyze daily chart (정배열/신고가/거래량급증/RSI/MACD)
+    require_technical_signal: bool = False  # if True, strict filter requiring 정배열/골든크로스/신고가
+    technical_weight: float = 0.40  # weight of chart technical score in final ranking (0.0~1.0)
+    tech_pool_size: int = 25  # top N volume/return candidates to run daily chart analysis on
+    monitor_interval_seconds: int = 30
+    daytrade_liquidate_all: bool = False  # False = only liquidate symbols bought today
+    scan_store_path: str = ""  # optional JSON path to persist daily 08:00/09:00 scans
+
+    # --- Korea Investment & Securities (한국투자증권 KIS) ---
+    kis_app_key: str = ""
+    kis_app_secret: str = ""
+    kis_account_no: str = ""
+    kis_account_prdt_cd: str = "01"
+    kis_is_mock: bool = True
+    kis_token_cache_path: str = ".kis_token_cache.json"
+
+    # --- Telegram Notifier / Manual Command Bot ---
+    telegram_bot_token: str = ""
+    telegram_chat_id: str = ""
+    telegram_allowed_chat_ids: List[str] = field(default_factory=list)
+
+    # --- Toss Invest (Korean market) ---
+    toss_client_id: str = ""
+    toss_client_secret: str = ""
+    toss_base_url: str = ""
+    toss_market: str = "KR"
 
     # --- Kiwoom (Korean market) ---
     kiwoom_account_id: str = ""
@@ -66,6 +105,11 @@ class Config:
         symbols_raw = os.getenv("SYMBOLS", "")
         symbols = [s.strip() for s in symbols_raw.split(",") if s.strip()]
 
+        scan_times_raw = os.getenv("SCAN_TIMES", "08:00,09:00")
+        scan_times = [t.strip() for t in scan_times_raw.split(",") if t.strip()]
+        if not scan_times:
+            scan_times = ["08:00", "09:00"]
+
         interval = os.getenv("INTERVAL", "1d")
         if interval in {"intraday", "minute", "60m", "60", "1h"}:
             interval = "60m"
@@ -81,11 +125,46 @@ class Config:
                 if (v := os.getenv("MAX_ORDER_VALUE", "").strip())
                 else None
             ),
-            initial_cash=_env_float("INITIAL_CASH", 100_000.0),
-            max_position_pct=_env_float("MAX_POSITION_PCT", 0.20),
+            initial_cash=_env_float("INITIAL_CASH", 10_000_000.0),
+            max_position_pct=_env_float("MAX_POSITION_PCT", 0.25),
             max_positions=_env_int("MAX_POSITIONS", 5),
-            stop_loss_pct=_env_float("STOP_LOSS_PCT", 0.05),
+            take_profit_pct=_env_float("TAKE_PROFIT_PCT", 0.05),
+            stop_loss_pct=_env_float("STOP_LOSS_PCT", 0.03),
             dry_run=_env_bool("DRY_RUN", True),
+            timezone=os.getenv("TIMEZONE", "Asia/Seoul").strip() or "Asia/Seoul",
+            scan_times=scan_times,
+            liquidation_time=os.getenv("LIQUIDATION_TIME", "15:15").strip() or "15:15",
+            top_n=_env_int("TOP_N", 10),
+            max_buy_count=_env_int("MAX_BUY_COUNT", 3),
+            min_volume=_env_int("MIN_VOLUME", 100_000),
+            min_return_pct=_env_float("MIN_RETURN_PCT", 2.0),
+            min_price=_env_float("MIN_PRICE", 1_000.0),
+            exclude_etf_spac=_env_bool("EXCLUDE_ETF_SPAC", True),
+            require_both_scans=_env_bool("REQUIRE_BOTH_SCANS", False),
+            enable_technical_analysis=_env_bool("ENABLE_TECHNICAL_ANALYSIS", True),
+            require_technical_signal=_env_bool("REQUIRE_TECHNICAL_SIGNAL", False),
+            technical_weight=_env_float("TECHNICAL_WEIGHT", 0.40),
+            tech_pool_size=_env_int("TECH_POOL_SIZE", 25),
+            monitor_interval_seconds=_env_int("MONITOR_INTERVAL_SECONDS", 30),
+            daytrade_liquidate_all=_env_bool("DAYTRADE_LIQUIDATE_ALL", False),
+            scan_store_path=os.getenv("SCAN_STORE_PATH", "").strip(),
+            kis_app_key=os.getenv("KIS_APP_KEY", "").strip(),
+            kis_app_secret=os.getenv("KIS_APP_SECRET", "").strip(),
+            kis_account_no=os.getenv("KIS_ACCOUNT_NO", "").strip(),
+            kis_account_prdt_cd=os.getenv("KIS_ACCOUNT_PRDT_CD", "01").strip() or "01",
+            kis_is_mock=_env_bool("KIS_IS_MOCK", True),
+            kis_token_cache_path=os.getenv("KIS_TOKEN_CACHE_PATH", ".kis_token_cache.json").strip(),
+            telegram_bot_token=os.getenv("TELEGRAM_BOT_TOKEN", "").strip(),
+            telegram_chat_id=os.getenv("TELEGRAM_CHAT_ID", "").strip(),
+            telegram_allowed_chat_ids=[
+                c.strip()
+                for c in os.getenv("TELEGRAM_ALLOWED_CHAT_IDS", os.getenv("TELEGRAM_CHAT_ID", "")).split(",")
+                if c.strip()
+            ],
+            toss_client_id=os.getenv("TOSSEST_CLIENT_ID", "").strip(),
+            toss_client_secret=os.getenv("TOSSEST_CLIENT_SECRET", "").strip(),
+            toss_base_url=os.getenv("TOSSEST_BASE_URL", "").strip(),
+            toss_market=os.getenv("TOSSEST_MARKET", "KR").strip().upper() or "KR",
             kiwoom_account_id=os.getenv("KIWOOM_ACCOUNT_ID", ""),
             kiwoom_account_pw=os.getenv("KIWOOM_ACCOUNT_PW", ""),
             kiwoom_trade_id=os.getenv("KIWOOM_TRADE_ID", ""),

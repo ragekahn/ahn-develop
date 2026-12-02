@@ -54,9 +54,49 @@ class RiskManager:
             order.quantity = position_qty  # sell all we do hold
             notional = price * order.quantity
 
+        # --- BUY guard: max open positions ------------------------------
+        if order.side is Side.BUY and position_qty == 0:
+            open_positions = sum(
+                1 for p in positions.values() if int(getattr(p, "quantity", 0)) > 0
+            )
+            if self.config.max_positions > 0 and open_positions >= self.config.max_positions:
+                return RiskDecision(
+                    False,
+                    reason=(
+                        f"max_positions={self.config.max_positions} reached "
+                        f"(holding {open_positions})"
+                    ),
+                )
+
+        # --- BUY guard: max per-symbol exposure (% of equity) -----------
+        if (
+            order.side is Side.BUY
+            and self.config.max_position_pct > 0
+            and account.equity > 0
+        ):
+            max_symbol_value = account.equity * self.config.max_position_pct
+            current_value = position_qty * price
+            remaining_room = max_symbol_value - current_value
+            if remaining_room < price:
+                return RiskDecision(
+                    False,
+                    reason=(
+                        f"max_position_pct={self.config.max_position_pct:.0%} "
+                        f"reached for {symbol}"
+                    ),
+                )
+            if notional > remaining_room:
+                scaled = int(remaining_room // price)
+                self.log.info(
+                    "Capping %s BUY size %s -> %s (max_position_pct)",
+                    symbol, order.quantity, scaled,
+                )
+                order.quantity = scaled
+                notional = price * scaled
+
         # --- BUY guard: max order notional -------------------------------
         max_notional = self.config.max_order_value
-        if max_notional and notional > max_notional:
+        if order.side is Side.BUY and max_notional and notional > max_notional:
             scaled = int(max_notional // price)
             if scaled <= 0:
                 return RiskDecision(
@@ -82,6 +122,23 @@ class RiskManager:
             order.quantity = affordable
 
         return RiskDecision(True, order=order)
+
+    def calculate_buy_quantity(
+        self,
+        price: float,
+        account: AccountState,
+        slots: int = 1,
+    ) -> int:
+        """Compute share count for a new BUY order respecting budget & caps."""
+        if price <= 0 or account.cash <= 0:
+            return 0
+        slots = max(1, int(slots))
+        budget = account.cash / slots
+        if self.config.max_position_pct > 0 and account.equity > 0:
+            budget = min(budget, account.equity * self.config.max_position_pct)
+        if self.config.max_order_value:
+            budget = min(budget, self.config.max_order_value)
+        return max(0, int(budget // price))
 
     @staticmethod
     def _last_close(account: AccountState, order: Order) -> Optional[float]:

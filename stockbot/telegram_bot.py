@@ -1,0 +1,307 @@
+"""Telegram push notifier & interactive manual-command bot for stockbot.
+
+Designed to work cleanly in TWO modes:
+  1. **Hermes Agent Co-existence Mode (Recommended)**:
+     * ``TelegramNotifier`` sends push alerts via ``sendMessage`` (08:00/09:00
+       TOP 10 scan results, morning auto-buys, +5% TP / -3% SL exits, 15:15
+       liquidation). Because it never calls ``getUpdates``, it co-exists cleanly
+       with **Hermes Agent's** Telegram gateway using the same Bot Token!
+     * Hermes Agent handles natural-language manual commands by calling
+       stockbot's local REST API (``http://127.0.0.1:8501/api/...``) via the
+       provided ``hermes/stockbot/SKILL.md``.
+  2. **Standalone Telegram Bot Mode** (when not using Hermes Gateway):
+     * ``TelegramCommandBot`` polls ``getUpdates`` in a background thread and
+       executes manual commands (``/holdings``, ``/scan``, ``/status``,
+       ``/buy``, ``/sell``, ``/liquidate``, ``/mode``) strictly for whitelisted
+       ``TELEGRAM_ALLOWED_CHAT_IDS``.
+"""
+from __future__ import annotations
+
+import json
+import threading
+import urllib.error
+import urllib.request
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Optional, Set
+
+from .logger import get_logger
+from .models import DayTradeRecord, ScanSnapshot
+
+if TYPE_CHECKING:
+    from .daytrader import DayTrader
+
+_log = get_logger()
+
+
+def _telegram_api_call(
+    token: str,
+    method: str,
+    payload: Optional[Dict[str, Any]] = None,
+    timeout: float = 20.0,
+) -> Dict[str, Any]:
+    url = f"https://api.telegram.org/bot{token}/{method}"
+    data = json.dumps(payload or {}).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers={"Content-Type": "application/json; charset=utf-8"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:  # pragma: no cover - network
+        detail = exc.read().decode("utf-8", "replace") if exc.fp else ""
+        raise RuntimeError(f"Telegram {method} HTTP {exc.code}: {detail}") from None
+    except urllib.error.URLError as exc:  # pragma: no cover - network
+        raise RuntimeError(f"Telegram {method} network error: {exc.reason}") from None
+    return json.loads(raw) if raw else {}
+
+
+class TelegramNotifier:
+    """Push-only Telegram notifier (safe to run alongside Hermes Gateway)."""
+
+    def __init__(
+        self,
+        bot_token: str = "",
+        chat_id: str = "",
+        api_call: Optional[Callable[..., Dict[str, Any]]] = None,
+    ) -> None:
+        self.bot_token = (bot_token or "").strip()
+        self.chat_id = str(chat_id or "").strip()
+        self._api_call = api_call or _telegram_api_call
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.bot_token and self.chat_id)
+
+    def send(self, text: str, chat_id: Optional[str] = None) -> bool:
+        target = str(chat_id or self.chat_id).strip()
+        if not self.bot_token or not target:
+            return False
+        # Telegram single-message limit is 4096 chars
+        msg = text if len(text) <= 4000 else text[:3990] + "\n…(생략)"
+        try:
+            self._api_call(
+                self.bot_token,
+                "sendMessage",
+                {"chat_id": target, "text": msg, "disable_web_page_preview": True},
+                timeout=15.0,
+            )
+            return True
+        except Exception as exc:
+            _log.warning("Telegram send failed: %s", exc)
+            return False
+
+    # -- domain formatters -----------------------------------------------
+    def notify_scan(self, snapshot: ScanSnapshot) -> bool:
+        if not self.enabled:
+            return False
+        lines = [
+            f"📊 [급등주 TOP {len(snapshot.stocks)}] ({snapshot.label} | {snapshot.scanned_at.strftime('%H:%M KST')})",
+            "",
+        ]
+        for idx, s in enumerate(snapshot.stocks[:10], start=1):
+            sigs = ", ".join(s.tech_signals[:2]) if s.tech_signals else ""
+            sig_str = f" | {sigs}" if sigs else ""
+            lines.append(
+                f"{idx}. {s.name}({s.symbol}) {s.price:,.0f}원 ({s.change_pct:+.2f}%, {s.volume:,d}주){sig_str}"
+            )
+        if not snapshot.stocks:
+            lines.append("조건을 충족하는 급등 종목이 없습니다.")
+        return self.send("\n".join(lines))
+
+    def notify_trades(self, title: str, records: Iterable[DayTradeRecord]) -> bool:
+        items = list(records)
+        if not self.enabled or not items:
+            return False
+        lines = [f"🔔 [{title}]"]
+        for r in items:
+            side_kor = "매수" if r.side.value == "buy" else "매도"
+            pnl_str = ""
+            if r.pnl is not None and r.return_pct is not None:
+                pnl_str = f" | 손익 {r.pnl:+,.0f}원 ({r.return_pct:+.2f}%)"
+            lines.append(
+                f"- {side_kor} {r.name or r.symbol}({r.symbol}) "
+                f"{r.quantity}주 @ {r.price:,.0f}원 [{r.status.value}]{pnl_str}\n  사유: {r.reason}"
+            )
+        return self.send("\n".join(lines))
+
+
+class TelegramCommandBot:
+    """Standalone long-polling Telegram bot for manual commands (when not using Hermes)."""
+
+    def __init__(
+        self,
+        daytrader: "DayTrader",
+        bot_token: str,
+        allowed_chat_ids: Iterable[str],
+        api_call: Optional[Callable[..., Dict[str, Any]]] = None,
+    ) -> None:
+        self.daytrader = daytrader
+        self.bot_token = (bot_token or "").strip()
+        self.allowed_chat_ids: Set[str] = {str(c).strip() for c in allowed_chat_ids if str(c).strip()}
+        self._api_call = api_call or _telegram_api_call
+        self._notifier = TelegramNotifier(self.bot_token, "", api_call=self._api_call)
+        self._offset: int = 0
+        self._stop_event = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
+    @property
+    def is_running(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    def start(self) -> bool:
+        if not self.bot_token or self.is_running:
+            return False
+        self._stop_event.clear()
+        self._thread = threading.Thread(
+            target=self._poll_loop, name="stockbot-telegram", daemon=True
+        )
+        self._thread.start()
+        _log.info("TelegramCommandBot started (allowed_chats=%d)", len(self.allowed_chat_ids))
+        return True
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        if self._thread is not None:
+            self._thread.join(timeout=3.0)
+            self._thread = None
+
+    def _poll_loop(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                resp = self._api_call(
+                    self.bot_token,
+                    "getUpdates",
+                    {"offset": self._offset, "timeout": 15, "allowed_updates": ["message"]},
+                    timeout=25.0,
+                )
+                for upd in resp.get("result", []) or []:
+                    upd_id = int(upd.get("update_id", 0))
+                    if upd_id >= self._offset:
+                        self._offset = upd_id + 1
+                    msg = upd.get("message") or {}
+                    chat_id = str((msg.get("chat") or {}).get("id") or "").strip()
+                    text = str(msg.get("text") or "").strip()
+                    if not chat_id or not text:
+                        continue
+                    reply = self.handle_command(chat_id, text)
+                    if reply:
+                        self._notifier.send(reply, chat_id=chat_id)
+            except Exception as exc:
+                _log.warning("Telegram poll error: %s", exc)
+                self._stop_event.wait(3.0)
+
+    def handle_command(self, chat_id: str, text: str) -> str:
+        """Process a single incoming Telegram message and return the reply text."""
+        if self.allowed_chat_ids and str(chat_id).strip() not in self.allowed_chat_ids:
+            return "⛔ 허용되지 않은 사용자입니다. (.env TELEGRAM_ALLOWED_CHAT_IDS 확인)"
+
+        parts = text.strip().split()
+        if not parts:
+            return ""
+        cmd = parts[0].lower().split("@")[0]
+        args = parts[1:]
+
+        if cmd in ("/start", "/help"):
+            return (
+                "🤖 stockbot 텔레그램 수동 명령어\n"
+                "/status — 현재 상태 · 모드 · 스케줄러\n"
+                "/holdings — 내 보유종목 (당일/장기 구분)\n"
+                "/scan [08:00|09:00] — 급등주 TOP 10 + 차트 신호\n"
+                "/buy <종목코드> [수량] — 수동 매수\n"
+                "/sell <종목코드> [수량] — 수동 매도\n"
+                "/monitor — 익절(+5%)/손절(-3%) 즉시 점검\n"
+                "/liquidate — 당일 매수 종목 전량 청산\n"
+                "/mode dry|live — 모의(DRY_RUN) / 실주문 전환"
+            )
+
+        if cmd == "/status":
+            st = self.daytrader.status_dict()
+            td = st["today"]
+            return (
+                f"📌 stockbot 상태\n"
+                f"- 브로커: {st['broker']}\n"
+                f"- 주문모드: {'DRY_RUN (모의)' if st['dry_run'] else 'LIVE (실주문)'}\n"
+                f"- 스케줄러: {'실행 중' if st['scheduler_running'] else '중지'}\n"
+                f"- 당일매매 종목: {len(td['day_symbols'])}개 | 장기보유: {td['long_term_count']}개\n"
+                f"- 진행: 8시({'✓' if td['first_scan_done'] else '·'}) 9시({'✓' if td['second_scan_done'] else '·'}) "
+                f"매수({'✓' if td['morning_buy_done'] else '·'}) 청산({'✓' if td['liquidated'] else '·'})\n"
+                f"- 최근 이벤트: {st['last_event']}"
+            )
+
+        if cmd == "/holdings":
+            summary = self.daytrader.get_holdings()
+            lines = [
+                f"💼 보유종목 현황 ({len(summary.holdings)}종목)",
+                f"예수금: {summary.cash:,.0f} {summary.currency} | 국내평가: {summary.total_market_value:,.0f}원",
+            ]
+            if summary.usd_market_value > 0:
+                lines.append(f"해외(USD) 평가: ${summary.usd_market_value:,.2f}")
+            lines.append("")
+            for h in summary.holdings[:20]:
+                tag = "[당일]" if h.category == "daytrade" else "[장기]"
+                p_str = f"{h.current_price:,.0f}원" if h.currency == "KRW" else f"${h.current_price:,.2f}"
+                lines.append(
+                    f"{tag} {h.name or h.symbol}({h.symbol}) {h.quantity}주 @ {p_str} ({h.return_pct:+.2f}%)"
+                )
+            if not summary.holdings:
+                lines.append("보유 중인 종목이 없습니다.")
+            return "\n".join(lines)
+
+        if cmd == "/scan":
+            label = args[0] if args else "manual"
+            snap = self.daytrader.run_scan(label=label)
+            lines = [f"📊 급등주 TOP {len(snap.stocks)} [{snap.label}]"]
+            for idx, s in enumerate(snap.stocks[:10], start=1):
+                sigs = ", ".join(s.tech_signals[:2]) if s.tech_signals else ""
+                lines.append(
+                    f"{idx}. {s.name}({s.symbol}) {s.price:,.0f}원 ({s.change_pct:+.2f}%) {sigs}"
+                )
+            return "\n".join(lines)
+
+        if cmd == "/buy":
+            if not args:
+                return "사용법: /buy <종목코드> [수량]  (예: /buy 005930 5)"
+            sym = args[0].upper()
+            qty = int(args[1]) if len(args) >= 2 and args[1].isdigit() else None
+            rec = self.daytrader.buy_symbol(sym, quantity=qty, reason="TELEGRAM_BUY")
+            return (
+                f"🟢 매수 결과: {rec.name or rec.symbol}({rec.symbol}) "
+                f"{rec.quantity}주 @ {rec.price:,.0f}원 [{rec.status.value}]\n사유: {rec.reason}"
+            )
+
+        if cmd == "/sell":
+            if not args:
+                return "사용법: /sell <종목코드> [수량]  (예: /sell 005930)"
+            sym = args[0].upper()
+            qty = int(args[1]) if len(args) >= 2 and args[1].isdigit() else None
+            rec = self.daytrader.sell_symbol(sym, quantity=qty, reason="TELEGRAM_SELL")
+            return (
+                f"🔵 매도 결과: {rec.name or rec.symbol}({rec.symbol}) "
+                f"{rec.quantity}주 @ {rec.price:,.0f}원 [{rec.status.value}]\n사유: {rec.reason}"
+            )
+
+        if cmd == "/monitor":
+            recs = self.daytrader.monitor_positions()
+            if not recs:
+                return "✅ 익절(+5%)/손절(-3%) 도달한 당일매매 종목이 없습니다."
+            return "\n".join(
+                f"- 매도 {r.name or r.symbol}({r.symbol}) {r.quantity}주 [{r.status.value}] {r.reason}"
+                for r in recs
+            )
+
+        if cmd == "/liquidate":
+            recs = self.daytrader.liquidate_day_positions()
+            if not recs:
+                return "✅ 청산할 당일매매 종목이 없습니다. (장기보유 종목은 보호됨)"
+            return f"🧹 당일매매 종목 {len(recs)}건 청산 완료 (장기보유 종목은 보호됨)"
+
+        if cmd == "/mode":
+            if not args or args[0].lower() not in ("dry", "live"):
+                return "사용법: /mode dry 또는 /mode live"
+            is_dry = args[0].lower() == "dry"
+            self.daytrader.config.dry_run = is_dry
+            return f"⚙️ 주문 모드 변경됨: {'DRY_RUN (모의)' if is_dry else 'LIVE (실주문)'}"
+
+        return "알 수 없는 명령어입니다. /help 를 입력해 주세요."

@@ -19,16 +19,21 @@ class PaperBroker(Broker):
         self,
         initial_cash: float,
         price_source: Optional[Callable[[str], Optional[float]]] = None,
+        currency: str = "KRW",
     ) -> None:
         self._cash = float(initial_cash)
         self._positions: Dict[str, Position] = {}
         self._price_source = price_source
+        self._currency = currency
         self._order_seq = 0
 
     # -- helpers ---------------------------------------------------------
     def _reference_price(self, order: Order) -> Optional[float]:
         if order.limit_price is not None:
             return order.limit_price
+        ref_attr = getattr(order, "_reference_price", None)
+        if ref_attr is not None and float(ref_attr) > 0:
+            return float(ref_attr)
         if self._price_source is not None:
             price = self._price_source(order.symbol)
             if price is not None:
@@ -43,10 +48,25 @@ class PaperBroker(Broker):
             for p in self._positions.values()
         )
         equity = self._cash + positions_value
-        return AccountState(cash=self._cash, equity=equity)
+        return AccountState(cash=self._cash, equity=equity, currency=self._currency)
 
     def get_positions(self) -> Dict[str, Position]:
-        return dict(self._positions)
+        result: Dict[str, Position] = {}
+        for sym, pos in self._positions.items():
+            cur = self._reference_price_for_symbol(sym)
+            result[sym] = Position(
+                symbol=pos.symbol,
+                quantity=pos.quantity,
+                avg_price=pos.avg_price,
+                name=pos.name,
+                current_price=cur if cur > 0 else pos.avg_price,
+                market=pos.market,
+            )
+        return result
+
+    def set_symbol_name(self, symbol: str, name: str) -> None:
+        if symbol in self._positions and name:
+            self._positions[symbol].name = name
 
     def place_order(self, order: Order) -> Order:
         self._order_seq += 1

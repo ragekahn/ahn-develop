@@ -9,10 +9,11 @@ clear error, and the engine logs & skips that symbol.
 """
 from __future__ import annotations
 
+import ast
 import json
 import urllib.parse
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import List, Optional
 
 from ..logger import get_logger
@@ -33,46 +34,108 @@ def _http_get_json(url: str, timeout: float = 15.0) -> object:
 
 
 class NaverDataProvider(DataProvider):
-    """Korean market data via Naver Finance (``api.finance.naver.com``)."""
+    """Korean market data via Naver Finance (``api.stock.naver.com`` / ``m.stock.naver.com``)."""
 
     BASE_URL = "https://api.finance.naver.com/siseJson.naver"
+    CHART_URL = "https://api.stock.naver.com/chart/domestic/item/{symbol}/day"
+    BASIC_URL = "https://m.stock.naver.com/api/stock/{symbol}/basic"
 
     def __init__(self) -> None:
         self.log = get_logger()
+
+    def get_price(self, symbol: str) -> Optional[float]:
+        """Fetch the latest real-time/intraday spot price for a KRX symbol."""
+        url = self.BASIC_URL.format(symbol=urllib.parse.quote(symbol.strip()))
+        try:
+            data = _http_get_json(url, timeout=10.0)
+            if isinstance(data, dict):
+                for key in ("closePrice", "currentPrice", "nowPrice"):
+                    raw = data.get(key)
+                    if raw not in (None, ""):
+                        return float(str(raw).replace(",", ""))
+        except Exception as exc:  # pragma: no cover - network
+            self.log.debug("Naver spot price failed for %s: %s", symbol, exc)
+        try:
+            bars = self.get_bars(symbol, "1d", 1)
+            return bars[-1].close if bars else None
+        except Exception:
+            return None
 
     def get_bars(
         self, symbol: str, interval: str = "1d", limit: int = 60
     ) -> List[Bar]:
         if interval not in {"1d", "day"}:
-            # Naver intraday endpoint differs; fall back to daily for MVP.
             self.log.warning(
                 "NaverDataProvider only supports daily bars for MVP, "
                 "ignoring interval=%s", interval
             )
+
+        # Primary: modern UTF-8 JSON endpoint (api.stock.naver.com)
+        end_dt = datetime.now(timezone.utc) + timedelta(days=1)
+        start_dt = end_dt - timedelta(days=max(limit * 2, 30))
+        chart_params = {
+            "startDateTime": start_dt.strftime("%Y%m%d0000"),
+            "endDateTime": end_dt.strftime("%Y%m%d2359"),
+        }
+        chart_url = (
+            self.CHART_URL.format(symbol=urllib.parse.quote(symbol.strip()))
+            + "?"
+            + urllib.parse.urlencode(chart_params)
+        )
+        try:
+            data = _http_get_json(chart_url)
+            if isinstance(data, list) and data:
+                bars: List[Bar] = []
+                for row in data[-limit:]:
+                    if not isinstance(row, dict):
+                        continue
+                    date_str = str(row.get("localDate") or "").strip()
+                    if len(date_str) != 8:
+                        continue
+                    ts = datetime.strptime(date_str, "%Y%m%d").replace(tzinfo=timezone.utc)
+                    bars.append(
+                        Bar(
+                            symbol=symbol,
+                            timestamp=ts,
+                            open=float(row["openPrice"]),
+                            high=float(row["highPrice"]),
+                            low=float(row["lowPrice"]),
+                            close=float(row["closePrice"]),
+                            volume=float(row.get("accumulatedTradingVolume", 0) or 0),
+                        )
+                    )
+                if bars:
+                    return bars
+        except Exception as exc:
+            self.log.debug("Naver JSON chart failed for %s, trying legacy endpoint: %s", symbol, exc)
+
+        # Fallback: legacy siseJson.naver (CP949 JS-literal array-of-arrays)
         params = {
             "symbol": symbol,
             "requestType": "1",
+            "startTime": start_dt.strftime("%Y%m%d"),
+            "endTime": end_dt.strftime("%Y%m%d"),
             "timeframe": "day",
-            "isFirst": "y",
         }
         url = f"{self.BASE_URL}?{urllib.parse.urlencode(params)}"
-        data = _http_get_json(url)
-        rows = data if isinstance(data, list) else data.get("result", [])
-        rows = rows[-limit:]
-        bars: List[Bar] = []
-        for row in rows:
-            ts = datetime.strptime(
-                str(row["time"]), "%Y-%m-%d %H:%M:%S"
-            ).replace(tzinfo=timezone.utc)
+        req = urllib.request.Request(url, headers={"User-Agent": _USER_AGENT})
+        with urllib.request.urlopen(req, timeout=15.0) as resp:
+            raw = resp.read().decode("cp949", errors="replace").strip()
+        rows = ast.literal_eval(raw)
+        bars = []
+        for row in rows[1:][-limit:]:
+            if not isinstance(row, (list, tuple)) or len(row) < 6:
+                continue
+            ts = datetime.strptime(str(row[0]).strip(), "%Y%m%d").replace(tzinfo=timezone.utc)
             bars.append(
                 Bar(
                     symbol=symbol,
                     timestamp=ts,
-                    open=float(row["open"]),
-                    high=float(row["high"]),
-                    low=float(row["low"]),
-                    close=float(row["close"]),
-                    volume=float(row["volume"]),
+                    open=float(row[1]),
+                    high=float(row[2]),
+                    low=float(row[3]),
+                    close=float(row[4]),
+                    volume=float(row[5]),
                 )
             )
         return bars
@@ -137,6 +200,15 @@ class MultiMarketDataProvider(DataProvider):
         if self._us is None:
             self._us = YFinanceDataProvider()
         return self._us
+
+    def get_price(self, symbol: str) -> Optional[float]:
+        if is_korean_symbol(symbol):
+            return self._kr_provider().get_price(symbol)
+        try:
+            bars = self._us_provider().get_bars(symbol, "1d", 1)
+            return bars[-1].close if bars else None
+        except Exception:
+            return None
 
     def get_bars(
         self, symbol: str, interval: str = "1d", limit: int = 60

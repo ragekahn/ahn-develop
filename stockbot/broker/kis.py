@@ -1,0 +1,447 @@
+"""Korea Investment & Securities (한국투자증권 KIS) OpenAPI Broker.
+
+Supports both live (``https://openapi.koreainvestment.com:9443``) and official
+mock/paper (``https://openapivts.koreainvestment.com:29443``) servers using
+only Python's standard library (works identically on macOS, Linux, Windows).
+
+Key production safeguards built in:
+  * **24h local file token caching** so restarts never hit KIS's strict
+    re-issuance cooldown (6h / 1-per-minute).
+  * **Thread-safe TPS throttling** (~1.05s interval on mock / ~0.08s on live)
+    plus automatic exponential backoff on ``EGW00201`` / HTTP 429 errors.
+  * **Official domestic stock TR IDs**:
+      - Balance / Holdings : ``TTTC8434R`` (live) / ``VTTC8434R`` (mock)
+      - Cash Buy           : ``TTTC0012U`` (live) / ``VTTC0012U`` (mock)
+      - Cash Sell          : ``TTTC0011U`` (live) / ``VTTC0011U`` (mock)
+      - Cancel Order       : ``TTTC0013U`` (live) / ``VTTC0013U`` (mock)
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from typing import Any, Callable, Dict, Optional
+
+from ..logger import get_logger
+from ..models import (
+    AccountState,
+    Order,
+    OrderStatus,
+    OrderType,
+    Position,
+    Side,
+)
+from .base import Broker
+
+_USER_AGENT = "stockbot-kis/1.0"
+
+
+class KISAPIError(RuntimeError):
+    """Raised when the KIS OpenAPI returns a transport or protocol error."""
+
+
+def _to_float(value: Any, default: float = 0.0) -> float:
+    try:
+        if value in (None, ""):
+            return default
+        return float(str(value).replace(",", ""))
+    except (TypeError, ValueError):
+        return default
+
+
+def _to_int(value: Any, default: int = 0) -> int:
+    try:
+        if value in (None, ""):
+            return default
+        return int(float(str(value).replace(",", "")))
+    except (TypeError, ValueError):
+        return default
+
+
+def _split_account_no(account_no: str, default_prdt: str = "01") -> tuple[str, str]:
+    """Accept ``12345678-01`` or ``1234567801`` or ``12345678`` -> ``(cano, prdt)``."""
+    raw = (account_no or "").strip()
+    if "-" in raw:
+        left, right = raw.split("-", 1)
+        return left.strip(), (right.strip() or default_prdt)
+    digits = "".join(ch for ch in raw if ch.isdigit())
+    if len(digits) >= 10:
+        return digits[:8], digits[8:10]
+    return digits, default_prdt
+
+
+class KISBroker(Broker):
+    """Korea Investment & Securities (한국투자증권) REST API broker."""
+
+    LIVE_BASE_URL = "https://openapi.koreainvestment.com:9443"
+    MOCK_BASE_URL = "https://openapivts.koreainvestment.com:29443"
+
+    def __init__(
+        self,
+        app_key: str = "",
+        app_secret: str = "",
+        account_no: str = "",
+        account_prdt_cd: str = "01",
+        is_mock: bool = True,
+        token_cache_path: str = ".kis_token_cache.json",
+        timeout: float = 15.0,
+        max_retries: int = 3,
+        http_request_fn: Optional[Callable[..., Any]] = None,
+        sleep_fn: Optional[Callable[[float], None]] = None,
+    ) -> None:
+        self.log = get_logger()
+        self._app_key = (app_key or os.getenv("KIS_APP_KEY", "")).strip()
+        self._app_secret = (app_secret or os.getenv("KIS_APP_SECRET", "")).strip()
+        raw_acct = (account_no or os.getenv("KIS_ACCOUNT_NO", "")).strip()
+        raw_prdt = (account_prdt_cd or os.getenv("KIS_ACCOUNT_PRDT_CD", "01")).strip() or "01"
+        self._cano, self._prdt_cd = _split_account_no(raw_acct, raw_prdt)
+
+        self._is_mock = bool(is_mock)
+        self._base_url = self.MOCK_BASE_URL if self._is_mock else self.LIVE_BASE_URL
+        self._token_cache_path = (token_cache_path or "").strip()
+        self._timeout = float(timeout)
+        self._max_retries = max(1, int(max_retries))
+        self._http_request_fn = http_request_fn or self._default_http_request
+        self._sleep_fn = sleep_fn or time.sleep
+
+        # KIS TPS limits: mock = 1 req/s, live = ~18-20 req/s
+        self._min_interval = 1.05 if self._is_mock else 0.08
+        self._lock = threading.RLock()
+        self._last_request_ts = 0.0
+
+        self._access_token: Optional[str] = None
+        self._token_expires_at: float = 0.0
+        self._load_cached_token()
+
+    @property
+    def is_mock(self) -> bool:
+        return self._is_mock
+
+    @property
+    def base_url(self) -> str:
+        return self._base_url
+
+    # -- Token management (with local file cache) ------------------------
+    def _cache_key(self) -> str:
+        digest = hashlib.sha256(self._app_key.encode("utf-8")).hexdigest()[:12]
+        env_tag = "mock" if self._is_mock else "live"
+        return f"{env_tag}:{digest}"
+
+    def _load_cached_token(self) -> None:
+        if not self._token_cache_path or not self._app_key:
+            return
+        if not os.path.exists(self._token_cache_path):
+            return
+        try:
+            with open(self._token_cache_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            entry = data.get(self._cache_key()) if isinstance(data, dict) else None
+            if isinstance(entry, dict):
+                token = str(entry.get("access_token") or "")
+                exp = float(entry.get("expires_at") or 0.0)
+                if token and time.time() < exp - 300:
+                    self._access_token = token
+                    self._token_expires_at = exp
+                    self.log.debug("Loaded cached KIS access token (%s)", self._cache_key())
+        except Exception as exc:
+            self.log.debug("Could not load KIS token cache: %s", exc)
+
+    def _save_cached_token(self) -> None:
+        if not self._token_cache_path or not self._access_token:
+            return
+        try:
+            existing: Dict[str, Any] = {}
+            if os.path.exists(self._token_cache_path):
+                try:
+                    with open(self._token_cache_path, "r", encoding="utf-8") as f:
+                        loaded = json.load(f)
+                    if isinstance(loaded, dict):
+                        existing = loaded
+                except Exception:
+                    existing = {}
+            existing[self._cache_key()] = {
+                "access_token": self._access_token,
+                "expires_at": self._token_expires_at,
+                "updated_at": time.time(),
+            }
+            parent = os.path.dirname(self._token_cache_path)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            with open(self._token_cache_path, "w", encoding="utf-8") as f:
+                json.dump(existing, f, ensure_ascii=False, indent=2)
+        except Exception as exc:
+            self.log.warning("Could not persist KIS token cache: %s", exc)
+
+    def _ensure_credentials(self) -> None:
+        if not (self._app_key and self._app_secret and self._cano):
+            raise KISAPIError(
+                "KISBroker requires KIS_APP_KEY, KIS_APP_SECRET, and KIS_ACCOUNT_NO "
+                "(8-digit or 10-digit account number) in .env"
+            )
+
+    def ensure_token(self, force_refresh: bool = False) -> str:
+        with self._lock:
+            self._ensure_credentials()
+            if (
+                not force_refresh
+                and self._access_token
+                and time.time() < self._token_expires_at - 300
+            ):
+                return self._access_token
+
+            url = f"{self._base_url}/oauth2/tokenP"
+            body = {
+                "grant_type": "client_credentials",
+                "appkey": self._app_key,
+                "appsecret": self._app_secret,
+            }
+            self._throttle()
+            resp = self._http_request_fn(
+                "POST",
+                url,
+                headers={"Content-Type": "application/json; charset=UTF-8", "User-Agent": _USER_AGENT},
+                body=body,
+                timeout=self._timeout,
+            )
+            if not isinstance(resp, dict) or not resp.get("access_token"):
+                raise KISAPIError(f"Unexpected KIS /oauth2/tokenP response: {resp!r}")
+
+            self._access_token = str(resp["access_token"])
+            expires_in = _to_float(resp.get("expires_in"), 86400.0)
+            self._token_expires_at = time.time() + max(expires_in, 600.0)
+            self._save_cached_token()
+            self.log.info(
+                "Acquired KIS access token (%s, expires_in=%.0fs)",
+                "MOCK" if self._is_mock else "LIVE",
+                expires_in,
+            )
+            return self._access_token
+
+    # -- Rate-limited HTTP helper ----------------------------------------
+    def _throttle(self) -> None:
+        now = time.monotonic()
+        elapsed = now - self._last_request_ts
+        if elapsed < self._min_interval:
+            self._sleep_fn(self._min_interval - elapsed)
+        self._last_request_ts = time.monotonic()
+
+    def _tr(self, live_id: str, mock_id: str) -> str:
+        return mock_id if self._is_mock else live_id
+
+    def _api_call(
+        self,
+        method: str,
+        path: str,
+        tr_id: str,
+        params: Optional[Dict[str, str]] = None,
+        body: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        with self._lock:
+            token = self.ensure_token()
+            url = f"{self._base_url}{path}"
+            if params:
+                url = f"{url}?{urllib.parse.urlencode(params)}"
+
+            last_exc: Optional[Exception] = None
+            for attempt in range(self._max_retries):
+                headers = {
+                    "Content-Type": "application/json; charset=UTF-8",
+                    "authorization": f"Bearer {token}",
+                    "appkey": self._app_key,
+                    "appsecret": self._app_secret,
+                    "tr_id": tr_id,
+                    "custtype": "P",
+                    "User-Agent": _USER_AGENT,
+                }
+                self._throttle()
+                try:
+                    data = self._http_request_fn(
+                        method, url, headers=headers, body=body, timeout=self._timeout
+                    )
+                except KISAPIError as exc:
+                    msg = str(exc)
+                    last_exc = exc
+                    # Token expired -> refresh once and retry
+                    if ("HTTP 401" in msg or "EGW00123" in msg) and attempt == 0:
+                        self.log.warning("KIS token expired, refreshing and retrying")
+                        token = self.ensure_token(force_refresh=True)
+                        continue
+                    # TPS rate limit -> exponential backoff retry (do not retry permanent errors like EGW02007)
+                    if "EGW00201" in msg or "HTTP 429" in msg:
+                        wait = (0.5 * (2**attempt)) if not self._is_mock else (1.2 * (attempt + 1))
+                        self.log.warning("KIS rate limit (%s), retrying in %.1fs", tr_id, wait)
+                        self._sleep_fn(wait)
+                        continue
+                    raise
+
+                if isinstance(data, dict):
+                    msg_cd = str(data.get("msg_cd") or "")
+                    if msg_cd == "EGW00201":
+                        wait = (0.5 * (2**attempt)) if not self._is_mock else (1.2 * (attempt + 1))
+                        self.log.warning("KIS EGW00201 rate limit on %s, retrying in %.1fs", tr_id, wait)
+                        self._sleep_fn(wait)
+                        last_exc = KISAPIError(f"KIS {tr_id} rate limit: {data.get('msg1')}")
+                        continue
+                    if msg_cd == "EGW00123" and attempt == 0:
+                        token = self.ensure_token(force_refresh=True)
+                        continue
+                    return data
+                return {}
+
+            raise last_exc or KISAPIError(f"KIS request failed after retries: {tr_id}")
+
+    @staticmethod
+    def _default_http_request(
+        method: str,
+        url: str,
+        headers: Dict[str, str],
+        body: Optional[Dict[str, Any]] = None,
+        timeout: float = 15.0,
+    ) -> Any:
+        payload = json.dumps(body).encode("utf-8") if body is not None else None
+        req = urllib.request.Request(url, data=payload, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+        except urllib.error.HTTPError as exc:  # pragma: no cover - network
+            detail = exc.read().decode("utf-8", "replace") if exc.fp else ""
+            raise KISAPIError(f"{method} {url} -> HTTP {exc.code}: {detail}".strip()) from None
+        except urllib.error.URLError as exc:  # pragma: no cover - network
+            raise KISAPIError(f"{method} {url} -> {exc.reason}") from None
+        return json.loads(raw) if raw else {}
+
+    # -- Balance helper --------------------------------------------------
+    def _inquire_balance(self) -> Dict[str, Any]:
+        params = {
+            "CANO": self._cano,
+            "ACNT_PRDT_CD": self._prdt_cd,
+            "AFHR_FLPR_YN": "N",
+            "OFL_YN": "",
+            "INQR_DVSN": "02",
+            "UNPR_DVSN": "01",
+            "FUND_STTL_ICLD_YN": "N",
+            "FNCG_AMT_AUTO_RDPT_YN": "N",
+            "PRCS_DVSN": "00",
+            "CTX_AREA_FK100": "",
+            "CTX_AREA_NK100": "",
+        }
+        return self._api_call(
+            "GET",
+            "/uapi/domestic-stock/v1/trading/inquire-balance",
+            tr_id=self._tr("TTTC8434R", "VTTC8434R"),
+            params=params,
+        )
+
+    # -- Broker API ------------------------------------------------------
+    def get_account(self) -> AccountState:
+        """Return KRW cash & total equity via KIS ``inquire-balance``."""
+        data = self._inquire_balance()
+        out2 = data.get("output2") or []
+        summary = out2[0] if isinstance(out2, list) and out2 else (out2 if isinstance(out2, dict) else {})
+        # dnca_tot_amt = 예수금 총액, prvs_rcdl_excc_amt = 가수도정산금액 (D+2 실질 주문가능에 가까움)
+        cash = _to_float(
+            summary.get("prvs_rcdl_excc_amt") or summary.get("dnca_tot_amt")
+        )
+        if cash <= 0:
+            cash = _to_float(summary.get("dnca_tot_amt"))
+        equity = _to_float(summary.get("tot_evlu_amt"))
+        if equity <= 0:
+            evlu_sum = _to_float(summary.get("scts_evlu_amt"))
+            equity = cash + evlu_sum
+        return AccountState(cash=cash, equity=equity, currency="KRW")
+
+    def get_positions(self) -> Dict[str, Position]:
+        """Return currently held domestic KRX positions keyed by 6-digit symbol."""
+        data = self._inquire_balance()
+        rows = data.get("output1") or []
+        positions: Dict[str, Position] = {}
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            symbol = str(row.get("pdno") or "").strip()
+            qty = _to_int(row.get("hldg_qty"))
+            if not symbol or qty <= 0:
+                continue
+            avg_price = _to_float(row.get("pchs_avg_pric"))
+            cur_price = _to_float(row.get("prpr"))
+            name = str(row.get("prdt_name") or "").strip()
+            positions[symbol] = Position(
+                symbol=symbol,
+                quantity=qty,
+                avg_price=avg_price,
+                name=name,
+                current_price=cur_price if cur_price > 0 else None,
+                market="KR",
+                currency="KRW",
+            )
+        return positions
+
+    def place_order(self, order: Order) -> Order:
+        """Submit domestic cash BUY/SELL order via KIS ``order-cash``."""
+        if order.side is Side.BUY:
+            tr_id = self._tr("TTTC0012U", "VTTC0012U")
+        else:
+            tr_id = self._tr("TTTC0011U", "VTTC0011U")
+
+        is_limit = order.order_type is OrderType.LIMIT
+        if is_limit and (order.limit_price is None or order.limit_price <= 0):
+            order.status = OrderStatus.REJECTED
+            order.error = "LIMIT order requires limit_price"
+            return order
+
+        body = {
+            "CANO": self._cano,
+            "ACNT_PRDT_CD": self._prdt_cd,
+            "PDNO": order.symbol.strip(),
+            "ORD_DVSN": "00" if is_limit else "01",  # 00=지정가, 01=시장가
+            "ORD_QTY": str(int(order.quantity)),
+            "ORD_UNPR": str(int(round(float(order.limit_price)))) if is_limit else "0",
+        }
+        data = self._api_call(
+            "POST",
+            "/uapi/domestic-stock/v1/trading/order-cash",
+            tr_id=tr_id,
+            body=body,
+        )
+        rt_cd = str(data.get("rt_cd", ""))
+        out = data.get("output") if isinstance(data.get("output"), dict) else {}
+        order.order_id = str(out.get("ODNO") or order.order_id or "")
+
+        if rt_cd == "0":
+            order.status = OrderStatus.PENDING
+            ref_price = order.limit_price or getattr(order, "_reference_price", None)
+            if ref_price:
+                order.filled_price = float(ref_price)
+        else:
+            order.status = OrderStatus.REJECTED
+            order.error = str(data.get("msg1") or data.get("msg_cd") or "KIS order rejected")
+        return order
+
+    def cancel_order(self, order_id: str) -> None:
+        """Cancel a pending order via KIS ``order-rvsecncl``."""
+        oid = (order_id or "").strip()
+        if not oid:
+            raise ValueError("order_id is required to cancel an order")
+        body = {
+            "CANO": self._cano,
+            "ACNT_PRDT_CD": self._prdt_cd,
+            "KRX_FWDG_ORD_ORGNO": "",
+            "ORGN_ODNO": oid,
+            "ORD_DVSN": "00",
+            "RVSE_CNCL_DVSN_CD": "02",  # 02 = 취소
+            "ORD_QTY": "0",
+            "ORD_UNPR": "0",
+            "QTY_ALL_ORD_YN": "Y",
+        }
+        self._api_call(
+            "POST",
+            "/uapi/domestic-stock/v1/trading/order-rvsecncl",
+            tr_id=self._tr("TTTC0013U", "VTTC0013U"),
+            body=body,
+        )
+        return None

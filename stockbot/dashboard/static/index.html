@@ -3,74 +3,183 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>stockbot dashboard</title>
+<title>stockbot — 급등주 당일매매 대시보드</title>
 <link rel="stylesheet" href="style.css" />
 <script src="https://cdn.jsdelivr.net/npm/chart.js@4/dist/chart.umd.min.js"></script>
 </head>
 <body>
 <header>
-  <h1>stockbot</h1>
+  <div class="brand">
+    <h1>stockbot</h1>
+    <span class="subtitle">KRX 급등주 단타 · 토스증권 연동</span>
+  </div>
   <div id="status-bar">
-    <span id="broker-label">—</span>
-    <span id="health-dot" class="dot"></span>
+    <span id="broker-label" class="pill">—</span>
+    <button id="dryrun-toggle" class="pill warn" title="클릭하여 모의(DRY_RUN) / 실주문 모드 전환">DRY_RUN</button>
+    <span id="scheduler-pill" class="pill">스케줄러 중지</span>
+    <span id="health-dot" class="dot" title="서버 상태"></span>
     <span id="last-update">—</span>
   </div>
 </header>
 
 <main>
-  <!-- symbol selector -->
-  <section id="symbol-bar">
-    <label>Symbol
-      <input id="symbol-input" type="text" placeholder="AAPL" value="AAPL"
-             autocomplete="off" spellcheck="false" />
-    </label>
-    <label>Interval
-      <select id="interval-select">
-        <option value="1d" selected>1d</option>
-        <option value="1wk">1wk</option>
-        <option value="1h">1h</option>
-      </select>
-    </label>
-    <label>SMA short
-      <input id="sma-short" type="number" min="2" max="200" value="20" style="width:4.5rem" />
-    </label>
-    <label>SMA long
-      <input id="sma-long" type="number" min="2" max="500" value="50" style="width:4.5rem" />
-    </label>
-    <button id="refresh-btn">Refresh</button>
-    <span id="market-label" class="market-tag">—</span>
-  </section>
-
-  <!-- price stats -->
-  <section id="stats-row">
-    <div class="stat-card"><span class="label">Close</span><span id="stat-close">—</span></div>
-    <div class="stat-card"><span class="label">Change</span><span id="stat-change">—</span></div>
-    <div class="stat-card"><span class="label">SMA short</span><span id="stat-sma-short">—</span></div>
-    <div class="stat-card"><span class="label">SMA long</span><span id="stat-sma-long">—</span></div>
-  </section>
-
-  <!-- chart -->
-  <section id="chart-section">
-    <canvas id="price-chart"></canvas>
-  </section>
-
-  <!-- account panel -->
-  <section id="account-section">
-    <h2>Account</h2>
-    <div id="account-grid">
-      <div class="stat-card"><span class="label">Cash</span><span id="acct-cash">—</span></div>
-      <div class="stat-card"><span class="label">Equity</span><span id="acct-equity">—</span></div>
-      <div class="stat-card"><span class="label">Positions</span><span id="acct-pos-count">—</span></div>
+  <!-- 1. 내 보유종목 & 계좌 현황 -->
+  <section id="account-section" class="panel">
+    <div class="panel-header">
+      <h2>1. 내 보유종목 현황</h2>
+      <div class="btn-group">
+        <button id="refresh-holdings-btn" class="btn secondary">보유종목 새로고침</button>
+      </div>
     </div>
-    <table id="positions-table">
-      <thead><tr><th>Symbol</th><th>Qty</th><th>Avg Price</th></tr></thead>
-      <tbody></tbody>
-    </table>
+    <div id="account-grid">
+      <div class="stat-card"><span class="label">예수금 (현금)</span><span id="acct-cash">—</span></div>
+      <div class="stat-card"><span class="label">총 평가금액</span><span id="acct-mv">—</span></div>
+      <div class="stat-card"><span class="label">총 자산 (Equity)</span><span id="acct-equity">—</span></div>
+      <div class="stat-card"><span class="label">총 평가손익</span><span id="acct-pnl">—</span></div>
+      <div class="stat-card"><span class="label">보유 종목 수</span><span id="acct-pos-count">0</span></div>
+    </div>
+    <div class="table-wrap">
+      <table id="positions-table">
+        <thead>
+          <tr>
+            <th>분류</th>
+            <th>종목코드</th>
+            <th>종목명</th>
+            <th class="num">수량</th>
+            <th class="num">평단가</th>
+            <th class="num">현재가</th>
+            <th class="num">평가금액</th>
+            <th class="num">평가손익</th>
+            <th class="num">수익률</th>
+            <th class="num">비중</th>
+            <th>액션</th>
+          </tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- 2. 아침 8시 · 9시 급등주 TOP 10 스크리너 -->
+  <section id="screener-section" class="panel">
+    <div class="panel-header">
+      <h2>2. 급등주 TOP 10 (거래량 ↑ · 수익률 ↑)</h2>
+      <div class="btn-group">
+        <button id="scan-08-btn" class="btn secondary">08:00 1차 스캔</button>
+        <button id="scan-09-btn" class="btn secondary">09:00 2차 스캔</button>
+        <button id="buy-candidates-btn" class="btn primary">추천주 자동매수</button>
+      </div>
+    </div>
+    <div class="tabs" id="screener-tabs">
+      <button class="tab active" data-tab="momentum">8시→9시 연속급등 추천</button>
+      <button class="tab" data-tab="first">08:00 1차 TOP 10</button>
+      <button class="tab" data-tab="second">09:00 2차 TOP 10</button>
+      <button class="tab" data-tab="latest">최신 스캔</button>
+      <span id="screener-meta" class="meta-text">스캔 대기 중</span>
+    </div>
+    <div class="table-wrap">
+      <table id="screener-table">
+        <thead>
+          <tr>
+            <th class="num">순위</th>
+            <th>종목코드</th>
+            <th>종목명</th>
+            <th>시장</th>
+            <th class="num">현재가</th>
+            <th class="num">수익률</th>
+            <th class="num">거래량</th>
+            <th class="num">8→9시 변화</th>
+            <th>차트 신호</th>
+            <th class="num">급등점수</th>
+            <th>액션</th>
+          </tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- 3. 당일 매매 자동화 & 체결 내역 -->
+  <section id="daytrade-section" class="panel">
+    <div class="panel-header">
+      <h2>3. 당일 매매 스케줄러 &amp; 체결 내역</h2>
+      <div class="btn-group">
+        <button id="scheduler-start-btn" class="btn success">스케줄러 시작</button>
+        <button id="scheduler-stop-btn" class="btn secondary">스케줄러 중지</button>
+        <button id="monitor-now-btn" class="btn secondary">익절/손절 즉시 점검</button>
+        <button id="liquidate-btn" class="btn danger">당일 종목 전량 청산</button>
+      </div>
+    </div>
+    <div id="rules-grid">
+      <div class="stat-card"><span class="label">스캔 스케줄</span><span id="rule-scans">08:00 · 09:00</span></div>
+      <div class="stat-card"><span class="label">익절 / 손절</span><span id="rule-tpsl">+5.0% / -3.0%</span></div>
+      <div class="stat-card"><span class="label">당일 전량 청산</span><span id="rule-liq">15:15 KST</span></div>
+      <div class="stat-card"><span class="label">진행 현황</span><span id="today-progress">—</span></div>
+      <div class="stat-card"><span class="label">최근 이벤트</span><span id="last-event" class="small-val">대기 중</span></div>
+    </div>
+    <div class="table-wrap">
+      <table id="tradelog-table">
+        <thead>
+          <tr>
+            <th>시각</th>
+            <th>구분</th>
+            <th>종목</th>
+            <th class="num">수량</th>
+            <th class="num">가격</th>
+            <th class="num">실현손익 / 수익률</th>
+            <th>상태</th>
+            <th>사유</th>
+          </tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- 4. 종목 차트 & SMA -->
+  <section id="chart-wrapper" class="panel">
+    <div class="panel-header">
+      <h2>4. 종목 차트 &amp; SMA 분석</h2>
+    </div>
+    <div id="symbol-bar">
+      <label>종목코드
+        <input id="symbol-input" type="text" placeholder="005930" value="005930"
+               autocomplete="off" spellcheck="false" />
+      </label>
+      <label>주기
+        <select id="interval-select">
+          <option value="1d" selected>1d</option>
+          <option value="1wk">1wk</option>
+          <option value="1h">1h</option>
+        </select>
+      </label>
+      <label>단기 SMA
+        <input id="sma-short" type="number" min="2" max="200" value="20" style="width:4.5rem" />
+      </label>
+      <label>장기 SMA
+        <input id="sma-long" type="number" min="2" max="500" value="50" style="width:4.5rem" />
+      </label>
+      <button id="refresh-btn" class="btn primary">차트 조회</button>
+      <span id="market-label" class="market-tag">—</span>
+    </div>
+
+    <div id="stats-row">
+      <div class="stat-card"><span class="label">종가 / 현재가</span><span id="stat-close">—</span></div>
+      <div class="stat-card"><span class="label">전일 대비</span><span id="stat-change">—</span></div>
+      <div class="stat-card"><span class="label">단기 SMA</span><span id="stat-sma-short">—</span></div>
+      <div class="stat-card"><span class="label">장기 SMA</span><span id="stat-sma-long">—</span></div>
+      <div class="stat-card"><span class="label">차트 점수 / RSI</span><span id="stat-tech">—</span></div>
+    </div>
+    <div id="tech-signals-bar" class="tech-signals-bar"></div>
+
+    <div id="chart-section">
+      <canvas id="price-chart"></canvas>
+    </div>
   </section>
 </main>
 
 <footer>
-  <span id="footer-status">loading…</span>
+  <span id="footer-status">준비 중…</span>
 </footer>
 <script src="app.js"></script>
 </body>

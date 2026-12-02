@@ -1,0 +1,799 @@
+"""Unit & integration tests for holdings, 08:00/09:00 TOP 10 screener, and day-trading."""
+from __future__ import annotations
+
+import json
+import threading
+import urllib.request
+from datetime import datetime
+from typing import Dict, List, Optional
+from zoneinfo import ZoneInfo
+
+import pytest
+
+from stockbot.broker.paper import PaperBroker
+from stockbot.broker.tossinvest import TossInvestBroker
+from stockbot.config import Config
+from stockbot.dashboard.server import build_server
+from stockbot.data.base import DataProvider
+from stockbot.data.tossinvest import TossInvestDataProvider
+from stockbot.daytrader import DayTrader
+from stockbot.models import Bar, Order, OrderStatus, ScanSnapshot, ScreenedStock, Side
+from stockbot.portfolio import fetch_portfolio_summary, format_portfolio_table
+from stockbot.risk import RiskManager
+from stockbot.screener import (
+    MarketScreener,
+    NaverMarketScreener,
+    ScanHistoryStore,
+    compare_scans,
+    format_screener_table,
+    is_etf_or_spac,
+)
+
+KST = ZoneInfo("Asia/Seoul")
+
+
+class FakeDataProvider(DataProvider):
+    """In-memory price/bar source whose prices can be updated mid-test."""
+
+    def __init__(self, prices: Dict[str, float]) -> None:
+        self.prices = dict(prices)
+
+    def get_price(self, symbol: str) -> Optional[float]:
+        return self.prices.get(symbol)
+
+    def get_bars(self, symbol: str, interval: str = "1d", limit: int = 60) -> List[Bar]:
+        p = self.prices.get(symbol)
+        if p is None:
+            return []
+        return [
+            Bar(
+                symbol=symbol,
+                timestamp=datetime(2026, 12, 2, 9, 0, tzinfo=KST),
+                open=p * 0.98,
+                high=p * 1.01,
+                low=p * 0.97,
+                close=p,
+                volume=500_000,
+            )
+        ]
+
+
+class StubScreener(MarketScreener):
+    """Returns scripted scan results by label."""
+
+    def __init__(self, snapshots_by_label: Dict[str, List[ScreenedStock]]) -> None:
+        self._data = snapshots_by_label
+
+    def scan(
+        self,
+        top_n: int = 10,
+        label: str = "manual",
+        min_volume: Optional[int] = None,
+        min_return_pct: Optional[float] = None,
+    ) -> ScanSnapshot:
+        rows = self._data.get(label) or next(iter(self._data.values()), [])
+        return ScanSnapshot(
+            label=label,
+            scanned_at=datetime(2026, 12, 2, 9, 0, tzinfo=KST),
+            stocks=list(rows)[:top_n],
+            source="stub",
+        )
+
+
+# ---------------------------------------------------------------------------
+# 1. Holdings & TossInvest regression tests
+# ---------------------------------------------------------------------------
+def test_holdings_summary_and_formatting():
+    prices = {"005930": 77_000.0, "000660": 180_000.0}
+    data = FakeDataProvider(prices)
+    broker = PaperBroker(initial_cash=10_000_000.0, price_source=data.get_price)
+
+    broker.place_order(Order(symbol="005930", side=Side.BUY, quantity=20, limit_price=70_000.0))
+    broker.set_symbol_name("005930", "삼성전자")
+    broker.place_order(Order(symbol="000660", side=Side.BUY, quantity=10, limit_price=200_000.0))
+    broker.set_symbol_name("000660", "SK하이닉스")
+
+    summary = fetch_portfolio_summary(broker, data_provider=data)
+    assert len(summary.holdings) == 2
+    assert summary.total_cost == pytest.approx(3_400_000.0)
+    assert summary.total_market_value == pytest.approx(3_340_000.0)
+    assert summary.total_unrealized_pnl == pytest.approx(-60_000.0)
+    assert summary.equity == pytest.approx(9_940_000.0)
+
+    by_sym = {h.symbol: h for h in summary.holdings}
+    assert by_sym["005930"].return_pct == pytest.approx(10.0)
+    assert by_sym["000660"].return_pct == pytest.approx(-10.0)
+
+    table = format_portfolio_table(summary)
+    assert "삼성전자" in table
+    assert "SK하이닉스" in table
+    assert "+10.00%" in table
+
+
+def test_tossinvest_positions_and_bars_symbol_fix():
+    class FakeTossClient:
+        market = "KR"
+        account_seq = 123
+
+        def ensure_account(self):
+            return None
+
+        def get(self, path, account=True):
+            if "holdings" in path:
+                return {
+                    "holdings": [
+                        {
+                            "ticker": "005930",
+                            "tickerNm": "삼성전자",
+                            "qty": 15,
+                            "avgAcqPrc": 72000,
+                            "curPrc": 75600,
+                        }
+                    ]
+                }
+            if "candles" in path:
+                return {
+                    "result": {
+                        "candles": [
+                            {
+                                "timestamp": "2026-12-01T00:00:00Z",
+                                "openPrice": "70000",
+                                "highPrice": "73000",
+                                "lowPrice": "69500",
+                                "closePrice": "72000",
+                                "volume": "12000000",
+                            }
+                        ]
+                    }
+                }
+            return {}
+
+    broker = TossInvestBroker(client_id="id", client_secret="sec")
+    broker._client = FakeTossClient()  # type: ignore[assignment]
+    positions = broker.get_positions()
+    assert "005930" in positions
+    pos = positions["005930"]
+    assert pos.name == "삼성전자"
+    assert pos.quantity == 15
+    assert pos.current_price == 75600.0
+    assert pos.return_pct == pytest.approx(5.0)
+
+    provider = TossInvestDataProvider(client_id="id", client_secret="sec")
+    provider._client = FakeTossClient()  # type: ignore[assignment]
+    bars = provider.get_bars("005930", interval="1d", limit=10)
+    assert len(bars) == 1
+    assert bars[0].symbol == "005930"
+    assert bars[0].close == 72000.0
+
+
+# ---------------------------------------------------------------------------
+# 2. TOP 10 Screener & 08:00 vs 09:00 comparison
+# ---------------------------------------------------------------------------
+def test_naver_screener_filters_and_ranks_top10():
+    def fake_get_json(url: str):
+        if "KOSPI" in url:
+            return {
+                "stocks": [
+                    {
+                        "itemCode": "005930",
+                        "stockName": "삼성전자",
+                        "closePrice": "75,000",
+                        "fluctuationsRatio": "6.50",
+                        "accumulatedTradingVolume": "12,000,000",
+                    },
+                    {
+                        # ETF should be excluded
+                        "itemCode": "122630",
+                        "stockName": "KODEX 레버리지",
+                        "closePrice": "20,000",
+                        "fluctuationsRatio": "12.00",
+                        "accumulatedTradingVolume": "30,000,000",
+                    },
+                    {
+                        # Preferred stock should be excluded
+                        "itemCode": "005935",
+                        "stockName": "삼성전자우",
+                        "closePrice": "62,000",
+                        "fluctuationsRatio": "8.00",
+                        "accumulatedTradingVolume": "2,000,000",
+                    },
+                    {
+                        # Too low price (< 1000)
+                        "itemCode": "000111",
+                        "stockName": "동전주",
+                        "closePrice": "500",
+                        "fluctuationsRatio": "29.90",
+                        "accumulatedTradingVolume": "5,000,000",
+                    },
+                ]
+            }
+        return {
+            "stocks": [
+                {
+                    "itemCode": "247540",
+                    "stockName": "에코프로비엠",
+                    "closePrice": "210,000",
+                    "fluctuationsRatio": "14.20",
+                    "accumulatedTradingVolume": "3,500,000",
+                },
+                {
+                    "itemCode": "086520",
+                    "stockName": "에코프로",
+                    "closePrice": "98,000",
+                    "fluctuationsRatio": "9.10",
+                    "accumulatedTradingVolume": "4,200,000",
+                },
+                {
+                    # Negative return (code 5 = falling)
+                    "itemCode": "035720",
+                    "stockName": "카카오",
+                    "closePrice": "40,000",
+                    "fluctuationsRatio": "3.00",
+                    "compareToPreviousPrice": {"code": "5"},
+                    "accumulatedTradingVolume": "5,000,000",
+                },
+            ]
+        }
+
+    assert is_etf_or_spac("KODEX 레버리지", "122630")
+    assert is_etf_or_spac("삼성전자우", "005935")
+    assert not is_etf_or_spac("삼성전자", "005930")
+
+    screener = NaverMarketScreener(
+        min_volume=100_000,
+        min_return_pct=2.0,
+        min_price=1_000.0,
+        exclude_etf_spac=True,
+        http_get_json=fake_get_json,
+    )
+    snap = screener.scan(top_n=10, label="09:00")
+    symbols = [s.symbol for s in snap.stocks]
+    assert set(symbols) == {"247540", "086520", "005930"}
+    assert symbols[0] == "247540"
+    assert "122630" not in symbols
+    assert "005935" not in symbols
+    assert "000111" not in symbols
+    assert "035720" not in symbols
+    assert "에코프로비엠" in format_screener_table(snap.stocks)
+
+
+def test_compare_scans_prioritizes_accelerating_dual_scan_stocks():
+    t8 = datetime(2026, 12, 2, 8, 0, tzinfo=KST)
+    t9 = datetime(2026, 12, 2, 9, 0, tzinfo=KST)
+
+    scan_08 = ScanSnapshot(
+        label="08:00",
+        scanned_at=t8,
+        stocks=[
+            ScreenedStock("111111", "가속주", "KOSDAQ", 10_000, 4.0, 200_000, score=0.7, scanned_at=t8),
+            ScreenedStock("222222", "약화주", "KOSPI", 20_000, 8.0, 500_000, score=0.9, scanned_at=t8),
+        ],
+    )
+    scan_09 = ScanSnapshot(
+        label="09:00",
+        scanned_at=t9,
+        stocks=[
+            ScreenedStock("333333", "9시신규", "KOSDAQ", 15_000, 12.0, 1_000_000, score=0.95, scanned_at=t9),
+            ScreenedStock("111111", "가속주", "KOSDAQ", 10_800, 10.5, 900_000, score=0.88, scanned_at=t9),
+            ScreenedStock("222222", "약화주", "KOSPI", 19_500, 5.0, 600_000, score=0.60, scanned_at=t9),
+        ],
+    )
+
+    picks = compare_scans(scan_08, scan_09, max_picks=3, require_both_scans=False)
+    # 111111 appeared in BOTH scans AND accelerated (+6.5%p, 4.5x volume) -> #1
+    assert picks[0].symbol == "111111"
+    assert picks[0].matched_both_scans is True
+    assert picks[0].momentum_delta_pct == pytest.approx(6.5)
+    assert picks[0].volume_growth_ratio == pytest.approx(4.5)
+
+    # With require_both_scans=True, 333333 (09:00-only) is excluded
+    strict_picks = compare_scans(scan_08, scan_09, max_picks=3, require_both_scans=True)
+    assert [p.symbol for p in strict_picks] == ["111111", "222222"]
+
+
+def test_scan_history_store_persistence(tmp_path):
+    store_file = str(tmp_path / "scans.json")
+    store = ScanHistoryStore(store_file)
+    snap = ScanSnapshot(
+        label="08:00",
+        scanned_at=datetime(2026, 12, 2, 8, 0, tzinfo=KST),
+        stocks=[ScreenedStock("005930", "삼성전자", "KOSPI", 75000, 5.2, 1_500_000, score=0.85)],
+    )
+    store.save(snap, date_str="2026-12-02")
+
+    reloaded = ScanHistoryStore(store_file)
+    loaded = reloaded.get("08:00", "2026-12-02")
+    assert loaded is not None
+    assert loaded.stocks[0].symbol == "005930"
+    assert loaded.stocks[0].name == "삼성전자"
+
+
+# ---------------------------------------------------------------------------
+# 3. Full Intraday Lifecycle: 08:00 scan -> 09:00 scan+buy -> TP/SL -> 15:15 EOD
+# ---------------------------------------------------------------------------
+def test_full_daytrade_lifecycle_kst():
+    # Mutable clock (2026-12-02 is a Wednesday)
+    clock = [datetime(2026, 12, 2, 8, 0, tzinfo=KST)]
+    prices = {
+        "005930": 70_000.0,  # pre-existing long-term holding (should NOT be liquidated!)
+        "100001": 10_000.0,  # will hit +6% take-profit
+        "100002": 20_000.0,  # will hit -4% stop-loss
+        "100003": 50_000.0,  # stays flat -> liquidated at 15:15
+    }
+    data = FakeDataProvider(prices)
+    broker = PaperBroker(initial_cash=10_000_000.0, price_source=data.get_price)
+    # Pre-existing holding bought before today
+    broker.place_order(Order(symbol="005930", side=Side.BUY, quantity=10, limit_price=70_000.0))
+
+    screener = StubScreener(
+        {
+            "08:00": [
+                ScreenedStock("100001", "급등A", "KOSDAQ", 10_000, 3.0, 200_000, score=0.8),
+                ScreenedStock("100002", "급등B", "KOSDAQ", 20_000, 3.5, 250_000, score=0.82),
+                ScreenedStock("100003", "급등C", "KOSPI", 50_000, 2.5, 300_000, score=0.75),
+            ],
+            "09:00": [
+                ScreenedStock("100001", "급등A", "KOSDAQ", 10_000, 8.0, 900_000, score=0.92),
+                ScreenedStock("100002", "급등B", "KOSDAQ", 20_000, 7.0, 850_000, score=0.88),
+                ScreenedStock("100003", "급등C", "KOSPI", 50_000, 6.0, 700_000, score=0.85),
+            ],
+        }
+    )
+
+    cfg = Config(
+        broker="paper",
+        dry_run=False,
+        max_buy_count=3,
+        max_positions=5,
+        max_position_pct=0.25,
+        take_profit_pct=0.05,
+        stop_loss_pct=0.03,
+        daytrade_liquidate_all=False,
+    )
+    trader = DayTrader(
+        config=cfg,
+        broker=broker,
+        data_provider=data,
+        screener=screener,
+        now_fn=lambda: clock[0],
+    )
+
+    # 08:00 -> 1st scan only, no buys
+    r1 = trader.tick()
+    assert "scan:08:00" in r1["actions"]
+    assert len(trader.day_symbols) == 0
+
+    # 09:00 -> 2nd scan + auto-buy 3 accelerating stocks
+    clock[0] = datetime(2026, 12, 2, 9, 0, tzinfo=KST)
+    r2 = trader.tick()
+    assert "scan:09:00" in r2["actions"]
+    assert "morning_buy:3" in r2["actions"]
+    assert set(trader.day_symbols.keys()) == {"100001", "100002", "100003"}
+
+    # 10:30 -> 100001 rises +6% (TP), 100002 drops -4% (SL), 100003 stays +1%
+    clock[0] = datetime(2026, 12, 2, 10, 30, tzinfo=KST)
+    data.prices["100001"] = 10_600.0
+    data.prices["100002"] = 19_200.0
+    data.prices["100003"] = 50_500.0
+    r3 = trader.tick()
+    assert "monitor_exit:2" in r3["actions"]
+    assert "100001" not in broker.get_positions()
+    assert "100002" not in broker.get_positions()
+    assert "100003" in broker.get_positions()
+
+    reasons = [rec.reason for rec in trader.trade_log if rec.side is Side.SELL]
+    assert any("TAKE_PROFIT" in r for r in reasons)
+    assert any("STOP_LOSS" in r for r in reasons)
+
+    # 15:15 -> EOD liquidation closes 100003, keeps pre-existing 005930
+    clock[0] = datetime(2026, 12, 2, 15, 15, tzinfo=KST)
+    r4 = trader.tick()
+    assert "liquidate:1" in r4["actions"]
+    remaining = broker.get_positions()
+    assert "100003" not in remaining
+    assert "005930" in remaining
+    assert remaining["005930"].quantity == 10
+
+
+def test_dry_run_does_not_execute_broker_orders():
+    data = FakeDataProvider({"100001": 10_000.0})
+    broker = PaperBroker(initial_cash=5_000_000.0, price_source=data.get_price)
+    cfg = Config(broker="paper", dry_run=True)
+    trader = DayTrader(config=cfg, broker=broker, data_provider=data)
+
+    rec = trader.buy_symbol("100001", price=10_000.0, name="테스트주", quantity=10)
+    assert rec.status is OrderStatus.PENDING
+    assert "[DRY_RUN]" in rec.reason
+    assert broker.get_positions() == {}
+    assert broker.get_account().cash == 5_000_000.0
+
+
+def test_risk_manager_max_positions_and_exposure():
+    cfg = Config(max_positions=1, max_position_pct=0.20)
+    rm = RiskManager(cfg)
+    from stockbot.models import AccountState, Position
+
+    acct = AccountState(cash=10_000_000.0, equity=10_000_000.0, currency="KRW")
+    order = Order(symbol="005930", side=Side.BUY, quantity=100)
+    order._reference_price = 50_000.0  # type: ignore[attr-defined]  # 5M > 2M cap
+
+    dec = rm.evaluate(order, acct, positions={})
+    assert dec.approved is True
+    assert order.quantity == 40  # capped to 20% of 10M = 2M / 50k
+
+    # Already holding 1 position -> new symbol rejected
+    order2 = Order(symbol="000660", side=Side.BUY, quantity=5)
+    order2._reference_price = 100_000.0  # type: ignore[attr-defined]
+    dec2 = rm.evaluate(
+        order2,
+        acct,
+        positions={"005930": Position(symbol="005930", quantity=10, avg_price=50_000.0)},
+    )
+    assert dec2.approved is False
+    assert "max_positions" in dec2.reason
+
+
+# ---------------------------------------------------------------------------
+# 4. Dashboard HTTP API integration test
+# ---------------------------------------------------------------------------
+def test_dashboard_api_end_to_end():
+    prices = {"100001": 10_000.0}
+    data = FakeDataProvider(prices)
+    screener = StubScreener(
+        {
+            "08:00": [ScreenedStock("100001", "급등주", "KOSDAQ", 10_000, 4.0, 300_000, score=0.8)],
+            "09:00": [ScreenedStock("100001", "급등주", "KOSDAQ", 10_000, 9.5, 900_000, score=0.95)],
+        }
+    )
+    cfg = Config(broker="paper", initial_cash=5_000_000.0, dry_run=False)
+    server = build_server("127.0.0.1", 0, config=cfg, screener=screener, data_provider=data)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    def _get(path: str):
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=5) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    def _post(path: str, payload: dict):
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}{path}",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    try:
+        assert _get("/api/health")["status"] == "ok"
+
+        # 08:00 & 09:00 scans
+        _post("/api/screener/scan", {"label": "08:00"})
+        _post("/api/screener/scan", {"label": "09:00"})
+        top10 = _get("/api/screener/top10")
+        assert top10["first_scan"]["count"] == 1
+        assert top10["second_scan"]["count"] == 1
+        assert top10["momentum_picks"][0]["matched_both_scans"] is True
+
+        # Buy candidates & check holdings
+        buy_res = _post("/api/daytrade/action", {"action": "buy_candidates"})
+        assert buy_res["ok"] is True
+        holdings = _get("/api/holdings")
+        assert holdings["holdings_count"] == 1
+        assert holdings["holdings"][0]["symbol"] == "100001"
+
+        # Liquidate & verify empty
+        liq_res = _post("/api/daytrade/action", {"action": "liquidate_all"})
+        assert liq_res["ok"] is True
+        holdings_after = _get("/api/holdings")
+        assert holdings_after["holdings_count"] == 0
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+# ---------------------------------------------------------------------------
+# 5. Chart Technical Analysis (정배열 전환, 신고가 돌파, 거래량 급증, 엄격 필터)
+# ---------------------------------------------------------------------------
+def _make_daily_bars(symbol: str, closes: List[float], volumes: Optional[List[float]] = None) -> List[Bar]:
+    from datetime import timedelta
+
+    base_dt = datetime(2026, 8, 1, 0, 0, tzinfo=KST)
+    vols = volumes or [100_000.0] * len(closes)
+    out: List[Bar] = []
+    for i, (c, v) in enumerate(zip(closes, vols)):
+        out.append(
+            Bar(
+                symbol=symbol,
+                timestamp=base_dt + timedelta(days=i),
+                open=c * 0.99,
+                high=c * 1.01,
+                low=c * 0.98,
+                close=c,
+                volume=v,
+            )
+        )
+    return out
+
+
+def test_technical_analysis_detects_ma_turn_new_high_and_volume_surge():
+    from stockbot.technical import analyze_bars
+
+    # 65 bars of downtrend/flat base (SMA20 < SMA60), then a 3-day breakout
+    # that flips SMA5 > SMA20 > SMA60 (정배열 전환) AND breaks 60-day high (60일 신고가)
+    closes = (
+        [10_000.0] * 40
+        + [9_800.0] * 25
+        + [10_200.0, 10_600.0, 11_500.0, 12_500.0]
+    )
+    vols = [100_000.0] * (len(closes) - 1) + [450_000.0]  # 4.5x volume surge
+    bars = _make_daily_bars("100001", closes, vols)
+
+    rep = analyze_bars(bars)
+    assert rep.ma_aligned is True
+    assert rep.ma_turning_aligned is True
+    assert rep.is_new_high_60d is True
+    assert rep.volume_ratio_20d is not None and rep.volume_ratio_20d >= 4.0
+    assert rep.macd_bullish is True
+    assert rep.passes_strict is True
+    assert rep.score >= 0.70
+    assert "정배열 전환" in rep.signals
+    assert "60일 신고가" in rep.signals
+
+
+def test_enrich_with_technical_analysis_strict_filter():
+    from stockbot.screener import enrich_with_technical_analysis
+
+    # Stock A: strong breakout (aligned + 60d new high)
+    up_closes = [10_000.0] * 50 + [10_100.0 + i * 250.0 for i in range(15)]
+    # Stock B: persistent downtrend (reverse aligned, no new high)
+    down_closes = [20_000.0 - i * 150.0 for i in range(65)]
+
+    class MapDataProvider(DataProvider):
+        def get_bars(self, symbol: str, interval: str = "1d", limit: int = 60) -> List[Bar]:
+            if symbol == "100001":
+                return _make_daily_bars(symbol, up_closes)
+            return _make_daily_bars(symbol, down_closes)
+
+    candidates = [
+        ScreenedStock("200002", "역배열주", "KOSDAQ", down_closes[-1], 8.0, 500_000, score=0.90),
+        ScreenedStock("100001", "돌파주", "KOSDAQ", up_closes[-1], 7.0, 450_000, score=0.80),
+    ]
+
+    # Soft mode: breakout stock overtakes downtrend stock via tech_score
+    soft = enrich_with_technical_analysis(
+        [ScreenedStock(**{**c.__dict__}) for c in candidates],
+        data_provider=MapDataProvider(),
+        technical_weight=0.40,
+        require_technical_signal=False,
+    )
+    assert soft[0].symbol == "100001"
+    assert soft[0].tech_score > soft[1].tech_score
+
+    # Strict mode: only breakout stock passes
+    strict = enrich_with_technical_analysis(
+        [ScreenedStock(**{**c.__dict__}) for c in candidates],
+        data_provider=MapDataProvider(),
+        technical_weight=0.40,
+        require_technical_signal=True,
+    )
+    assert [s.symbol for s in strict] == ["100001"]
+
+
+def test_long_term_holdings_are_completely_isolated_from_daytrading():
+    # Simulate an account with 13 existing long-term stocks and max_positions=5
+    lt_symbols = [f"9000{i:02d}" for i in range(13)]
+    prices = {s: 10_000.0 for s in lt_symbols}
+    prices.update({"100001": 10_000.0, "100002": 20_000.0})
+
+    data = FakeDataProvider(prices)
+    broker = PaperBroker(initial_cash=20_000_000.0, price_source=data.get_price)
+    for sym in lt_symbols:
+        broker.place_order(Order(symbol=sym, side=Side.BUY, quantity=5, limit_price=10_000.0))
+
+    screener = StubScreener(
+        {
+            "09:00": [
+                # Existing long-term stock appears in TOP 10 -> MUST be skipped!
+                ScreenedStock(lt_symbols[0], "기존장기주", "KOSPI", 10_000, 15.0, 900_000, score=0.99),
+                ScreenedStock("100001", "신규급등1", "KOSDAQ", 10_000, 10.0, 800_000, score=0.90),
+                ScreenedStock("100002", "신규급등2", "KOSDAQ", 20_000, 9.0, 700_000, score=0.85),
+            ]
+        }
+    )
+    cfg = Config(broker="paper", dry_run=False, max_positions=5, max_buy_count=3)
+    trader = DayTrader(config=cfg, broker=broker, data_provider=data, screener=screener)
+
+    # Scan and auto-buy: despite 13 existing holdings > max_positions=5,
+    # both NEW surge stocks are bought, while lt_symbols[0] is skipped!
+    trader.run_scan(label="09:00")
+    buys = trader.execute_morning_buys()
+    assert [r.symbol for r in buys] == ["100001", "100002"]
+    assert all(r.status is OrderStatus.FILLED for r in buys)
+    assert set(trader.day_symbols.keys()) == {"100001", "100002"}
+    assert len(trader.long_term_symbols) == 13
+
+    # Direct buy attempt on a long-term stock is rejected
+    rej = trader.buy_symbol(lt_symbols[0], price=10_000.0)
+    assert rej.status is OrderStatus.REJECTED
+    assert "장기보유" in rej.reason
+
+    # Holdings summary separates daytrade vs long_term accurately
+    summary = trader.get_holdings()
+    cats = {h.symbol: h.category for h in summary.holdings}
+    assert cats["100001"] == "daytrade"
+    assert cats["100002"] == "daytrade"
+    assert all(cats[s] == "long_term" for s in lt_symbols)
+
+    # Even if a long-term stock crashes -20% or rallies +20%, monitor & liquidate NEVER touch it
+    data.prices[lt_symbols[0]] = 8_000.0
+    data.prices[lt_symbols[1]] = 12_000.0
+    exits = trader.monitor_positions(include_all=True)
+    assert exits == []
+
+    liqs = trader.liquidate_day_positions(include_all=True)
+    assert {r.symbol for r in liqs} == {"100001", "100002"}
+    remaining = broker.get_positions()
+    assert set(remaining.keys()) == set(lt_symbols)
+
+
+# ---------------------------------------------------------------------------
+# 6. Korea Investment & Securities (KIS) Broker Tests
+# ---------------------------------------------------------------------------
+def test_kis_broker_token_cache_balance_orders_and_rate_limit_retry(tmp_path):
+    from stockbot.broker.kis import KISBroker
+
+    cache_file = str(tmp_path / "kis_token.json")
+    calls: List[tuple[str, str, str]] = []
+    balance_attempts = [0]
+
+    def fake_http(method: str, url: str, headers: dict, body=None, timeout: float = 15.0):
+        tr_id = headers.get("tr_id", "")
+        calls.append((method, url, tr_id))
+        if "/oauth2/tokenP" in url:
+            return {"access_token": "kis-mock-token-123", "expires_in": 86400}
+        if "inquire-balance" in url:
+            balance_attempts[0] += 1
+            if balance_attempts[0] == 1:
+                # Simulate KIS TPS limit error on first call -> should retry automatically
+                return {"rt_cd": "1", "msg_cd": "EGW00201", "msg1": "초당 거래건수를 초과하였습니다."}
+            return {
+                "rt_cd": "0",
+                "output1": [
+                    {
+                        "pdno": "005930",
+                        "prdt_name": "삼성전자",
+                        "hldg_qty": "10",
+                        "pchs_avg_pric": "70000",
+                        "prpr": "73500",
+                    }
+                ],
+                "output2": [
+                    {
+                        "dnca_tot_amt": "3000000",
+                        "prvs_rcdl_excc_amt": "2500000",
+                        "tot_evlu_amt": "3235000",
+                    }
+                ],
+            }
+        if "order-cash" in url:
+            return {"rt_cd": "0", "output": {"ODNO": "0001234567"}}
+        if "order-rvsecncl" in url:
+            return {"rt_cd": "0", "output": {"ODNO": "0001234568"}}
+        return {}
+
+    broker = KISBroker(
+        app_key="test-key",
+        app_secret="test-secret",
+        account_no="12345678-01",
+        is_mock=True,
+        token_cache_path=cache_file,
+        http_request_fn=fake_http,
+        sleep_fn=lambda _: None,
+    )
+    assert broker.base_url == KISBroker.MOCK_BASE_URL
+
+    # Balance succeeds after automatic EGW00201 retry
+    acct = broker.get_account()
+    assert acct.cash == pytest.approx(2_500_000.0)
+    assert acct.equity == pytest.approx(3_235_000.0)
+    assert balance_attempts[0] == 2
+
+    # Positions parsed with name, current_price, return_pct
+    positions = broker.get_positions()
+    assert "005930" in positions
+    assert positions["005930"].name == "삼성전자"
+    assert positions["005930"].return_pct == pytest.approx(5.0)
+
+    # Buy & Sell use official VTTC0012U / VTTC0011U mock TR IDs
+    buy_ord = broker.place_order(Order(symbol="005930", side=Side.BUY, quantity=5))
+    assert buy_ord.status is OrderStatus.PENDING
+    assert buy_ord.order_id == "0001234567"
+    assert any(tr == "VTTC0012U" for _, _, tr in calls)
+
+    sell_ord = broker.place_order(Order(symbol="005930", side=Side.SELL, quantity=5))
+    assert sell_ord.status is OrderStatus.PENDING
+    assert any(tr == "VTTC0011U" for _, _, tr in calls)
+
+    broker.cancel_order("0001234567")
+    assert any(tr == "VTTC0013U" for _, _, tr in calls)
+
+    # Second instance reuses cached token from file without calling /oauth2/tokenP again
+    token_calls_before = sum(1 for _, u, _ in calls if "/oauth2/tokenP" in u)
+    broker2 = KISBroker(
+        app_key="test-key",
+        app_secret="test-secret",
+        account_no="12345678-01",
+        is_mock=True,
+        token_cache_path=cache_file,
+        http_request_fn=fake_http,
+        sleep_fn=lambda _: None,
+    )
+    broker2.get_positions()
+    token_calls_after = sum(1 for _, u, _ in calls if "/oauth2/tokenP" in u)
+    assert token_calls_after == token_calls_before
+
+
+# ---------------------------------------------------------------------------
+# 7. Telegram Push Notifier & Manual Command Bot Tests
+# ---------------------------------------------------------------------------
+def test_telegram_notifier_and_command_bot():
+    from stockbot.telegram_bot import TelegramCommandBot, TelegramNotifier
+
+    sent: List[tuple[str, str]] = []
+
+    def fake_tg(token: str, method: str, payload=None, timeout: float = 15.0):
+        if method == "sendMessage":
+            sent.append((str(payload["chat_id"]), str(payload["text"])))
+        return {"ok": True}
+
+    prices = {"100001": 10_000.0}
+    data = FakeDataProvider(prices)
+    broker = PaperBroker(initial_cash=5_000_000.0, price_source=data.get_price)
+    screener = StubScreener(
+        {
+            "09:00": [
+                ScreenedStock(
+                    "100001", "급등주", "KOSDAQ", 10_000, 11.2, 500_000,
+                    score=0.9, tech_signals=["정배열 전환", "60일 신고가"],
+                )
+            ]
+        }
+    )
+    notifier = TelegramNotifier(bot_token="fake-token", chat_id="111", api_call=fake_tg)
+    cfg = Config(broker="paper", dry_run=False)
+    trader = DayTrader(
+        config=cfg,
+        broker=broker,
+        data_provider=data,
+        screener=screener,
+        notifier=notifier,
+    )
+
+    # Scan + auto-buy automatically push Telegram alerts
+    trader.run_scan(label="09:00")
+    trader.execute_morning_buys()
+    assert len(sent) == 2
+    assert "급등주 TOP" in sent[0][1]
+    assert "정배열 전환" in sent[0][1]
+    assert "아침 급등주 자동매수" in sent[1][1]
+
+    # Command bot enforces chat whitelist and handles manual commands
+    bot = TelegramCommandBot(
+        daytrader=trader,
+        bot_token="fake-token",
+        allowed_chat_ids=["111"],
+        api_call=fake_tg,
+    )
+    assert "허용되지 않은" in bot.handle_command("999", "/holdings")
+    assert "급등주" in bot.handle_command("111", "/holdings")
+    assert "stockbot 상태" in bot.handle_command("111", "/status")
+    assert "DRY_RUN" in bot.handle_command("111", "/mode dry")
+    assert trader.config.dry_run is True
+    assert "LIVE" in bot.handle_command("111", "/mode live")
+    assert "청산 완료" in bot.handle_command("111", "/liquidate")
+    assert broker.get_positions() == {}
+
+
+

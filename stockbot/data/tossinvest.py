@@ -1,62 +1,35 @@
-"""Toss Invest (tois) market-data provider.
+"""Toss Invest (토스증권) official OpenAPI v1 market-data provider.
 
-Real-time spot prices and OHLCV bars from the Toss Invest REST API (v1).
-Credentials come from :class:`..tossinvest_client.TossInvestClient` via
-``.env`` (``TOSSEST_CLIENT_ID`` / ``TOSSEST_CLIENT_SECRET``).
-
-Endpoint map (v1 market data):
-  * GET /v1/prices/{symbol}/spot          -> current price
-  * GET /v1/prices/{symbol}/chart/day     -> daily bars
-  * GET /v1/prices/{symbol}/chart/week    -> weekly bars
-  * GET /v1/prices/{symbol}/chart/month   -> monthly bars
-  * GET /v1/prices/{symbol}/chart/hour    -> hourly bars
-  * GET /v1/prices/{symbol}/chart?period= -> intraday (1/5/10/15/30 min)
-
-Interval tokens (case-sensitive for month vs. minute):
-  * ``1d``/``1D`` daily, ``1w``/``1W`` weekly, ``1M``/``1mo`` monthly,
-    ``1h``/``1H`` hourly, ``1m``/``5m``/``10m``/``15m``/``30m`` intraday.
+Endpoints used (``https://openapi.tossinvest.com``):
+  * ``GET /api/v1/prices?symbols={symbol}``                     -> current price
+  * ``GET /api/v1/candles?symbol={symbol}&interval=...&count=`` -> OHLCV candles
 """
 from __future__ import annotations
 
+import urllib.parse
 from datetime import datetime, timezone
-from typing import List, Optional, Tuple
+from typing import Any, List, Optional
 
 from ..logger import get_logger
 from ..models import Bar
 from ..tossinvest_client import TossInvestClient
 from .base import DataProvider
 
-_MONTH_TOKENS = {"1M", "1mo", "mo", "month", "monthly"}
-_MINUTE_TOKENS = {"1m", "5m", "10m", "15m", "30m"}
+_INTERVAL_MAP = {
+    "1d": "1d", "1D": "1d", "d": "1d", "day": "1d", "daily": "1d",
+    "1w": "1w", "1W": "1w", "w": "1w", "week": "1w", "weekly": "1w",
+    "1M": "1M", "1mo": "1M", "mo": "1M", "month": "1M", "monthly": "1M",
+    "1h": "60m", "1H": "60m", "60m": "60m",
+    "1m": "1m", "5m": "5m", "10m": "10m", "15m": "15m", "30m": "30m",
+}
 
 
-def _resolve_chart(interval: str) -> Tuple[str, Optional[int]]:
-    """Map an interval token to ``(chart_path, minute_period)``.
-
-    ``chart_path`` is ``"day"`` / ``"week"`` / ``"month"`` / ``"hour"`` for the
-    dedicated endpoints, or ``"chart"`` with ``minute_period`` set for intraday.
-    """
-    token = (interval or "1d").strip()
-    if token in ("1d", "1D", "d", "day", "daily"):
-        return ("day", None)
-    if token in ("1w", "1W", "w", "week", "weekly"):
-        return ("week", None)
-    if token in _MONTH_TOKENS:
-        return ("month", None)
-    if token in ("1h", "1H", "h", "hour", "hourly"):
-        return ("hour", None)
-    if token in _MINUTE_TOKENS:
-        return ("chart", int(token[:-1]))
-    raise ValueError(f"Unsupported Toss Invest interval: {interval!r}")
-
-
-def _parse_ts(value) -> datetime:
-    """Parse an epoch (seconds/ms) or ISO-8601 timestamp to a UTC datetime."""
+def _parse_ts(value: Any) -> datetime:
     if value is None:
         return datetime.now(timezone.utc)
     if isinstance(value, (int, float)):
         ts = float(value)
-        if ts > 1e12:  # milliseconds
+        if ts > 1e12:
             ts /= 1000.0
         return datetime.fromtimestamp(ts, tz=timezone.utc)
     text = str(value).strip()
@@ -71,73 +44,66 @@ def _parse_ts(value) -> datetime:
 
 
 class TossInvestDataProvider(DataProvider):
-    """Market data access through the Toss Invest API."""
+    """Market data access through the official TossInvest OpenAPI v1."""
 
     def __init__(self, client_id: str = "", client_secret: str = "") -> None:
         self.log = get_logger()
-        # Empty creds -> TossInvestClient falls back to TOSSEST_* env vars.
         self._client = TossInvestClient(
             client_id=client_id, client_secret=client_secret
         )
 
     def get_price(self, symbol: str) -> Optional[float]:
+        sym = symbol.strip()
+        q = urllib.parse.urlencode({"symbols": sym})
         try:
-            resp = self._client.get(f"/v1/prices/{symbol}/spot", account=False)
+            resp = self._client.get(f"/api/v1/prices?{q}", account=False)
         except Exception as exc:  # pragma: no cover - network
-            self.log.warning("Toss Invest price for %s failed: %s", symbol, exc)
+            self.log.warning("TossInvest price for %s failed: %s", sym, exc)
             return None
-        if isinstance(resp, dict):
-            for key in ("current_price", "price", "latest_price"):
-                if resp.get(key) is not None:
+        rows = TossInvestClient._as_list(resp)
+        for row in rows:
+            for key in ("lastPrice", "currentPrice", "price", "closePrice"):
+                if row.get(key) not in (None, ""):
                     try:
-                        return float(resp[key])
+                        return float(str(row[key]).replace(",", ""))
                     except (TypeError, ValueError):
                         continue
-        if isinstance(resp, (int, float)):
-            return float(resp)
         return None
 
-    def get_bars(self, symbol: str, interval: str = "1d", limit: int = 100) -> List[Bar]:
-        try:
-            chart, minutes = _resolve_chart(interval)
-        except ValueError:
-            self.log.warning("Unsupported interval %r for %s", interval, symbol)
+    def get_bars(
+        self, symbol: str, interval: str = "1d", limit: int = 100
+    ) -> List[Bar]:
+        sym = symbol.strip()
+        api_interval = _INTERVAL_MAP.get((interval or "1d").strip())
+        if not api_interval:
+            self.log.warning("Unsupported interval %r for %s", interval, sym)
             return []
 
-        query: List[str] = []
+        params = {"symbol": sym, "interval": api_interval}
         if limit and limit > 0:
-            query.append(f"limit={int(limit)}")
-        if minutes is not None:
-            path = f"/v1/prices/{symbol}/chart"
-            query.append(f"period={minutes}")
-        else:
-            path = f"/v1/prices/{symbol}/chart/{chart}"
-        if query:
-            path = f"{path}?{'&'.join(query)}"
+            params["count"] = str(int(limit))
+        path = f"/api/v1/candles?{urllib.parse.urlencode(params)}"
 
         try:
-            rows = self._client.get(path, account=False)
+            resp = self._client.get(path, account=False)
         except Exception as exc:  # pragma: no cover - network
-            self.log.warning("Toss Invest bars for %s failed: %s", symbol, exc)
-            return []
-        if not isinstance(rows, list):
+            self.log.warning("TossInvest candles for %s failed: %s", sym, exc)
             return []
 
+        rows = TossInvestClient._as_list(resp)
         bars: List[Bar] = []
         for row in rows:
-            if not isinstance(row, dict):
-                continue
             try:
-                o = float(row.get("open", 0))
-                h = float(row.get("high", 0))
-                lo = float(row.get("low", 0))
-                c = float(row.get("close", 0))
+                o = float(row.get("openPrice", row.get("open", 0)))
+                h = float(row.get("highPrice", row.get("high", 0)))
+                lo = float(row.get("lowPrice", row.get("low", 0)))
+                c = float(row.get("closePrice", row.get("close", 0)))
                 v = float(row.get("volume", 0) or 0)
             except (TypeError, ValueError):
                 continue
-            bars.append(Bar(_parse_ts(row.get("timestamp")), o, h, lo, c, v))
+            bars.append(Bar(sym, _parse_ts(row.get("timestamp")), o, h, lo, c, v))
 
-        bars.sort(key=lambda b: b.timestamp)  # chronological, so [-1] is latest
+        bars.sort(key=lambda b: b.timestamp)
         if limit and limit > 0 and len(bars) > limit:
             bars = bars[-int(limit):]
         return bars

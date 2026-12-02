@@ -1,0 +1,689 @@
+"""Surging stock screener: high-volume + rising-return TOP 10 & 08:00->09:00 comparison.
+
+Designed primarily for KRX (KOSPI / KOSDAQ) morning scans at 08:00 and 09:00 KST,
+with a pluggable :class:`MarketScreener` interface and a deterministic
+:class:`UniverseBarScreener` for offline / watchlist / unit-test usage.
+"""
+from __future__ import annotations
+
+import json
+import math
+import os
+import re
+import urllib.request
+from abc import ABC, abstractmethod
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence
+from zoneinfo import ZoneInfo
+
+from .data.base import DataProvider, is_korean_symbol
+from .logger import get_logger
+from .models import ScanSnapshot, ScreenedStock
+from .technical import analyze_bars
+
+_log = get_logger()
+_KST = ZoneInfo("Asia/Seoul")
+
+_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+)
+
+# Common Korean ETF / ETN / SPAC / REIT / preferred-stock markers to optionally filter out.
+_ETF_SPAC_PREFIXES = (
+    "KODEX", "TIGER", "KBSTAR", "ACE", "SOL", "HANARO", "ARIRANG",
+    "KOSEF", "RISE", "PLUS", "TIMEFOLIO", "WOORI", "TREX", "SMART",
+    "FOCUS", "HK ", "BNK ", "1Q ", "KIWOOM",
+)
+_ETF_SPAC_KEYWORDS = ("ETN", "스팩", "SPAC", "리츠", "REIT", "인버스", "레버리지")
+_PREFERRED_RE = re.compile(r"(우|우B|우C|\d우B?)$")
+
+
+def _parse_number(value: Any, default: float = 0.0) -> float:
+    if value is None or value == "":
+        return default
+    if isinstance(value, (int, float)):
+        return float(value)
+    text = str(value).strip().replace(",", "").replace("%", "").replace("+", "")
+    try:
+        return float(text)
+    except ValueError:
+        return default
+
+
+def is_etf_or_spac(name: str, symbol: str = "") -> bool:
+    """Heuristic filter for Korean ETFs, ETNs, SPACs, REITs, and preferred shares."""
+    upper = (name or "").strip().upper()
+    if not upper:
+        return False
+    if any(upper.startswith(p) for p in _ETF_SPAC_PREFIXES):
+        return True
+    if any(k in upper for k in _ETF_SPAC_KEYWORDS):
+        return True
+    # Korean preferred stocks usually end with '5', '7', '9', 'K', 'L' in 6-digit code
+    # or end with '우' / '우B' in stock name.
+    if _PREFERRED_RE.search(name.strip()):
+        return True
+    if symbol and len(symbol) == 6 and symbol.isdigit() and symbol[-1] in {"5", "7", "9"}:
+        return True
+    return False
+
+
+def _default_http_get_json(url: str, timeout: float = 12.0) -> Any:
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": _USER_AGENT,
+            "Accept": "application/json, text/plain, */*",
+            "Referer": "https://m.stock.naver.com/",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read().decode("utf-8", errors="replace")
+    return json.loads(raw)
+
+
+def score_candidates(
+    candidates: Sequence[ScreenedStock],
+    return_weight: float = 0.55,
+    volume_weight: float = 0.45,
+) -> List[ScreenedStock]:
+    """Compute a normalized composite surge score (return + volume/liquidity).
+
+    Mutates ``score`` on each item (or copies) and returns them sorted best-first.
+    """
+    items = list(candidates)
+    if not items:
+        return []
+
+    returns = [max(0.0, s.change_pct) for s in items]
+    log_vols = [math.log10(max(s.volume, 1) + 1.0) for s in items]
+    log_vals = [
+        math.log10(max(s.trading_value or (s.price * s.volume), 1.0) + 1.0)
+        for s in items
+    ]
+
+    min_r, max_r = min(returns), max(returns)
+    min_v, max_v = min(log_vols), max(log_vols)
+    min_tv, max_tv = min(log_vals), max(log_vals)
+
+    def _norm(val: float, lo: float, hi: float) -> float:
+        if hi <= lo:
+            return 1.0 if val > 0 else 0.0
+        return (val - lo) / (hi - lo)
+
+    for s, r, lv, ltv in zip(items, returns, log_vols, log_vals):
+        r_norm = _norm(r, min_r, max_r)
+        v_norm = 0.6 * _norm(lv, min_v, max_v) + 0.4 * _norm(ltv, min_tv, max_tv)
+        s.score = round(return_weight * r_norm + volume_weight * v_norm, 6)
+
+    items.sort(key=lambda s: (s.score, s.change_pct, s.volume), reverse=True)
+    return items
+
+
+class MarketScreener(ABC):
+    """Abstract interface for screening TOP-N surging stocks."""
+
+    @abstractmethod
+    def scan(
+        self,
+        top_n: int = 10,
+        label: str = "manual",
+        min_volume: Optional[int] = None,
+        min_return_pct: Optional[float] = None,
+    ) -> ScanSnapshot:
+        """Scan the market and return a :class:`ScanSnapshot` of TOP *top_n* stocks."""
+
+
+class NaverMarketScreener(MarketScreener):
+    """KRX (KOSPI + KOSDAQ) high-volume + rising-return screener via Naver Finance API.
+
+    Queries both the rising-rate ranking (``/api/stocks/up/{market}``) and the
+    high-volume ranking (``/api/stocks/quantTop/{market}``) across KOSPI and
+    KOSDAQ, merges & deduplicates candidates, filters by minimum return and
+    volume, and ranks by a composite surge score.
+    """
+
+    ENDPOINTS = (
+        ("KOSPI", "https://m.stock.naver.com/api/stocks/up/KOSPI?page=1&pageSize={size}"),
+        ("KOSDAQ", "https://m.stock.naver.com/api/stocks/up/KOSDAQ?page=1&pageSize={size}"),
+        ("KOSPI", "https://m.stock.naver.com/api/stocks/quantTop/KOSPI?page=1&pageSize={size}"),
+        ("KOSDAQ", "https://m.stock.naver.com/api/stocks/quantTop/KOSDAQ?page=1&pageSize={size}"),
+    )
+
+    def __init__(
+        self,
+        min_volume: int = 100_000,
+        min_return_pct: float = 2.0,
+        min_price: float = 1_000.0,
+        exclude_etf_spac: bool = True,
+        page_size: int = 60,
+        data_provider: Optional[DataProvider] = None,
+        enable_technical_analysis: bool = True,
+        require_technical_signal: bool = False,
+        technical_weight: float = 0.40,
+        tech_pool_size: int = 25,
+        http_get_json: Optional[Callable[[str], Any]] = None,
+        now_fn: Optional[Callable[[], datetime]] = None,
+    ) -> None:
+        self.min_volume = int(min_volume)
+        self.min_return_pct = float(min_return_pct)
+        self.min_price = float(min_price)
+        self.exclude_etf_spac = bool(exclude_etf_spac)
+        self.page_size = int(page_size)
+        self.data_provider = data_provider
+        self.enable_technical_analysis = bool(enable_technical_analysis)
+        self.require_technical_signal = bool(require_technical_signal)
+        self.technical_weight = max(0.0, min(1.0, float(technical_weight)))
+        self.tech_pool_size = max(1, int(tech_pool_size))
+        self._http_get_json = http_get_json or _default_http_get_json
+        self._now_fn = now_fn or (lambda: datetime.now(_KST))
+
+    def scan(
+        self,
+        top_n: int = 10,
+        label: str = "manual",
+        min_volume: Optional[int] = None,
+        min_return_pct: Optional[float] = None,
+    ) -> ScanSnapshot:
+        vol_floor = self.min_volume if min_volume is None else int(min_volume)
+        ret_floor = self.min_return_pct if min_return_pct is None else float(min_return_pct)
+        now = self._now_fn()
+
+        merged: Dict[str, ScreenedStock] = {}
+        errors: List[str] = []
+
+        for market, template in self.ENDPOINTS:
+            url = template.format(size=self.page_size)
+            try:
+                payload = self._http_get_json(url)
+            except Exception as exc:
+                _log.warning("Naver screener fetch failed (%s): %s", url, exc)
+                errors.append(str(exc))
+                continue
+
+            rows = self._extract_rows(payload)
+            for row in rows:
+                stock = self._parse_row(row, market=market, now=now, label=label)
+                if stock is None:
+                    continue
+                if self.exclude_etf_spac and is_etf_or_spac(stock.name, stock.symbol):
+                    continue
+                if stock.price < self.min_price:
+                    continue
+                existing = merged.get(stock.symbol)
+                if existing is None or stock.volume > existing.volume:
+                    merged[stock.symbol] = stock
+
+        if not merged and errors:
+            raise RuntimeError(
+                f"Failed to fetch Naver market ranking ({len(errors)} endpoints failed): {errors[0]}"
+            )
+
+        # Primary filter: rising return + high volume
+        strict = [
+            s
+            for s in merged.values()
+            if s.change_pct >= ret_floor and s.volume >= vol_floor
+        ]
+
+        # At 08:00 (pre-market / before 09:00 regular open), intraday volume may
+        # still be building up. If strict filtering yields fewer than top_n,
+        # gracefully supplement with positive-return candidates having >0 volume.
+        if len(strict) < top_n:
+            strict_symbols = {s.symbol for s in strict}
+            relaxed = [
+                s
+                for s in merged.values()
+                if s.symbol not in strict_symbols
+                and s.change_pct > 0
+                and s.volume > 0
+            ]
+            strict_ranked = score_candidates(strict)
+            relaxed_ranked = score_candidates(relaxed)
+            combined = strict_ranked + relaxed_ranked
+        else:
+            combined = score_candidates(strict)
+
+        if self.enable_technical_analysis and self.data_provider is not None and combined:
+            pool_limit = max(int(top_n), self.tech_pool_size)
+            combined = enrich_with_technical_analysis(
+                combined[:pool_limit],
+                data_provider=self.data_provider,
+                technical_weight=self.technical_weight,
+                require_technical_signal=self.require_technical_signal,
+            )
+
+        return ScanSnapshot(
+            label=label,
+            scanned_at=now,
+            stocks=combined[: max(1, int(top_n))],
+            source="naver+chart" if (self.enable_technical_analysis and self.data_provider is not None) else "naver",
+        )
+
+    @staticmethod
+    def _extract_rows(payload: Any) -> List[Dict[str, Any]]:
+        if isinstance(payload, list):
+            return [r for r in payload if isinstance(r, dict)]
+        if isinstance(payload, dict):
+            for key in ("stocks", "datas", "items", "list", "result", "data"):
+                val = payload.get(key)
+                if isinstance(val, list):
+                    return [r for r in val if isinstance(r, dict)]
+        return []
+
+    @staticmethod
+    def _parse_row(
+        row: Dict[str, Any], market: str, now: datetime, label: str
+    ) -> Optional[ScreenedStock]:
+        symbol = str(
+            row.get("itemCode")
+            or row.get("reutersCode")
+            or row.get("symbolCode")
+            or row.get("code")
+            or ""
+        ).strip()
+        if not symbol or not is_korean_symbol(symbol):
+            return None
+
+        name = str(
+            row.get("stockName")
+            or row.get("itemName")
+            or row.get("name")
+            or symbol
+        ).strip()
+        price = _parse_number(
+            row.get("closePrice")
+            or row.get("nowPrice")
+            or row.get("currentPrice")
+            or row.get("tradePrice")
+        )
+        if price <= 0:
+            return None
+
+        change_pct = _parse_number(
+            row.get("fluctuationsRatio")
+            or row.get("changeRate")
+            or row.get("rate")
+        )
+        # Respect Naver compareToPreviousPrice sign code if fluctuationsRatio lacks sign
+        cmp_obj = row.get("compareToPreviousPrice")
+        if isinstance(cmp_obj, dict):
+            code = str(cmp_obj.get("code", ""))
+            # Naver codes: 1=상한, 2=상승, 3=보합, 4=하한, 5=하락
+            if code in {"4", "5"} and change_pct > 0:
+                change_pct = -change_pct
+
+        volume = int(
+            _parse_number(
+                row.get("accumulatedTradingVolume")
+                or row.get("quant")
+                or row.get("volume")
+            )
+        )
+        trading_value = _parse_number(
+            row.get("accumulatedTradingValue")
+            or row.get("tradingValue")
+            or row.get("amount")
+        )
+        # Naver sometimes reports trading value in millions (백만원); if it looks
+        # way smaller than price*volume, compute directly.
+        est_value = price * volume
+        if trading_value <= 0 or (est_value > 0 and trading_value < est_value * 0.01):
+            trading_value = est_value
+
+        prev_close = price / (1.0 + change_pct / 100.0) if (1.0 + change_pct / 100.0) > 0 else price
+
+        return ScreenedStock(
+            symbol=symbol,
+            name=name,
+            market=market,
+            price=price,
+            change_pct=change_pct,
+            volume=volume,
+            trading_value=trading_value,
+            prev_close=round(prev_close, 2),
+            scanned_at=now,
+            scan_label=label,
+        )
+
+
+class UniverseBarScreener(MarketScreener):
+    """Screens a fixed universe of symbols using any :class:`DataProvider`."""
+
+    def __init__(
+        self,
+        symbols: Sequence[str],
+        data_provider: DataProvider,
+        symbol_names: Optional[Dict[str, str]] = None,
+        min_volume: int = 1,
+        min_return_pct: float = 0.0,
+        interval: str = "1d",
+        now_fn: Optional[Callable[[], datetime]] = None,
+    ) -> None:
+        self.symbols = [s.strip() for s in symbols if s.strip()]
+        self.data_provider = data_provider
+        self.symbol_names = symbol_names or {}
+        self.min_volume = int(min_volume)
+        self.min_return_pct = float(min_return_pct)
+        self.interval = interval
+        self._now_fn = now_fn or (lambda: datetime.now(_KST))
+
+    def scan(
+        self,
+        top_n: int = 10,
+        label: str = "manual",
+        min_volume: Optional[int] = None,
+        min_return_pct: Optional[float] = None,
+    ) -> ScanSnapshot:
+        vol_floor = self.min_volume if min_volume is None else int(min_volume)
+        ret_floor = self.min_return_pct if min_return_pct is None else float(min_return_pct)
+        now = self._now_fn()
+
+        candidates: List[ScreenedStock] = []
+        for sym in self.symbols:
+            try:
+                bars = self.data_provider.get_bars(sym, self.interval, 5)
+            except Exception as exc:
+                _log.warning("UniverseBarScreener data error for %s: %s", sym, exc)
+                continue
+            if not bars:
+                continue
+            latest = bars[-1]
+            prev_close = bars[-2].close if len(bars) >= 2 else latest.open
+            if prev_close <= 0:
+                continue
+            change_pct = ((latest.close - prev_close) / prev_close) * 100.0
+            volume = int(latest.volume)
+            if change_pct < ret_floor or volume < vol_floor:
+                continue
+            candidates.append(
+                ScreenedStock(
+                    symbol=sym,
+                    name=self.symbol_names.get(sym, sym),
+                    market="KR" if is_korean_symbol(sym) else "US",
+                    price=latest.close,
+                    change_pct=change_pct,
+                    volume=volume,
+                    trading_value=latest.close * volume,
+                    prev_close=prev_close,
+                    scanned_at=now,
+                    scan_label=label,
+                )
+            )
+
+        ranked = score_candidates(candidates)
+        return ScanSnapshot(
+            label=label,
+            scanned_at=now,
+            stocks=ranked[: max(1, int(top_n))],
+            source="universe",
+        )
+
+
+def compare_scans(
+    scan_first: Optional[ScanSnapshot],
+    scan_second: Optional[ScanSnapshot],
+    max_picks: Optional[int] = 3,
+    require_both_scans: bool = False,
+    min_momentum_delta: float = 0.0,
+) -> List[ScreenedStock]:
+    """Compare 08:00 (1st) and 09:00 (2nd) TOP-10 scans to pick surging momentum leaders.
+
+    Ranking priority:
+      1. Stocks appearing in BOTH 08:00 and 09:00 scans whose return is rising
+         (``change_pct(09:00) - change_pct(08:00) >= min_momentum_delta``) and
+         trading volume is strong/accelerating.
+      2. Stocks appearing in BOTH scans (even if delta slightly below threshold).
+      3. (Unless ``require_both_scans=True``) Top remaining 09:00 surging stocks
+         by composite score.
+    """
+    if scan_second is None and scan_first is None:
+        return []
+    if scan_second is None:
+        picks = list(scan_first.stocks) if scan_first else []
+        return picks[:max_picks] if max_picks is not None else picks
+
+    first_by_sym: Dict[str, ScreenedStock] = (
+        {s.symbol: s for s in scan_first.stocks} if scan_first else {}
+    )
+
+    accelerating: List[ScreenedStock] = []
+    dual_other: List[ScreenedStock] = []
+    second_only: List[ScreenedStock] = []
+
+    for s2 in scan_second.stocks:
+        enriched = ScreenedStock(
+            symbol=s2.symbol,
+            name=s2.name,
+            market=s2.market,
+            price=s2.price,
+            change_pct=s2.change_pct,
+            volume=s2.volume,
+            trading_value=s2.trading_value,
+            prev_close=s2.prev_close,
+            score=s2.score,
+            scanned_at=s2.scanned_at,
+            scan_label=s2.scan_label,
+            tech_score=s2.tech_score,
+            tech_signals=list(s2.tech_signals),
+            technical=dict(s2.technical) if isinstance(s2.technical, dict) else None,
+        )
+        s1 = first_by_sym.get(s2.symbol)
+        if s1 is not None:
+            delta = s2.change_pct - s1.change_pct
+            vol_ratio = (s2.volume / s1.volume) if s1.volume > 0 else float(s2.volume > 0)
+            enriched.momentum_delta_pct = delta
+            enriched.volume_growth_ratio = vol_ratio
+            enriched.matched_both_scans = True
+            # Boost composite score for confirmed accelerating momentum
+            accel_bonus = max(0.0, min(delta / 10.0, 0.5)) + max(0.0, min((vol_ratio - 1.0) * 0.1, 0.3))
+            enriched.score = round(s2.score + 0.5 + accel_bonus, 6)
+            if delta >= min_momentum_delta:
+                accelerating.append(enriched)
+            else:
+                dual_other.append(enriched)
+        else:
+            second_only.append(enriched)
+
+    accelerating.sort(
+        key=lambda s: (s.score, s.momentum_delta_pct or 0.0, s.volume), reverse=True
+    )
+    dual_other.sort(key=lambda s: (s.score, s.change_pct, s.volume), reverse=True)
+    second_only.sort(key=lambda s: (s.score, s.change_pct, s.volume), reverse=True)
+
+    ordered = accelerating + dual_other
+    if not require_both_scans:
+        ordered = ordered + second_only
+
+    return ordered[:max_picks] if max_picks is not None else ordered
+
+
+class ScanHistoryStore:
+    """In-memory + optional JSON-file storage for daily 08:00 / 09:00 scan snapshots."""
+
+    def __init__(self, store_path: str = "") -> None:
+        self._store_path = store_path.strip()
+        # key: (date_str YYYY-MM-DD, label) -> ScanSnapshot
+        self._snapshots: Dict[tuple[str, str], ScanSnapshot] = {}
+        if self._store_path and os.path.exists(self._store_path):
+            self._load()
+
+    def save(self, snapshot: ScanSnapshot, date_str: Optional[str] = None) -> None:
+        day = date_str or snapshot.scanned_at.strftime("%Y-%m-%d")
+        self._snapshots[(day, snapshot.label)] = snapshot
+        if self._store_path:
+            self._persist()
+
+    def get(self, label: str, date_str: str) -> Optional[ScanSnapshot]:
+        return self._snapshots.get((date_str, label))
+
+    def get_for_date(self, date_str: str) -> Dict[str, ScanSnapshot]:
+        return {
+            lbl: snap
+            for (d, lbl), snap in self._snapshots.items()
+            if d == date_str
+        }
+
+    def latest(self) -> Optional[ScanSnapshot]:
+        if not self._snapshots:
+            return None
+        return max(self._snapshots.values(), key=lambda s: s.scanned_at)
+
+    def symbol_names(self) -> Dict[str, str]:
+        names: Dict[str, str] = {}
+        for snap in self._snapshots.values():
+            for st in snap.stocks:
+                if st.name:
+                    names[st.symbol] = st.name
+        return names
+
+    def _persist(self) -> None:
+        try:
+            parent = os.path.dirname(self._store_path)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            payload = {
+                f"{day}|{label}": snap.to_dict()
+                for (day, label), snap in self._snapshots.items()
+            }
+            with open(self._store_path, "w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=False, indent=2)
+        except Exception as exc:
+            _log.warning("Failed to persist scan history to %s: %s", self._store_path, exc)
+
+    def _load(self) -> None:
+        try:
+            with open(self._store_path, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+            if not isinstance(raw, dict):
+                return
+            for key, item in raw.items():
+                if "|" not in key or not isinstance(item, dict):
+                    continue
+                day, label = key.split("|", 1)
+                scanned_at = datetime.fromisoformat(item["scanned_at"])
+                stocks = [
+                    ScreenedStock(
+                        symbol=s["symbol"],
+                        name=s["name"],
+                        market=s["market"],
+                        price=float(s["price"]),
+                        change_pct=float(s["change_pct"]),
+                        volume=int(s["volume"]),
+                        trading_value=float(s.get("trading_value", 0.0)),
+                        prev_close=float(s.get("prev_close", 0.0)),
+                        score=float(s.get("score", 0.0)),
+                        scanned_at=datetime.fromisoformat(s["scanned_at"]),
+                        scan_label=s.get("scan_label", label),
+                        momentum_delta_pct=s.get("momentum_delta_pct"),
+                        volume_growth_ratio=s.get("volume_growth_ratio"),
+                        matched_both_scans=bool(s.get("matched_both_scans", False)),
+                        tech_score=float(s.get("tech_score", 0.0)),
+                        tech_signals=list(s.get("tech_signals", []) or []),
+                        technical=s.get("technical"),
+                    )
+                    for s in item.get("stocks", [])
+                ]
+                self._snapshots[(day, label)] = ScanSnapshot(
+                    label=label,
+                    scanned_at=scanned_at,
+                    stocks=stocks,
+                    source=item.get("source", "naver"),
+                )
+        except Exception as exc:
+            _log.warning("Failed to load scan history from %s: %s", self._store_path, exc)
+
+
+def enrich_with_technical_analysis(
+    candidates: Sequence[ScreenedStock],
+    data_provider: DataProvider,
+    technical_weight: float = 0.40,
+    require_technical_signal: bool = False,
+    bars_limit: int = 80,
+    max_workers: int = 6,
+) -> List[ScreenedStock]:
+    """Enrich *candidates* with daily chart analysis (정배열, 신고가, 거래량 급증, RSI, MACD).
+
+    Fetches daily OHLCV bars in parallel, computes each stock's
+    :class:`TechnicalReport`, blends ``technical_weight`` into ``score``,
+    optionally applies ``require_technical_signal`` strict filtering, and
+    re-sorts best-first.
+    """
+    items = list(candidates)
+    if not items:
+        return []
+
+    w_tech = max(0.0, min(1.0, float(technical_weight)))
+    w_base = 1.0 - w_tech
+
+    def _evaluate(stock: ScreenedStock) -> tuple[ScreenedStock, bool]:
+        try:
+            bars = data_provider.get_bars(stock.symbol, "1d", bars_limit)
+        except Exception as exc:
+            _log.debug("Technical bars fetch failed for %s: %s", stock.symbol, exc)
+            return stock, False
+        if not bars:
+            return stock, False
+
+        report = analyze_bars(
+            bars,
+            current_price=stock.price,
+            current_volume=stock.volume,
+        )
+        stock.tech_score = report.score
+        stock.tech_signals = list(report.signals)
+        stock.technical = report.to_dict()
+        stock.score = round(w_base * stock.score + w_tech * report.score, 6)
+        return stock, report.passes_strict
+
+    workers = max(1, min(int(max_workers), len(items)))
+    if workers == 1:
+        evaluated = [_evaluate(s) for s in items]
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            evaluated = list(pool.map(_evaluate, items))
+
+    if require_technical_signal:
+        kept = [s for s, ok in evaluated if ok]
+    else:
+        kept = [s for s, _ in evaluated]
+
+    kept.sort(key=lambda s: (s.score, s.tech_score, s.change_pct, s.volume), reverse=True)
+    return kept
+
+
+def format_screener_table(
+    stocks: Iterable[ScreenedStock],
+    title: str = "급등주 TOP 10 (거래량 + 수익률 + 차트 분석)",
+) -> str:
+    """Format screened stocks into a readable Korean CLI table."""
+    items = list(stocks)
+    lines = [
+        "=" * 112,
+        f"  {title}",
+        "-" * 112,
+    ]
+    if not items:
+        lines.append("  조건을 충족하는 급등 종목이 없습니다.")
+    else:
+        lines.append(
+            f"  {'순위':>4} {'종목코드':<8} {'종목명':<13} {'시장':<7} "
+            f"{'현재가':>10} {'수익률':>8} {'거래량':>12} {'점수':>6} {'차트 신호':<28}"
+        )
+        lines.append("  " + "-" * 108)
+        for idx, s in enumerate(items, start=1):
+            tags: List[str] = []
+            if s.matched_both_scans and s.momentum_delta_pct is not None:
+                tags.append(f"8→9 {s.momentum_delta_pct:+.1f}%p")
+            if s.tech_signals:
+                tags.extend(s.tech_signals[:3])
+            sig_text = ", ".join(tags) if tags else "-"
+            lines.append(
+                f"  {idx:>4d} {s.symbol:<8} {s.name[:11]:<13} {s.market:<7} "
+                f"{s.price:>10,.0f} {s.change_pct:>+7.2f}% "
+                f"{s.volume:>12,d} {s.score:>6.3f} {sig_text:<28}"
+            )
+    lines.append("=" * 112)
+    return "\n".join(lines)
