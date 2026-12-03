@@ -883,5 +883,86 @@ def test_manual_sell_long_term_protection_and_explicit_override():
     assert broker.get_positions()["005930"].quantity == 3
 
 
+def test_krx_tick_rounding_and_marketable_limit_clamping():
+    from stockbot.krx_tick import compute_marketable_limit_price, krx_tick_size, round_to_krx_tick
+    from stockbot.models import Side
+
+    assert krx_tick_size(1_500) == 1
+    assert krx_tick_size(3_600) == 5
+    assert krx_tick_size(13_880) == 10
+    assert krx_tick_size(36_000) == 50
+    assert krx_tick_size(93_000) == 100
+    assert krx_tick_size(250_000) == 500
+    assert krx_tick_size(600_000) == 1_000
+
+    # BUY +0.8% on 3,600 = 3,628.8 -> floored to 5 KRW tick = 3,625
+    assert compute_marketable_limit_price("203650", 3_600, Side.BUY, 0.008) == 3_625.0
+    # Clamped at KRX upper limit (상한가) so KIS never rejects
+    assert compute_marketable_limit_price("203650", 3_600, Side.BUY, 0.02, upper_limit=3_610) == 3_610.0
+    # SELL -0.8% on 93,000 = 92,256 -> ceiled to 100 KRW tick = 92,300
+    assert compute_marketable_limit_price("064400", 93_000, Side.SELL, 0.008) == 92_300.0
+    # Clamped at KRX lower limit (하한가)
+    assert compute_marketable_limit_price("064400", 93_000, Side.SELL, 0.05, lower_limit=92_500) == 92_500.0
+    assert round_to_krx_tick(19_996, "up") == 20_000
+
+
+def test_kis_live_quote_refreshes_price_and_submits_limit_order(tmp_path):
+    from stockbot.broker.kis import KISBroker
+
+    calls = []
+
+    def fake_http(method, url, headers, body=None, timeout=15.0):
+        calls.append((method, url, headers.get("tr_id"), body))
+        if "/oauth2/tokenP" in url:
+            return {"access_token": "tok", "expires_in": 86400}
+        if "/inquire-balance" in url:
+            return {
+                "rt_cd": "0",
+                "output1": [],
+                "output2": [{"dnca_tot_amt": "1000000", "tot_evlu_amt": "1000000"}],
+            }
+        if "/inquire-price" in url:
+            # Real-time KIS quote is 10,200 (higher than stale scan price 10,000), upper limit 10,250
+            return {
+                "rt_cd": "0",
+                "output": {
+                    "stck_prpr": "10200",
+                    "stck_mxpr": "10250",
+                    "stck_llam": "7000",
+                },
+            }
+        if "/order-cash" in url:
+            return {"rt_cd": "0", "output": {"ODNO": "0001234567"}}
+        return {}
+
+    broker = KISBroker(
+        app_key="k",
+        app_secret="s",
+        account_no="12345678-01",
+        is_mock=False,
+        token_cache_path=str(tmp_path / "kis_cache.json"),
+        http_request_fn=fake_http,
+        sleep_fn=lambda _s: None,
+    )
+    cfg = Config(broker="kis", dry_run=False, order_type="limit", slippage_pct=0.01)
+    trader = DayTrader(
+        config=cfg,
+        broker=broker,
+        data_provider=FakeDataProvider({"100001": 10_000.0}),
+        screener=StubScreener({}),
+    )
+
+    # Pass stale scan price 10,000 -> broker refreshes to 10,200, +1% = 10,302 clamped to upper_limit 10,250
+    rec = trader.buy_symbol("100001", price=10_000.0, name="급등주", quantity=5)
+    assert rec.status == OrderStatus.PENDING
+    order_calls = [c for c in calls if "/order-cash" in c[1]]
+    assert len(order_calls) == 1
+    order_body = order_calls[0][3]
+    assert order_body["ORD_DVSN"] == "00"  # 지정가 (NOT 시장가 01)
+    assert order_body["ORD_UNPR"] == "10250"  # Clamped to stck_mxpr
+    assert order_body["ORD_QTY"] == "5"
+
+
+
 
 

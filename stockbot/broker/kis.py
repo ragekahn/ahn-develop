@@ -322,6 +322,50 @@ class KISBroker(Broker):
             raise KISAPIError(f"{method} {url} -> {exc.reason}") from None
         return json.loads(raw) if raw else {}
 
+    # -- Real-time quote helper (FHKST01010100) --------------------------
+    def get_quote(self, symbol: str) -> Dict[str, float]:
+        """Fetch real-time KRX spot price and daily upper/lower limits via KIS.
+
+        TR ID ``FHKST01010100`` works on both live and mock KIS servers.
+        Returns an empty dict if the call fails so callers can gracefully fall back.
+        """
+        code = (symbol or "").strip()
+        if not (len(code) == 6 and code.isdigit()):
+            return {}
+        try:
+            data = self._api_call(
+                "GET",
+                "/uapi/domestic-stock/v1/quotations/inquire-price",
+                tr_id="FHKST01010100",
+                params={
+                    "FID_COND_MRKT_DIV_CODE": "J",
+                    "FID_INPUT_ISCD": code,
+                },
+            )
+        except Exception as exc:
+            self.log.debug("KIS inquire-price failed for %s: %s", code, exc)
+            return {}
+        out = data.get("output") if isinstance(data, dict) else None
+        if not isinstance(out, dict):
+            return {}
+        price = _to_float(out.get("stck_prpr"))
+        if price <= 0:
+            return {}
+        quote: Dict[str, float] = {"price": price}
+        mx = _to_float(out.get("stck_mxpr"))
+        ll = _to_float(out.get("stck_llam"))
+        if mx > 0:
+            quote["upper_limit"] = mx
+        if ll > 0:
+            quote["lower_limit"] = ll
+        return quote
+
+    def get_price(self, symbol: str) -> Optional[float]:
+        """Return real-time KRX current price from KIS (or ``None``)."""
+        q = self.get_quote(symbol)
+        p = q.get("price")
+        return float(p) if p and p > 0 else None
+
     # -- Balance helper --------------------------------------------------
     def _inquire_balance(self) -> Dict[str, Any]:
         params = {

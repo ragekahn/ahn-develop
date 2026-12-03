@@ -16,6 +16,7 @@ from zoneinfo import ZoneInfo
 from .broker.base import Broker
 from .config import Config
 from .data.base import DataProvider
+from .krx_tick import compute_marketable_limit_price
 from .logger import get_logger
 from .models import (
     AccountState,
@@ -253,7 +254,8 @@ class DayTrader:
                 self.trade_log.append(rec)
                 return rec
 
-            ref_price = price
+            live_quote = self._lookup_broker_quote(sym)
+            ref_price = live_quote.get("price") if live_quote.get("price") else price
             if ref_price is None or ref_price <= 0:
                 ref_price = self._lookup_price(sym)
             if ref_price is None or ref_price <= 0:
@@ -270,10 +272,25 @@ class DayTrader:
                 self.trade_log.append(rec)
                 return rec
 
+            use_limit = (getattr(self.config, "order_type", "limit") or "limit").lower() == "limit"
+            slippage_pct = max(0.0, float(getattr(self.config, "slippage_pct", 0.008)))
+            limit_price: Optional[float] = None
+            sizing_price = float(ref_price)
+            if use_limit:
+                limit_price = compute_marketable_limit_price(
+                    symbol=sym,
+                    ref_price=ref_price,
+                    side=Side.BUY,
+                    slippage_pct=slippage_pct,
+                    upper_limit=live_quote.get("upper_limit"),
+                    lower_limit=live_quote.get("lower_limit"),
+                )
+                sizing_price = limit_price
+
             qty = (
                 int(quantity)
                 if quantity is not None and int(quantity) > 0
-                else self.risk.calculate_buy_quantity(ref_price, account, slots=slots)
+                else self.risk.calculate_buy_quantity(sizing_price, account, slots=slots)
             )
             if qty <= 0:
                 rec = DayTradeRecord(
@@ -282,7 +299,7 @@ class DayTrader:
                     name=name,
                     side=Side.BUY,
                     quantity=0,
-                    price=ref_price,
+                    price=sizing_price,
                     status=OrderStatus.REJECTED,
                     reason=f"{reason}: 주문 가능 수량 부족 (예수금/한도 확인)",
                 )
@@ -293,9 +310,10 @@ class DayTrader:
                 symbol=sym,
                 side=Side.BUY,
                 quantity=qty,
-                order_type=OrderType.MARKET,
+                order_type=OrderType.LIMIT if use_limit else OrderType.MARKET,
+                limit_price=limit_price,
             )
-            order._reference_price = ref_price  # type: ignore[attr-defined]
+            order._reference_price = sizing_price  # type: ignore[attr-defined]
 
             # Evaluate MAX_POSITIONS strictly against day-trading positions,
             # so existing long-term holdings do NOT block new day-trade entries.
@@ -316,21 +334,26 @@ class DayTrader:
                 return rec
 
             if self.config.dry_run:
+                order_desc = (
+                    f"지정가 {limit_price:,.0f}원 (현재가 {ref_price:,.0f}원)"
+                    if limit_price is not None
+                    else f"시장가 (현재가 {ref_price:,.0f}원)"
+                )
                 rec = DayTradeRecord(
                     timestamp=self.now(),
                     symbol=sym,
                     name=name,
                     side=Side.BUY,
                     quantity=order.quantity,
-                    price=ref_price,
+                    price=limit_price if limit_price is not None else ref_price,
                     status=OrderStatus.PENDING,
-                    reason=f"[DRY_RUN] {reason}",
+                    reason=f"[DRY_RUN] {reason} | {order_desc}",
                 )
                 self.trade_log.append(rec)
-                self._last_event = f"[DRY_RUN] 매수 시뮬레이션: {name or sym} {order.quantity}주"
+                self._last_event = f"[DRY_RUN] 매수 시뮬레이션: {name or sym} {order.quantity}주 ({order_desc})"
                 _log.info(
-                    "[DRY_RUN] Would BUY %dx %s (%s) @ %.0f (%s)",
-                    order.quantity, sym, name, ref_price, reason,
+                    "[DRY_RUN] Would BUY %dx %s (%s) @ %s (%s)",
+                    order.quantity, sym, name, order_desc, reason,
                 )
                 return rec
 
@@ -403,14 +426,33 @@ class DayTrader:
                 return rec
 
             sell_qty = min(int(quantity), pos.quantity) if quantity else pos.quantity
-            ref_price = price if (price and price > 0) else _resolve_live_price(pos, self.data_provider)
+            live_quote = self._lookup_broker_quote(sym)
+            ref_price = (
+                live_quote.get("price")
+                if live_quote.get("price")
+                else (price if (price and price > 0) else _resolve_live_price(pos, self.data_provider))
+            )
             name = pos.name or self.day_symbols.get(sym, "")
+
+            use_limit = (getattr(self.config, "order_type", "limit") or "limit").lower() == "limit"
+            slippage_pct = max(0.0, float(getattr(self.config, "slippage_pct", 0.008)))
+            limit_price: Optional[float] = None
+            if use_limit and ref_price > 0:
+                limit_price = compute_marketable_limit_price(
+                    symbol=sym,
+                    ref_price=ref_price,
+                    side=Side.SELL,
+                    slippage_pct=slippage_pct,
+                    upper_limit=live_quote.get("upper_limit"),
+                    lower_limit=live_quote.get("lower_limit"),
+                )
 
             order = Order(
                 symbol=sym,
                 side=Side.SELL,
                 quantity=sell_qty,
-                order_type=OrderType.MARKET,
+                order_type=OrderType.LIMIT if (use_limit and limit_price is not None) else OrderType.MARKET,
+                limit_price=limit_price,
             )
             order._reference_price = ref_price  # type: ignore[attr-defined]
 
@@ -763,7 +805,7 @@ class DayTrader:
         return True
 
     def _scheduler_loop(self) -> None:
-        interval = max(5, int(self.config.monitor_interval_seconds))
+        interval = max(2, int(self.config.monitor_interval_seconds))
         while not self._stop_event.is_set():
             try:
                 self.tick()
@@ -790,6 +832,9 @@ class DayTrader:
                     "max_buy_count": self.config.max_buy_count,
                     "take_profit_pct": round(self.config.take_profit_pct * 100, 2),
                     "stop_loss_pct": round(self.config.stop_loss_pct * 100, 2),
+                    "order_type": getattr(self.config, "order_type", "limit"),
+                    "slippage_pct": round(float(getattr(self.config, "slippage_pct", 0.008)) * 100, 2),
+                    "monitor_interval_seconds": self.config.monitor_interval_seconds,
                     "min_volume": self.config.min_volume,
                     "min_return_pct": self.config.min_return_pct,
                     "max_position_pct": round(self.config.max_position_pct * 100, 1),
@@ -828,6 +873,18 @@ class DayTrader:
         except Exception as exc:
             _log.warning("Could not fetch positions: %s", exc)
             return {}
+
+    def _lookup_broker_quote(self, symbol: str) -> Dict[str, float]:
+        """Fetch real-time broker quote (price + daily upper/lower limits) if supported."""
+        get_quote = getattr(self.broker, "get_quote", None)
+        if callable(get_quote):
+            try:
+                q = get_quote(symbol)
+                if isinstance(q, dict) and q.get("price") and float(q["price"]) > 0:
+                    return {k: float(v) for k, v in q.items() if v is not None and float(v) > 0}
+            except Exception as exc:
+                _log.debug("Broker get_quote failed for %s: %s", symbol, exc)
+        return {}
 
     def _lookup_price(self, symbol: str) -> Optional[float]:
         get_price = getattr(self.data_provider, "get_price", None)

@@ -93,6 +93,8 @@ class Config:
     max_positions: int = 5
     take_profit_pct: float = 0.05  # +5% triggers intraday take-profit sell
     stop_loss_pct: float = 0.03  # -3% triggers intraday stop-loss sell
+    order_type: str = "limit"  # "limit" (KRX marketable limit w/ slippage guard) | "market"
+    slippage_pct: float = 0.008  # +/- 0.8% marketable limit buffer to prevent bad fills & KIS upper-limit margin rejections
 
     dry_run: bool = True  # when True, signals are logged but no orders placed
 
@@ -112,7 +114,7 @@ class Config:
     require_technical_signal: bool = False  # if True, strict filter requiring 정배열/골든크로스/신고가
     technical_weight: float = 0.40  # weight of chart technical score in final ranking (0.0~1.0)
     tech_pool_size: int = 25  # top N volume/return candidates to run daily chart analysis on
-    monitor_interval_seconds: int = 30
+    monitor_interval_seconds: int = 5
     daytrade_liquidate_all: bool = False  # False = only liquidate symbols bought today
     scan_store_path: str = ""  # optional JSON path to persist daily 08:00/09:00 scans
 
@@ -179,6 +181,12 @@ class Config:
             max_positions=_env_int("MAX_POSITIONS", 5),
             take_profit_pct=_env_float("TAKE_PROFIT_PCT", 0.05),
             stop_loss_pct=_env_float("STOP_LOSS_PCT", 0.03),
+            order_type=(
+                v
+                if (v := os.getenv("ORDER_TYPE", "limit").strip().lower()) in {"limit", "market"}
+                else "limit"
+            ),
+            slippage_pct=max(0.0, _env_float("SLIPPAGE_PCT", 0.008)),
             dry_run=_env_bool("DRY_RUN", True),
             timezone=os.getenv("TIMEZONE", "Asia/Seoul").strip() or "Asia/Seoul",
             scan_times=scan_times,
@@ -195,7 +203,7 @@ class Config:
             require_technical_signal=_env_bool("REQUIRE_TECHNICAL_SIGNAL", False),
             technical_weight=_env_float("TECHNICAL_WEIGHT", 0.40),
             tech_pool_size=_env_int("TECH_POOL_SIZE", 25),
-            monitor_interval_seconds=_env_int("MONITOR_INTERVAL_SECONDS", 30),
+            monitor_interval_seconds=_env_int("MONITOR_INTERVAL_SECONDS", 5),
             daytrade_liquidate_all=_env_bool("DAYTRADE_LIQUIDATE_ALL", False),
             scan_store_path=_expand_path(os.getenv("SCAN_STORE_PATH", "")),
             kis_app_key=os.getenv("KIS_APP_KEY", "").strip(),

@@ -232,7 +232,7 @@ def _run_daytrade(cfg: Config, run_once: bool, enable_tg_bot: bool = False) -> i
             print(format_portfolio_table(trader.get_holdings()))
             return 0
 
-        interval = max(5, int(cfg.monitor_interval_seconds))
+        interval = max(2, int(cfg.monitor_interval_seconds))
         while not stop_event.is_set():
             res = trader.tick()
             if res["actions"]:

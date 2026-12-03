@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Callable, Dict, Optional
 
-from ..models import AccountState, Order, OrderStatus, Position, Side
+from ..models import AccountState, Order, OrderStatus, OrderType, Position, Side
 from .base import Broker
 
 
@@ -29,15 +29,29 @@ class PaperBroker(Broker):
 
     # -- helpers ---------------------------------------------------------
     def _reference_price(self, order: Order) -> Optional[float]:
+        market_price: Optional[float] = None
+        if self._price_source is not None:
+            price = self._price_source(order.symbol)
+            if price is not None and float(price) > 0:
+                market_price = float(price)
+
         if order.limit_price is not None:
-            return order.limit_price
+            lim = float(order.limit_price)
+            if order.order_type is OrderType.LIMIT and market_price is not None:
+                # Model realistic marketable-limit price improvement:
+                # BUY fills at min(market, limit) if market <= limit;
+                # SELL fills at max(market, limit) if market >= limit.
+                if order.side is Side.BUY and market_price <= lim:
+                    return market_price
+                if order.side is Side.SELL and market_price >= lim:
+                    return market_price
+            return lim
+
         ref_attr = getattr(order, "_reference_price", None)
         if ref_attr is not None and float(ref_attr) > 0:
             return float(ref_attr)
-        if self._price_source is not None:
-            price = self._price_source(order.symbol)
-            if price is not None:
-                return float(price)
+        if market_price is not None:
+            return market_price
         pos = self._positions.get(order.symbol)
         return pos.avg_price if pos else None
 
