@@ -52,11 +52,13 @@ All control actions use `POST http://127.0.0.1:8501/api/daytrade/action`:
 - **Manual buy specific symbol**:
   `{"action": "buy_symbol", "symbol": "005930", "quantity": 5}`
 - **Manual sell specific symbol**:
-  `{"action": "sell_symbol", "symbol": "005930"}`
+  `{"action": "sell_symbol", "symbol": "005930"}` (optional `"quantity": 5`; add `"allow_long_term": true` ONLY if the user explicitly confirms selling a `long_term` holding)
 - **Run intraday TP(+5%)/SL(-3%) check now**:
   `{"action": "monitor_now"}`
 - **Liquidate all today's day-traded positions (long-term holdings protected)**:
   `{"action": "liquidate_all"}`
+- **Get / send today's post-market daily investment result summary**:
+  `{"action": "send_summary", "notify": true}` (or `"notify": false` to fetch summary text without pushing a duplicate Telegram message)
 
 ## Response Format
 Reply concisely in Korean with bullet points, showing symbol name, code, price, return %, chart signals (`정배열 전환`, `60일 신고가`, `거래량 N배`), and current mode (`DRY_RUN` vs `LIVE`).

@@ -100,6 +100,7 @@ class Config:
     timezone: str = "Asia/Seoul"
     scan_times: List[str] = field(default_factory=lambda: ["08:00", "09:00"])
     liquidation_time: str = "15:15"  # liquidate day-traded positions before 15:20 close
+    summary_time: str = "15:35"  # post-market daily investment summary notification (KST)
     top_n: int = 10
     max_buy_count: int = 3  # max surging stocks to auto-buy after 09:00 scan
     min_volume: int = 100_000  # minimum daily volume filter
@@ -182,6 +183,7 @@ class Config:
             timezone=os.getenv("TIMEZONE", "Asia/Seoul").strip() or "Asia/Seoul",
             scan_times=scan_times,
             liquidation_time=os.getenv("LIQUIDATION_TIME", "15:15").strip() or "15:15",
+            summary_time=os.getenv("SUMMARY_TIME", "15:35").strip() or "15:35",
             top_n=_env_int("TOP_N", 10),
             max_buy_count=_env_int("MAX_BUY_COUNT", 3),
             min_volume=_env_int("MIN_VOLUME", 100_000),

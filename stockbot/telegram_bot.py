@@ -25,10 +25,11 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Optional,
 
 from .http_utils import urlopen as _urlopen
 from .logger import get_logger
-from .models import DayTradeRecord, ScanSnapshot
+from .models import DayTradeRecord, OrderStatus, ScanSnapshot, Side
 
 if TYPE_CHECKING:
     from .daytrader import DayTrader
+    from .portfolio import PortfolioSummary
 
 _log = get_logger()
 
@@ -127,6 +128,98 @@ class TelegramNotifier:
             )
         return self.send("\n".join(lines))
 
+    def format_daily_summary(
+        self,
+        date_str: str,
+        broker: str,
+        dry_run: bool,
+        records: Iterable[DayTradeRecord],
+        portfolio: Optional["PortfolioSummary"] = None,
+    ) -> str:
+        """Build a concise post-market Korean daily investment summary message."""
+        items = list(records)
+        mode_tag = "DRY_RUN (모의)" if dry_run else "LIVE (실주문)"
+
+        active = [r for r in items if r.status in (OrderStatus.FILLED, OrderStatus.PENDING)]
+        rejected = [r for r in items if r.status == OrderStatus.REJECTED]
+        buys = [r for r in active if r.side == Side.BUY]
+        sells = [r for r in active if r.side == Side.SELL]
+
+        pnl_sells = [r for r in sells if r.pnl is not None]
+        realized_pnl = sum(float(r.pnl or 0.0) for r in pnl_sells)
+        wins = sum(1 for r in pnl_sells if (r.pnl or 0.0) > 0)
+        losses = sum(1 for r in pnl_sells if (r.pnl or 0.0) < 0)
+
+        lines = [
+            f"📈 [장 마감 투자 결과 요약] ({date_str})",
+            f"- 브로커: {broker} | 모드: {mode_tag}",
+            "",
+            f"📌 오늘 매매 현황: 매수 {len(buys)}건 / 매도 {len(sells)}건"
+            + (f" / 거절 {len(rejected)}건" if rejected else ""),
+        ]
+
+        if pnl_sells:
+            win_rate = (wins / len(pnl_sells)) * 100.0
+            pnl_label = "예상 실현손익(모의)" if dry_run else "당일 실현손익"
+            lines.append(
+                f"- {pnl_label}: {realized_pnl:+,.0f}원 "
+                f"(익절 {wins} · 손절 {losses} | 승률 {win_rate:.0f}%)"
+            )
+        elif not items:
+            lines.append("- 오늘 당일매매 체결 내역이 없습니다.")
+
+        if items:
+            lines.append("")
+            lines.append("📝 체결·주문 내역:")
+            for r in items[:15]:
+                side_kor = "매수" if r.side == Side.BUY else "매도"
+                pnl_str = ""
+                if r.pnl is not None and r.return_pct is not None:
+                    pnl_str = f" | {r.pnl:+,.0f}원 ({r.return_pct:+.2f}%)"
+                lines.append(
+                    f"· {side_kor} {r.name or r.symbol}({r.symbol}) "
+                    f"{r.quantity}주 @ {r.price:,.0f}원 [{r.status.value}]{pnl_str}"
+                )
+            if len(items) > 15:
+                lines.append(f"  …외 {len(items) - 15}건")
+
+        if portfolio is not None:
+            day_cnt = sum(1 for h in portfolio.holdings if h.category == "daytrade")
+            lt_cnt = sum(1 for h in portfolio.holdings if h.category != "daytrade")
+            lines.extend(
+                [
+                    "",
+                    "💼 마감 계좌 현황:",
+                    f"- 예수금: {portfolio.cash:,.0f} {portfolio.currency}",
+                    f"- 국내 평가금액: {portfolio.total_market_value:,.0f}원 | 총 자산: {portfolio.equity:,.0f}원",
+                    f"- 국내 평가손익: {portfolio.total_unrealized_pnl:+,.0f}원 ({portfolio.total_return_pct:+.2f}%)",
+                    f"- 보유종목: 총 {len(portfolio.holdings)}종목 (당일 {day_cnt} · 장기 {lt_cnt})",
+                ]
+            )
+            if portfolio.usd_market_value > 0:
+                lines.append(f"- 해외(USD) 평가: ${portfolio.usd_market_value:,.2f}")
+
+        return "\n".join(lines)
+
+    def notify_daily_summary(
+        self,
+        date_str: str,
+        broker: str,
+        dry_run: bool,
+        records: Iterable[DayTradeRecord],
+        portfolio: Optional["PortfolioSummary"] = None,
+    ) -> bool:
+        if not self.enabled:
+            return False
+        text = self.format_daily_summary(
+            date_str=date_str,
+            broker=broker,
+            dry_run=dry_run,
+            records=records,
+            portfolio=portfolio,
+        )
+        return self.send(text)
+
 
 class TelegramCommandBot:
     """Standalone long-polling Telegram bot for manual commands (when not using Hermes)."""
@@ -214,6 +307,7 @@ class TelegramCommandBot:
                 "/sell <종목코드> [수량] — 수동 매도\n"
                 "/monitor — 익절(+5%)/손절(-3%) 즉시 점검\n"
                 "/liquidate — 당일 매수 종목 전량 청산\n"
+                "/summary — 오늘 투자 결과 요약 알림\n"
                 "/mode dry|live — 모의(DRY_RUN) / 실주문 전환"
             )
 
@@ -297,6 +391,10 @@ class TelegramCommandBot:
             if not recs:
                 return "✅ 청산할 당일매매 종목이 없습니다. (장기보유 종목은 보호됨)"
             return f"🧹 당일매매 종목 {len(recs)}건 청산 완료 (장기보유 종목은 보호됨)"
+
+        if cmd == "/summary":
+            res = self.daytrader.send_daily_summary(notify=False)
+            return str(res.get("text") or "요약 생성 실패")
 
         if cmd == "/mode":
             if not args or args[0].lower() not in ("dry", "live"):

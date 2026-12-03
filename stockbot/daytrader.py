@@ -100,6 +100,7 @@ class DayTrader:
         self._completed_scans: Set[Tuple[str, str]] = set()
         self._buy_executed_dates: Set[str] = set()
         self._liquidated_dates: Set[str] = set()
+        self._summary_sent_dates: Set[str] = set()
         self._last_tick_at: Optional[datetime] = None
         self._last_event: str = "대기 중"
         self._long_term_synced: bool = False
@@ -362,6 +363,7 @@ class DayTrader:
         quantity: Optional[int] = None,
         price: Optional[float] = None,
         reason: str = "MANUAL_SELL",
+        allow_long_term: bool = False,
     ) -> DayTradeRecord:
         """Risk-check and submit a SELL order for a held *symbol*."""
         with self._lock:
@@ -370,12 +372,13 @@ class DayTrader:
             positions = self._safe_positions()
             self.sync_long_term_holdings(positions)
 
-            if sym in self.long_term_symbols:
+            if sym in self.long_term_symbols and not allow_long_term:
+                lt_name = positions[sym].name if sym in positions else ""
                 rec = DayTradeRecord(
                     timestamp=self.now(),
                     symbol=sym,
-                    name=name or (positions[sym].name if sym in positions else ""),
-                    side=Side.BUY,
+                    name=lt_name,
+                    side=Side.SELL,
                     quantity=0,
                     price=price or 0.0,
                     status=OrderStatus.REJECTED,
@@ -411,10 +414,10 @@ class DayTrader:
             )
             order._reference_price = ref_price  # type: ignore[attr-defined]
 
-            # Evaluate MAX_POSITIONS strictly against day-trading positions,
-            # so existing long-term holdings do NOT block new day-trade entries.
-            day_positions = self._daytrade_positions(positions)
-            decision = self.risk.evaluate(order, account, day_positions)
+            # Evaluate SELL against full positions when allow_long_term=True,
+            # otherwise strictly against day-trading positions.
+            eval_positions = positions if allow_long_term else self._daytrade_positions(positions)
+            decision = self.risk.evaluate(order, account, eval_positions)
             if not decision.approved:
                 rec = DayTradeRecord(
                     timestamp=self.now(),
@@ -608,6 +611,56 @@ class DayTrader:
                 self._last_event = "당일 청산 대상 종목 없음"
             return records
 
+    def send_daily_summary(
+        self,
+        date_str: Optional[str] = None,
+        notify: bool = True,
+    ) -> Dict[str, Any]:
+        """Generate (and optionally push via Telegram) the post-market daily result summary."""
+        with self._lock:
+            day = date_str or self.today_str()
+            day_records = [
+                r
+                for r in self.trade_log
+                if r.timestamp.astimezone(self.tz).strftime("%Y-%m-%d") == day
+            ]
+            portfolio = self.get_holdings()
+            text = self.notifier.format_daily_summary(
+                date_str=day,
+                broker=self.config.broker,
+                dry_run=self.config.dry_run,
+                records=day_records,
+                portfolio=portfolio,
+            )
+            sent = False
+            if notify and self.notifier and self.notifier.enabled:
+                sent = self.notifier.send(text)
+            if notify:
+                self._summary_sent_dates.add(day)
+                self._last_event = (
+                    f"장 마감 투자 결과 알림 발송 완료 ({day})"
+                    if sent
+                    else f"장 마감 투자 결과 요약 생성 ({day})"
+                )
+
+            pnl_sells = [
+                r
+                for r in day_records
+                if r.side == Side.SELL
+                and r.status in (OrderStatus.FILLED, OrderStatus.PENDING)
+                and r.pnl is not None
+            ]
+            realized_pnl = round(sum(float(r.pnl or 0.0) for r in pnl_sells), 2)
+            return {
+                "date": day,
+                "sent": sent,
+                "trade_count": len(day_records),
+                "realized_pnl": realized_pnl,
+                "equity": portfolio.equity,
+                "cash": portfolio.cash,
+                "text": text,
+            }
+
     # -- 4. KST Schedule Tick & Background Loop --------------------------
     def tick(self, allow_weekends: bool = False) -> Dict[str, Any]:
         """Evaluate current KST time and trigger any due scan, buy, monitor, or liquidation."""
@@ -624,6 +677,7 @@ class DayTrader:
             t_first = _parse_hhmm(self.first_scan_label, (8, 0))
             t_second = _parse_hhmm(self.second_scan_label, (9, 0))
             t_liq = _parse_hhmm(self.config.liquidation_time, (15, 15))
+            t_summary = _parse_hhmm(getattr(self.config, "summary_time", "15:35"), (15, 35))
 
             # 1) 08:00 1st scan
             if t_first <= t_now < t_second and (day, self.first_scan_label) not in self._completed_scans:
@@ -661,6 +715,15 @@ class DayTrader:
             if t_now >= t_liq and day not in self._liquidated_dates:
                 liqs = self.liquidate_day_positions()
                 actions.append(f"liquidate:{len(liqs)}")
+
+            # 5) 15:35 Post-market daily investment summary notification
+            if t_now >= t_summary and day not in self._summary_sent_dates:
+                try:
+                    self.send_daily_summary(date_str=day, notify=True)
+                    actions.append("daily_summary")
+                except Exception as exc:
+                    _log.error("Post-market daily summary failed: %s", exc)
+                    actions.append("daily_summary_error")
 
             return {"time": now.isoformat(), "actions": actions}
 
@@ -722,6 +785,7 @@ class DayTrader:
                 "rules": {
                     "scan_times": list(self.config.scan_times),
                     "liquidation_time": self.config.liquidation_time,
+                    "summary_time": getattr(self.config, "summary_time", "15:35"),
                     "top_n": self.config.top_n,
                     "max_buy_count": self.config.max_buy_count,
                     "take_profit_pct": round(self.config.take_profit_pct * 100, 2),
@@ -741,6 +805,7 @@ class DayTrader:
                     "second_scan_done": (day, self.second_scan_label) in self._completed_scans,
                     "morning_buy_done": day in self._buy_executed_dates,
                     "liquidated": day in self._liquidated_dates,
+                    "summary_sent": day in self._summary_sent_dates,
                     "day_symbols": [
                         {"symbol": s, "name": n} for s, n in self.day_symbols.items()
                     ],

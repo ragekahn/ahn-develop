@@ -320,13 +320,27 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                 self._send_error_json("'symbol' is required", 400)
                 return
             qty = body.get("quantity")
+            allow_lt = bool(body.get("allow_long_term", False))
             rec = dt.sell_symbol(
                 symbol=symbol,
                 quantity=int(qty) if qty is not None else None,
                 reason="DASHBOARD_SELL",
+                allow_long_term=allow_lt,
             )
             self._send_json(
                 {"ok": True, "record": rec.to_dict(), "status": dt.status_dict()}
+            )
+            return
+
+        if action == "send_summary":
+            notify = bool(body.get("notify", True))
+            summary = dt.send_daily_summary(notify=notify)
+            self._send_json(
+                {
+                    "ok": True,
+                    "summary": summary,
+                    "status": dt.status_dict(),
+                }
             )
             return
 
@@ -442,7 +456,8 @@ def main() -> int:
     print(f"[stockbot] dashboard listening on {url}", flush=True)
     print(
         f"[stockbot] broker={config.broker}  dry_run={config.dry_run}  "
-        f"scans={config.scan_times}  liquidation={config.liquidation_time}",
+        f"scans={config.scan_times}  liquidation={config.liquidation_time}  "
+        f"summary={config.summary_time}",
         flush=True,
     )
 

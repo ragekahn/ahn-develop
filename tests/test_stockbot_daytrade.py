@@ -796,4 +796,92 @@ def test_telegram_notifier_and_command_bot():
     assert broker.get_positions() == {}
 
 
+def test_post_market_daily_summary_fires_once_at_1535_and_reports_pnl():
+    from stockbot.telegram_bot import TelegramNotifier
+
+    sent = []
+
+    def fake_tg(token, method, payload, timeout=15.0):
+        if method == "sendMessage":
+            sent.append(payload["text"])
+        return {"ok": True}
+
+    prices = {"100001": 10_000.0}
+    data = FakeDataProvider(prices)
+    broker = PaperBroker(initial_cash=1_000_000.0, price_source=data.get_price)
+    screener = StubScreener(
+        {
+            "09:00": [
+                ScreenedStock("100001", "급등테스트", "KOSDAQ", 10_000.0, 9.5, 500_000, score=0.9)
+            ]
+        }
+    )
+    clock = [datetime(2026, 12, 3, 9, 1, tzinfo=KST)]
+    notifier = TelegramNotifier(bot_token="fake-token", chat_id="111", api_call=fake_tg)
+    cfg = Config(broker="paper", dry_run=False, summary_time="15:35", liquidation_time="15:15")
+    trader = DayTrader(
+        config=cfg,
+        broker=broker,
+        data_provider=data,
+        screener=screener,
+        notifier=notifier,
+        now_fn=lambda: clock[0],
+    )
+
+    # 09:01 scan + morning buy
+    trader.tick()
+    assert "100001" in broker.get_positions()
+
+    # 15:15 liquidation at +6% gain
+    prices["100001"] = 10_600.0
+    clock[0] = datetime(2026, 12, 3, 15, 15, tzinfo=KST)
+    res_liq = trader.tick()
+    assert any(a.startswith("liquidate:") for a in res_liq["actions"])
+    assert "daily_summary" not in res_liq["actions"]
+
+    # 15:35 post-market daily summary fires once
+    before = len(sent)
+    clock[0] = datetime(2026, 12, 3, 15, 35, tzinfo=KST)
+    res_sum = trader.tick()
+    assert "daily_summary" in res_sum["actions"]
+    assert len(sent) == before + 1
+    assert "장 마감 투자 결과 요약" in sent[-1]
+    assert "당일 실현손익" in sent[-1]
+    assert "마감 계좌 현황" in sent[-1]
+    assert trader.status_dict()["today"]["summary_sent"] is True
+
+    # 15:40 second tick does not send duplicate summary
+    clock[0] = datetime(2026, 12, 3, 15, 40, tzinfo=KST)
+    res_again = trader.tick()
+    assert "daily_summary" not in res_again["actions"]
+    assert len(sent) == before + 1
+
+
+def test_manual_sell_long_term_protection_and_explicit_override():
+    prices = {"005930": 70_000.0}
+    data = FakeDataProvider(prices)
+    broker = PaperBroker(initial_cash=2_000_000.0, price_source=data.get_price)
+    # Pre-existing long-term holding
+    from stockbot.models import Order, OrderType, Side
+
+    broker.place_order(Order(symbol="005930", side=Side.BUY, quantity=5, order_type=OrderType.MARKET))
+    cfg = Config(broker="paper", dry_run=False)
+    trader = DayTrader(config=cfg, broker=broker, data_provider=data, screener=StubScreener({}))
+
+    # Default sell blocks long-term holding cleanly with Side.SELL (no UnboundLocalError)
+    rejected = trader.sell_symbol("005930")
+    assert rejected.status == OrderStatus.REJECTED
+    assert rejected.side == Side.SELL
+    assert "장기보유" in rejected.reason
+    assert broker.get_positions()["005930"].quantity == 5
+
+    # Explicit manual override sells cleanly when confirmed
+    sold = trader.sell_symbol("005930", quantity=2, allow_long_term=True)
+    assert sold.status == OrderStatus.FILLED
+    assert sold.side == Side.SELL
+    assert sold.quantity == 2
+    assert broker.get_positions()["005930"].quantity == 3
+
+
+
 
