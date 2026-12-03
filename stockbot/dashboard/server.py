@@ -11,6 +11,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import signal
+import threading
 from datetime import datetime, timezone
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, List, Optional
@@ -368,7 +370,9 @@ def build_server(
     state = _DashboardState(cfg, screener=screener, data_provider=data_provider)
     DashboardHandler.state = state  # type: ignore[attr-defined]
     ThreadingHTTPServer.allow_reuse_address = True
-    return ThreadingHTTPServer((host, port), DashboardHandler)
+    server = ThreadingHTTPServer((host, port), DashboardHandler)
+    server.daemon_threads = True
+    return server
 
 
 def main() -> int:
@@ -441,14 +445,37 @@ def main() -> int:
         f"scans={config.scan_times}  liquidation={config.liquidation_time}",
         flush=True,
     )
+
+    shutdown_started = threading.Event()
+
+    def _handle_terminate(signum: int, _frame: object) -> None:
+        if shutdown_started.is_set():
+            return
+        shutdown_started.set()
+        print(f"\n[stockbot] received signal {signum}, shutting down", flush=True)
+        # ThreadingHTTPServer.shutdown() must be invoked from another thread.
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    prev_sigterm = None
+    if hasattr(signal, "SIGTERM") and threading.current_thread() is threading.main_thread():
+        prev_sigterm = signal.signal(signal.SIGTERM, _handle_terminate)
+
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         print("\n[stockbot] shutting down", flush=True)
     finally:
+        if prev_sigterm is not None and hasattr(signal, "SIGTERM"):
+            signal.signal(signal.SIGTERM, prev_sigterm)
         if tg_bot is not None:
             tg_bot.stop()
         DashboardHandler.state.daytrader.stop_scheduler()
+        close_broker = getattr(DashboardHandler.state.broker, "close", None)
+        if callable(close_broker):
+            try:
+                close_broker()
+            except Exception:
+                pass
         server.server_close()
     return 0
 

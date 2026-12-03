@@ -1,96 +1,79 @@
-# LLM App (Python)
+# ahn-develop (macOS / Cross-Platform)
 
-A minimal Python app that calls **OpenAI**, **Anthropic**, or **Ollama** (local) chat APIs through a single, unified client.
-
-## Features
-- One `chat()` method works for OpenAI, Anthropic, and Ollama (`llm_app/client.py`)
-- Secrets live in `.env` (git-ignored); template provided as `.env.example`
-- Unit tests run **without** any network calls or API keys (SDKs are mocked)
+Unified Python workspace containing:
+1. **`stockbot`** — KRX surge day-trading engine, technical analysis, KIS & Toss Invest brokers, zero-dependency web dashboard (`http://127.0.0.1:8501`), Telegram notifier/bot, and Hermes Agent skill.
+2. **`llm_app`** — Minimal unified chat client supporting **OpenAI**, **Anthropic**, and local **Ollama**.
+3. **`ego_agent.py`** — Local AI browser-automation agent using Ollama + `ego-browser`.
 
 ## Requirements
-- Python **3.10+**
-- An OpenAI **or** Anthropic API key, **or** a local [Ollama](https://ollama.com/) setup (no key needed)
+- macOS / Linux / Windows with Python **3.10+** (macOS Apple Silicon & Intel supported; `uv` recommended if installed)
 
-## Setup
+## Quick Start (macOS)
 
-> Windows note: if `python` isn't recognised, install Python 3.10+ from
-> https://www.python.org/downloads/ (make sure to tick **“Add python.exe to PATH”**).
-
-1. **Create & activate a virtual environment**
-   - Windows (PowerShell):
-     ```powershell
-     py -m venv .venv
-     .venv\Scripts\Activate.ps1
-     ```
-   - macOS / Linux:
-     ```bash
-     python3 -m venv .venv
-     source .venv/bin/activate
-     ```
-
-2. **Install dependencies**
-   ```bash
-   pip install -r requirements.txt
-   ```
-   *(or use the dev extra: `pip install -e ".[dev]"`)*
-
-3. **Configure your API key**
-   ```powershell
-   Copy-Item .env.example .env    # Windows
-   # cp .env.example .env         # macOS / Linux
-   ```
-   Then edit `.env`:
-   - set `LLM_PROVIDER=openai` **or** `LLM_PROVIDER=anthropic`, or `LLM_PROVIDER=ollama`
-   - paste the matching `OPENAI_API_KEY` / `ANTHROPIC_API_KEY`
-
-    - for Ollama: no API key needed, just set OLLAMA_MODEL and OLLAMA_BASE_URL
-
-4. **(Optional) Use a local model via [Ollama](https://ollama.com/)**
-
-   ```bash
-   # 1. Pull a model (e.g. llama3)
-   ollama pull llama3
-
-   # 2. In .env, set:
-   #    LLM_PROVIDER=ollama
-   #    OLLAMA_MODEL=llama3          # any model you've pulled
-   #    OLLAMA_BASE_URL=http://localhost:11434/v1
-   #
-   #    No API key is required.
-   ```
-
-## Run
 ```bash
-python main.py                       # default question
-python main.py "Explain RAG in 2 sentences"
+# 1. Create .venv, install dependencies, copy .env.example -> .env, and run tests
+./scripts/setup_macos.sh
+
+# 2. Edit .env with your API keys (KIS / Toss Invest / Telegram / OpenAI / Anthropic)
+```
+
+> Manual setup (macOS / Linux):
+> ```bash
+> python3 -m venv .venv
+> source .venv/bin/activate
+> pip install -r requirements.txt
+> cp .env.example .env
+> ```
+
+## Running on macOS
+
+### 1. Stockbot Web Dashboard (with macOS `caffeinate -i` sleep prevention)
+```bash
+# Mock / DRY_RUN mode (safe default)
+./scripts/run_dashboard_macos.sh --broker kis --auto-start
+
+# Live orders (only after verifying DRY_RUN)
+./scripts/run_dashboard_macos.sh --broker kis --auto-start --live
+```
+Open `http://127.0.0.1:8501` in your browser.
+
+### 2. Stockbot Background Service (`launchd` LaunchAgent)
+```bash
+# Register and start on login
+./scripts/install_launchagent_macos.sh --broker kis
+
+# Stop and remove
+./scripts/install_launchagent_macos.sh --uninstall
+```
+
+### 3. Stockbot CLI
+```bash
+.venv/bin/python main_trading.py --mode holdings --broker kis
+.venv/bin/python main_trading.py --mode scan
+.venv/bin/python main_trading.py --mode scan --require-tech
+./scripts/run_daytrade_macos.sh --broker kis
+```
+
+### 4. Unified LLM Client (`llm_app`)
+```bash
+.venv/bin/python main.py
+.venv/bin/python main.py "Explain RAG in 2 sentences"
+```
+
+### 5. Local Browser Agent (`ego_agent.py`)
+```bash
+# Auto-detects ego-browser from PATH / ~/.local/share/ego / /Applications,
+# or override via EGO_BROWSER and EGO_AGENT_DIR in .env
+.venv/bin/python ego_agent.py "go to example.com"
 ```
 
 ## Tests
 ```bash
-pytest
+.venv/bin/python -m pytest
 ```
 
-## Project layout
-```
-.
-├── .env.example          # template for secrets (commit this)
-├── .gitignore
-├── main.py               # entry point / demo
-├── pyproject.toml        # project metadata + pytest config
-├── requirements.txt
-├── llm_app/
-│   ├── __init__.py
-│   ├── config.py         # load settings from .env
-│   └── client.py         # unified chat() for OpenAI & Anthropic
-└── tests/
-    ├── __init__.py
-    └── test_client.py
-```
-
-## Usage in your own code
-```python
-from llm_app import LLMClient
-
-client = LLMClient()                       # reads .env
-print(client.chat([{"role": "user", "content": "Hi!"}], system="Be brief."))
-```
+## Documentation
+- Trading & screener rules: [`docs/TRADING_RULES.md`](docs/TRADING_RULES.md)
+- macOS · KIS · Hermes · Telegram guide: [`docs/HERMES_TELEGRAM.md`](docs/HERMES_TELEGRAM.md)
+- macOS handoff checklist: [`docs/WORKLOG_MACOS_HANDOFF.md`](docs/WORKLOG_MACOS_HANDOFF.md)
+- Hermes Agent skill: [`hermes/stockbot/SKILL.md`](hermes/stockbot/SKILL.md)

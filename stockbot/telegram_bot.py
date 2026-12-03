@@ -23,6 +23,7 @@ import urllib.error
 import urllib.request
 from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Optional, Set
 
+from .http_utils import urlopen as _urlopen
 from .logger import get_logger
 from .models import DayTradeRecord, ScanSnapshot
 
@@ -47,7 +48,7 @@ def _telegram_api_call(
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _urlopen(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as exc:  # pragma: no cover - network
         detail = exc.read().decode("utf-8", "replace") if exc.fp else ""

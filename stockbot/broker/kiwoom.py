@@ -16,6 +16,7 @@ Important caveats for a production deployment:
 """
 from __future__ import annotations
 
+import sys
 from typing import Dict
 
 from ..logger import get_logger
@@ -42,6 +43,12 @@ class KiwoomBroker(Broker):
         server_port: int = 20003,
     ):
         self.log = get_logger()
+
+        if sys.platform != "win32":
+            raise RuntimeError(
+                f"KiwoomBroker uses Windows-only ActiveX/COM and cannot run on {sys.platform}. "
+                "On macOS/Linux, use BROKER=kis (한국투자증권 REST API) or BROKER=tossinvest instead."
+            )
 
         if not (account_id and account_pw):
             raise RuntimeError(

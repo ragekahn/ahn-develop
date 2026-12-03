@@ -3,24 +3,34 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "llm-app"
-version = "0.1.0"
-description = "A minimal Python app that calls OpenAI or Anthropic chat APIs through a single client."
+name = "ahn-develop"
+version = "0.2.0"
+description = "Unified LLM client, ego-browser automation agent, and KRX surge day-trading bot (macOS/cross-platform)."
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
     "openai>=1.40.0",
     "anthropic>=0.34.0",
     "python-dotenv>=1.0.1",
+    "certifi>=2024.0.0",
 ]
 
 [project.optional-dependencies]
 dev = [
     "pytest>=8.0.0",
 ]
+us-data = [
+    "yfinance>=0.2.40",
+]
 
-[tool.setuptools]
-packages = ["llm_app"]
+[project.scripts]
+stockbot-dashboard = "stockbot.dashboard.server:main"
+
+[tool.setuptools.packages.find]
+include = ["llm_app*", "stockbot*"]
+
+[tool.setuptools.package-data]
+"stockbot.dashboard" = ["static/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -20,12 +20,10 @@ import urllib.parse
 import urllib.request
 from typing import Any, Dict, List, Optional
 
+from .http_utils import default_user_agent, urlopen as _urlopen
 from .logger import get_logger
 
-_USER_AGENT = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36 stockbot"
-)
+_USER_AGENT = default_user_agent("stockbot")
 
 
 class TossInvestAPIError(RuntimeError):
@@ -244,7 +242,7 @@ class TossInvestClient:
             hdrs.update(headers)
         req = urllib.request.Request(url, data=payload, headers=hdrs, method=method)
         try:
-            with urllib.request.urlopen(req, timeout=self._timeout) as resp:
+            with _urlopen(req, timeout=self._timeout) as resp:
                 raw_bytes = resp.read()
                 if resp.headers.get("Content-Encoding", "").lower() == "gzip" or raw_bytes[:2] == b"\x1f\x8b":
                     raw_bytes = gzip.decompress(raw_bytes)

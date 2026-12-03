@@ -46,12 +46,12 @@
 
 > **보안 주의**: `.env`, `.kis_token_cache.json`, `.stockbot_scans.json`은 `.gitignore`로 제외되어 Git에 올라가지 않았습니다. API 키는 맥의 `.env`에 직접 입력해 주세요.
 
-### [ ] Step 1. 코드 받기 & macOS 가상환경 생성
+### [x] Step 1. 코드 받기 & macOS 가상환경 생성
 ```bash
 git pull origin main
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
+./scripts/setup_macos.sh
+# (선택) 헤르메스 스킬까지 함께 설치:
+# ./scripts/setup_macos.sh --with-hermes
 ```
 
 ### [ ] Step 2. `.env` 생성 및 API 키 입력
@@ -108,10 +108,15 @@ cp hermes/stockbot/SKILL.md ~/.hermes/skills/stockbot/SKILL.md
 hermes gateway install
 ```
 
-### [ ] Step 5. `stockbot` 실행 (절전 방지)
+### [ ] Step 5. `stockbot` 실행 (절전 방지 / 백그라운드 서비스)
 ```bash
 # 1차 검증 (DRY_RUN=true 모의 주문 + 텔레그램 푸시 알림 + 헤르메스 연동 API)
-caffeinate -i .venv/bin/python -m stockbot.dashboard --broker kis --auto-start
+./scripts/run_dashboard_macos.sh --broker kis --auto-start
+
+# (선택) macOS 로그인 시 자동 실행되는 LaunchAgent로 상시 구동:
+./scripts/install_launchagent_macos.sh --broker kis
+# 해제 시:
+./scripts/install_launchagent_macos.sh --uninstall
 ```
 - 웹 대시보드 확인: `http://127.0.0.1:8501`
 - 텔레그램(헤르메스) 테스트 메시지: `"내 보유종목 알려줘"`, `"지금 급등주 TOP 10 스캔해줘"`

@@ -16,19 +16,17 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from typing import List, Optional
 
+from ..http_utils import default_user_agent, urlopen as _urlopen
 from ..logger import get_logger
 from ..models import Bar
 from .base import DataProvider, is_korean_symbol
 
-_USER_AGENT = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/120.0 Safari/537.36"
-)
+_USER_AGENT = default_user_agent()
 
 
 def _http_get_json(url: str, timeout: float = 15.0) -> object:
     req = urllib.request.Request(url, headers={"User-Agent": _USER_AGENT})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with _urlopen(req, timeout=timeout) as resp:
         body = resp.read()
     return json.loads(body.decode("utf-8"))
 
@@ -119,7 +117,7 @@ class NaverDataProvider(DataProvider):
         }
         url = f"{self.BASE_URL}?{urllib.parse.urlencode(params)}"
         req = urllib.request.Request(url, headers={"User-Agent": _USER_AGENT})
-        with urllib.request.urlopen(req, timeout=15.0) as resp:
+        with _urlopen(req, timeout=15.0) as resp:
             raw = resp.read().decode("cp949", errors="replace").strip()
         rows = ast.literal_eval(raw)
         bars = []

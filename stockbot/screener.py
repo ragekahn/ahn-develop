@@ -18,6 +18,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence
 from zoneinfo import ZoneInfo
 
 from .data.base import DataProvider, is_korean_symbol
+from .http_utils import default_user_agent, urlopen as _urlopen
 from .logger import get_logger
 from .models import ScanSnapshot, ScreenedStock
 from .technical import analyze_bars
@@ -25,10 +26,7 @@ from .technical import analyze_bars
 _log = get_logger()
 _KST = ZoneInfo("Asia/Seoul")
 
-_USER_AGENT = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-)
+_USER_AGENT = default_user_agent()
 
 # Common Korean ETF / ETN / SPAC / REIT / preferred-stock markers to optionally filter out.
 _ETF_SPAC_PREFIXES = (
@@ -79,7 +77,7 @@ def _default_http_get_json(url: str, timeout: float = 12.0) -> Any:
             "Referer": "https://m.stock.naver.com/",
         },
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with _urlopen(req, timeout=timeout) as resp:
         raw = resp.read().decode("utf-8", errors="replace")
     return json.loads(raw)
 
@@ -504,7 +502,8 @@ class ScanHistoryStore:
     """In-memory + optional JSON-file storage for daily 08:00 / 09:00 scan snapshots."""
 
     def __init__(self, store_path: str = "") -> None:
-        self._store_path = store_path.strip()
+        raw_path = (store_path or "").strip()
+        self._store_path = os.path.expanduser(raw_path) if raw_path else ""
         # key: (date_str YYYY-MM-DD, label) -> ScanSnapshot
         self._snapshots: Dict[tuple[str, str], ScanSnapshot] = {}
         if self._store_path and os.path.exists(self._store_path):

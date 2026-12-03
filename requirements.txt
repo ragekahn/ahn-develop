@@ -2,6 +2,7 @@
 openai>=1.40.0
 anthropic>=0.34.0
 python-dotenv>=1.0.1
+certifi>=2024.0.0
 
 # Dev / testing
 pytest>=8.0.0

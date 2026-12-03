@@ -11,28 +11,92 @@ and invoke it with:
 No API subscription required — qwen3.8:27b runs locally on Ollama.
 
 Usage:
-    python ego_agent.py                          # interactive REPL
-    python ego_agent.py "go to example.com"      # one-shot
+    python3 ego_agent.py                         # interactive REPL
+    python3 ego_agent.py "go to example.com"     # one-shot
 """
 from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any, Optional
+
+try:
+    from dotenv import load_dotenv
+
+    load_dotenv()
+except ImportError:  # pragma: no cover - optional dependency
+    pass
+
+
+def resolve_ego_browser() -> str:
+    """Locate the ``ego-browser`` executable across macOS, Linux, and Windows."""
+    override = os.getenv("EGO_BROWSER", "").strip()
+    if override:
+        return str(Path(override).expanduser())
+
+    found = shutil.which("ego-browser")
+    if found:
+        return found
+
+    home = Path.home()
+    candidates = [
+        home / ".local" / "bin" / "ego-browser",
+        home / ".local" / "share" / "ego" / "active_version_dir" / "ego-browser",
+    ]
+    if sys.platform == "darwin":
+        candidates.extend(
+            [
+                Path("/Applications/ego lite.app/Contents/MacOS/ego lite"),
+                home / "Applications" / "ego lite.app" / "Contents" / "MacOS" / "ego lite",
+                Path("/Applications/ego-browser.app/Contents/MacOS/ego-browser"),
+                home / "Applications" / "ego-browser.app" / "Contents" / "MacOS" / "ego-browser",
+                Path("/opt/homebrew/bin/ego-browser"),
+                Path("/usr/local/bin/ego-browser"),
+            ]
+        )
+    elif sys.platform == "win32":
+        candidates.append(
+            home / ".local" / "share" / "ego" / "active_version_dir" / "ego-browser.exe"
+        )
+
+    for candidate in candidates:
+        if candidate.exists():
+            return str(candidate)
+
+    return "ego-browser"
+
+
+def resolve_script_dir() -> Path:
+    """Resolve the directory used to store generated round-*.mjs scripts."""
+    override = os.getenv("EGO_AGENT_DIR", "").strip()
+    if override:
+        return Path(override).expanduser()
+    return Path.home() / "ego-agent"
+
 
 # ── Configuration ──────────────────────────────────────────────────────────────
-EGO_BROWSER = r"C:\Users\ezury\.local\share\ego\active_version_dir\ego-browser"
+EGO_BROWSER = resolve_ego_browser()
 OLLAMA_URL  = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434/v1")
 MODEL       = os.getenv("OLLAMA_MODEL",     "qwen3.8:27b")
 MAX_STEPS   = int(os.getenv("EGO_MAX_STEPS", "25"))
 EGO_TIMEOUT = int(os.getenv("EGO_CMD_TIMEOUT", "120"))
-SCRIPT_DIR  = Path(os.getenv("EGO_AGENT_DIR", r"C:\Users\ezury\ego-agent"))
-SCRIPT_DIR.mkdir(parents=True, exist_ok=True)
+SCRIPT_DIR  = resolve_script_dir()
 
-from openai import OpenAI
-client = OpenAI(base_url=OLLAMA_URL, api_key="ollama")
+client: Optional[Any] = None
+
+
+def get_client() -> Any:
+    """Return the OpenAI-compatible Ollama client (lazily constructed)."""
+    global client
+    if client is None:
+        from openai import OpenAI
+
+        client = OpenAI(base_url=OLLAMA_URL, api_key="ollama")
+    return client
 
 # ── System prompt ───────────────────────────────────────────────────────────────
 SYSTEM_PROMPT = """\
@@ -92,14 +156,15 @@ def run_script(script: str, round_no: int) -> str:
     stdout/stderr are returned so the model can read the results and plan the
     next round.
     """
-    SCRIPT_DIR.mkdir(parents=True, exist_ok=True)
-    script_path = SCRIPT_DIR / f"round-{round_no:02d}.mjs"
+    script_dir = Path(SCRIPT_DIR).expanduser()
+    script_dir.mkdir(parents=True, exist_ok=True)
+    script_path = script_dir / f"round-{round_no:02d}.mjs"
     script_path.write_text(script, encoding="utf-8")
 
-    # e.g. file:///C:/Users/ezury/ego-agent/round-01.mjs
-    url = script_path.as_uri()
+    # e.g. file:///Users/<user>/ego-agent/round-01.mjs
+    url = script_path.resolve().as_uri()
     code = f"await import('{url}')"
-    cmd = [EGO_BROWSER, "nodejs", "-e", code]
+    cmd = [str(EGO_BROWSER), "nodejs", "-e", code]
 
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=EGO_TIMEOUT)
@@ -177,7 +242,7 @@ def run_task(user_prompt: str) -> None:
     for step in range(1, MAX_STEPS + 1):
         print(f"  step {step}/{MAX_STEPS} …", flush=True)
 
-        resp = client.chat.completions.create(
+        resp = get_client().chat.completions.create(
             model=MODEL,
             messages=messages,
             tools=TOOLS,
@@ -213,7 +278,7 @@ def run_task(user_prompt: str) -> None:
                 parsed = {}
 
             if name == "task_done":
-                summary = (parsed.get("summary", "") or "").strip()
+                summary = (parsed.get("result") or parsed.get("summary") or "").strip()
                 print(f"  ✅ COMPLETE: {summary or 'Task finished.'}")
                 messages.append({"role": "tool", "tool_call_id": tc.id, "content": summary or "Task finished."})
                 task_done = True
@@ -248,7 +313,7 @@ def main() -> None:
   🌐 ego-agent  —  local AI browser automation
      model   : {MODEL}
      ollama  : {OLLAMA_URL}
-     browser : ego-browser
+     browser : {EGO_BROWSER}
 
      Type a task and press Enter.
      Examples:

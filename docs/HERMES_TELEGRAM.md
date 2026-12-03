@@ -66,7 +66,10 @@ TELEGRAM_ALLOWED_CHAT_IDS=123456789
 ### 2-3. macOS에서 `stockbot` 백그라운드 구동 (절전 방지 포함)
 ```bash
 # 대시보드 + HTTP API(127.0.0.1:8501) + 08:00/09:00/15:15 스케줄러 + 텔레그램 자동 푸시 알림
-caffeinate -i .venv/bin/python -m stockbot.dashboard --broker kis --auto-start
+./scripts/run_dashboard_macos.sh --broker kis --auto-start
+
+# 또는 macOS launchd(LaunchAgent) 상시 백그라운드 서비스로 등록:
+./scripts/install_launchagent_macos.sh --broker kis
 ```
 *(실주문 활성화 시 `--live`, 한투 실전 서버 전환 시 `--kis-live` 또는 `.env`에서 `KIS_IS_MOCK=false` 설정)*
 

@@ -22,8 +22,9 @@ from __future__ import annotations
 
 import argparse
 import logging
+import signal
 import sys
-import time
+import threading
 from typing import Optional
 
 from stockbot.broker import make_broker
@@ -67,12 +68,12 @@ def parse_args(argv=None) -> argparse.Namespace:
     p.add_argument("--scan-label", default="manual", help="스캔 라벨 (08:00 / 09:00 / manual)")
     p.add_argument("--top-n", type=int, default=None, help="조회할 상위 종목 수 (기본 10)")
     p.add_argument("--min-volume", type=int, default=None, help="최소 거래량 필터 (기본 100,000)")
-    p.add_argument("--min-return", type=float, default=None, help="최소 수익률 % 필터 (기본 2.0)")
+    p.add_argument("--min-return", type=float, default=None, help="최소 수익률 %% 필터 (기본 2.0)")
     p.add_argument("--require-tech", action="store_true", help="정배열/골든크로스/신고가 충족 종목만 엄격 선별")
     p.add_argument("--no-tech", action="store_true", help="차트 기술적 분석 비활성화 (수급·수익률만 사용)")
     p.add_argument("--max-buy", type=int, default=None, help="아침 자동매수 최대 종목 수 (기본 3)")
-    p.add_argument("--take-profit", type=float, default=None, help="목표 익절률 % (기본 5.0)")
-    p.add_argument("--stop-loss", type=float, default=None, help="손절 기준 % (기본 3.0)")
+    p.add_argument("--take-profit", type=float, default=None, help="목표 익절률 %% (기본 5.0)")
+    p.add_argument("--stop-loss", type=float, default=None, help="손절 기준 %% (기본 3.0)")
     p.add_argument("--liquidation-time", default=None, help="당일 전량 청산 시각 KST (기본 15:15)")
     p.add_argument("--monitor-interval", type=int, default=None, help="장중 모니터링 주기(초, 기본 30)")
     p.add_argument(
@@ -214,6 +215,16 @@ def _run_daytrade(cfg: Config, run_once: bool, enable_tg_bot: bool = False) -> i
         cfg.stop_loss_pct * 100,
         cfg.liquidation_time,
     )
+    stop_event = threading.Event()
+
+    def _handle_stop(signum: int, _frame: object) -> None:
+        log.info("DayTrader 종료 시그널 수신 (signal=%s)", signum)
+        stop_event.set()
+
+    prev_sigterm = None
+    if hasattr(signal, "SIGTERM") and threading.current_thread() is threading.main_thread():
+        prev_sigterm = signal.signal(signal.SIGTERM, _handle_stop)
+
     try:
         if run_once:
             res = trader.tick(allow_weekends=True)
@@ -222,15 +233,18 @@ def _run_daytrade(cfg: Config, run_once: bool, enable_tg_bot: bool = False) -> i
             return 0
 
         interval = max(5, int(cfg.monitor_interval_seconds))
-        while True:
+        while not stop_event.is_set():
             res = trader.tick()
             if res["actions"]:
                 log.info("Tick %s -> %s", res["time"], res["actions"])
-            time.sleep(interval)
+            stop_event.wait(interval)
+        return 0
     except KeyboardInterrupt:
         log.info("DayTrader 사용자 중지 (Ctrl+C)")
         return 0
     finally:
+        if prev_sigterm is not None and hasattr(signal, "SIGTERM"):
+            signal.signal(signal.SIGTERM, prev_sigterm)
         if tg_bot is not None:
             tg_bot.stop()
         trader.stop_scheduler()

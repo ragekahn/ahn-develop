@@ -27,6 +27,7 @@ import urllib.parse
 import urllib.request
 from typing import Any, Callable, Dict, Optional
 
+from ..http_utils import urlopen as _urlopen
 from ..logger import get_logger
 from ..models import (
     AccountState,
@@ -103,7 +104,8 @@ class KISBroker(Broker):
 
         self._is_mock = bool(is_mock)
         self._base_url = self.MOCK_BASE_URL if self._is_mock else self.LIVE_BASE_URL
-        self._token_cache_path = (token_cache_path or "").strip()
+        raw_cache_path = (token_cache_path or "").strip()
+        self._token_cache_path = os.path.expanduser(raw_cache_path) if raw_cache_path else ""
         self._timeout = float(timeout)
         self._max_retries = max(1, int(max_retries))
         self._http_request_fn = http_request_fn or self._default_http_request
@@ -174,6 +176,11 @@ class KISBroker(Broker):
                 os.makedirs(parent, exist_ok=True)
             with open(self._token_cache_path, "w", encoding="utf-8") as f:
                 json.dump(existing, f, ensure_ascii=False, indent=2)
+            if os.name == "posix":
+                try:
+                    os.chmod(self._token_cache_path, 0o600)
+                except OSError:
+                    pass
         except Exception as exc:
             self.log.warning("Could not persist KIS token cache: %s", exc)
 
@@ -306,7 +313,7 @@ class KISBroker(Broker):
         payload = json.dumps(body).encode("utf-8") if body is not None else None
         req = urllib.request.Request(url, data=payload, headers=headers, method=method)
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with _urlopen(req, timeout=timeout) as resp:
                 raw = resp.read().decode("utf-8", errors="replace")
         except urllib.error.HTTPError as exc:  # pragma: no cover - network
             detail = exc.read().decode("utf-8", "replace") if exc.fp else ""

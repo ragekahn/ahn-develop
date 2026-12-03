@@ -3,9 +3,57 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import List, Optional
 
-from dotenv import load_dotenv
+try:
+    from dotenv import load_dotenv as _dotenv_load
+except ImportError:  # pragma: no cover - optional fallback for zero-dep runs
+    _dotenv_load = None
+
+
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _load_dotenv_file(dotenv_path: Optional[str] = None) -> None:
+    """Load environment variables from ``.env`` (CWD or repository root)."""
+    target: Optional[Path] = None
+    if dotenv_path:
+        target = Path(dotenv_path).expanduser()
+    else:
+        cwd_env = Path.cwd() / ".env"
+        root_env = _PROJECT_ROOT / ".env"
+        if cwd_env.is_file():
+            target = cwd_env
+        elif root_env.is_file():
+            target = root_env
+
+    if _dotenv_load is not None:
+        if target is not None:
+            _dotenv_load(str(target))
+        else:
+            _dotenv_load()
+        return
+
+    if target is None or not target.is_file():
+        return
+    try:
+        for raw_line in target.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            key = key.strip()
+            val = val.strip().strip('"').strip("'")
+            if key and key not in os.environ:
+                os.environ[key] = val
+    except OSError:
+        pass
+
+
+def _expand_path(raw: str) -> str:
+    cleaned = (raw or "").strip()
+    return os.path.expanduser(cleaned) if cleaned else ""
 
 
 def _env_bool(name: str, default: bool) -> bool:
@@ -101,7 +149,7 @@ class Config:
 
     @classmethod
     def from_env(cls, dotenv_path: str | None = None) -> "Config":
-        load_dotenv(dotenv_path)
+        _load_dotenv_file(dotenv_path)
         symbols_raw = os.getenv("SYMBOLS", "")
         symbols = [s.strip() for s in symbols_raw.split(",") if s.strip()]
 
@@ -147,13 +195,15 @@ class Config:
             tech_pool_size=_env_int("TECH_POOL_SIZE", 25),
             monitor_interval_seconds=_env_int("MONITOR_INTERVAL_SECONDS", 30),
             daytrade_liquidate_all=_env_bool("DAYTRADE_LIQUIDATE_ALL", False),
-            scan_store_path=os.getenv("SCAN_STORE_PATH", "").strip(),
+            scan_store_path=_expand_path(os.getenv("SCAN_STORE_PATH", "")),
             kis_app_key=os.getenv("KIS_APP_KEY", "").strip(),
             kis_app_secret=os.getenv("KIS_APP_SECRET", "").strip(),
             kis_account_no=os.getenv("KIS_ACCOUNT_NO", "").strip(),
             kis_account_prdt_cd=os.getenv("KIS_ACCOUNT_PRDT_CD", "01").strip() or "01",
             kis_is_mock=_env_bool("KIS_IS_MOCK", True),
-            kis_token_cache_path=os.getenv("KIS_TOKEN_CACHE_PATH", ".kis_token_cache.json").strip(),
+            kis_token_cache_path=_expand_path(
+                os.getenv("KIS_TOKEN_CACHE_PATH", ".kis_token_cache.json")
+            ),
             telegram_bot_token=os.getenv("TELEGRAM_BOT_TOKEN", "").strip(),
             telegram_chat_id=os.getenv("TELEGRAM_CHAT_ID", "").strip(),
             telegram_allowed_chat_ids=[

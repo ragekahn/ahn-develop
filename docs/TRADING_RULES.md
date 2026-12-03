@@ -151,20 +151,29 @@ DAYTRADE_LIQUIDATE_ALL=false
 SCAN_STORE_PATH=.stockbot_scans.json
 ```
 
-### 자주 쓰는 실행 명령
-```powershell
-# 웹 대시보드 실행 (http://127.0.0.1:8501)
-.\.venv\Scripts\python.exe -m stockbot.dashboard --broker tossinvest
+### 자주 쓰는 실행 명령 (macOS / Linux)
+```bash
+# 초기 세팅 (.venv 생성 + 의존성 설치 + 테스트 검증)
+./scripts/setup_macos.sh
+
+# 웹 대시보드 실행 (http://127.0.0.1:8501, macOS 절전 방지 포함)
+./scripts/run_dashboard_macos.sh --broker kis --auto-start
+# 토스증권 사용 시:
+./scripts/run_dashboard_macos.sh --broker tossinvest
 
 # 보유종목 조회
-.\.venv\Scripts\python.exe main_trading.py --mode holdings --broker tossinvest
+.venv/bin/python main_trading.py --mode holdings --broker kis
 
 # 급등주 TOP 10 스캔 (수급 + 수익률 + 차트 기술적 분석)
-.\.venv\Scripts\python.exe main_trading.py --mode scan
+.venv/bin/python main_trading.py --mode scan
 
 # 급등주 TOP 10 엄격 스캔 (정배열/골든크로스/신고가 충족 종목만)
-.\.venv\Scripts\python.exe main_trading.py --mode scan --require-tech
+.venv/bin/python main_trading.py --mode scan --require-tech
 
 # 08:00·09:00·15:15 자동 당일매매 (기본 DRY_RUN, 실주문은 --live 추가)
-.\.venv\Scripts\python.exe main_trading.py --mode daytrade --broker tossinvest
+./scripts/run_daytrade_macos.sh --broker kis
+
+# macOS 백그라운드 상시 실행 (LaunchAgent 등록 / 해제)
+./scripts/install_launchagent_macos.sh --broker kis
+./scripts/install_launchagent_macos.sh --uninstall
 ```
