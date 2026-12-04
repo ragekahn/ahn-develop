@@ -13,7 +13,7 @@ import re
 import urllib.request
 from abc import ABC, abstractmethod
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import datetime, time as dtime
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence
 from zoneinfo import ZoneInfo
 
@@ -332,6 +332,234 @@ class NaverMarketScreener(MarketScreener):
             trading_value = est_value
 
         prev_close = price / (1.0 + change_pct / 100.0) if (1.0 + change_pct / 100.0) > 0 else price
+
+        return ScreenedStock(
+            symbol=symbol,
+            name=name,
+            market=market,
+            price=price,
+            change_pct=change_pct,
+            volume=volume,
+            trading_value=trading_value,
+            prev_close=round(prev_close, 2),
+            scanned_at=now,
+            scan_label=label,
+        )
+
+
+def detect_krx_session(now: Optional[datetime] = None) -> str:
+    """Classify the current KST time into Korean equity trading sessions.
+
+    Returns one of:
+      * ``"PRE_MARKET_NXT"`` (08:00~08:29 KST — Nextrade pre-market)
+      * ``"PRE_MARKET_NXT_AND_AUCTION"`` (08:30~08:59 KST — NXT + KRX pre-open auction)
+      * ``"REGULAR_KRX"`` (09:00~15:29 KST — KRX regular session)
+      * ``"AFTER_MARKET_NXT"`` (15:30~19:59 KST — Nextrade after-market)
+      * ``"CLOSED"`` (weekends / overnight)
+    """
+    dt = now.astimezone(_KST) if now is not None else datetime.now(_KST)
+    if dt.weekday() >= 5:
+        return "CLOSED"
+    t = dt.time()
+    if dtime(8, 0) <= t < dtime(8, 30):
+        return "PRE_MARKET_NXT"
+    if dtime(8, 30) <= t < dtime(9, 0):
+        return "PRE_MARKET_NXT_AND_AUCTION"
+    if dtime(9, 0) <= t < dtime(15, 30):
+        return "REGULAR_KRX"
+    if dtime(15, 30) <= t < dtime(20, 0):
+        return "AFTER_MARKET_NXT"
+    return "CLOSED"
+
+
+class KISMarketScreener(MarketScreener):
+    """Session-aware real-time screener backed by KIS OpenAPI ranking TRs.
+
+    Automatically switches data sources by KST session so 08:00 pre-market scans
+    fetch live Nextrade (``NX``) / expected-match prices rather than yesterday's
+    KRX close, and 09:00~15:30 scans fetch live KRX (``J``) rankings.
+    Falls back cleanly to :class:`NaverMarketScreener` if KIS calls fail.
+    """
+
+    def __init__(
+        self,
+        kis_broker: Any,
+        fallback: Optional[MarketScreener] = None,
+        min_volume: int = 100_000,
+        min_return_pct: float = 2.0,
+        min_price: float = 1_000.0,
+        exclude_etf_spac: bool = True,
+        data_provider: Optional[DataProvider] = None,
+        enable_technical_analysis: bool = True,
+        require_technical_signal: bool = False,
+        technical_weight: float = 0.40,
+        tech_pool_size: int = 25,
+        now_fn: Optional[Callable[[], datetime]] = None,
+    ) -> None:
+        self._kis = kis_broker
+        self._fallback = fallback
+        self.min_volume = int(min_volume)
+        self.min_return_pct = float(min_return_pct)
+        self.min_price = float(min_price)
+        self.exclude_etf_spac = bool(exclude_etf_spac)
+        self.data_provider = data_provider
+        self.enable_technical_analysis = bool(enable_technical_analysis)
+        self.require_technical_signal = bool(require_technical_signal)
+        self.technical_weight = max(0.0, min(1.0, float(technical_weight)))
+        self.tech_pool_size = max(1, int(tech_pool_size))
+        self._now_fn = now_fn or (lambda: datetime.now(_KST))
+
+    def scan(
+        self,
+        top_n: int = 10,
+        label: str = "manual",
+        min_volume: Optional[int] = None,
+        min_return_pct: Optional[float] = None,
+    ) -> ScanSnapshot:
+        vol_floor = self.min_volume if min_volume is None else int(min_volume)
+        ret_floor = self.min_return_pct if min_return_pct is None else float(min_return_pct)
+        now = self._now_fn()
+        session = detect_krx_session(now)
+
+        merged: Dict[str, ScreenedStock] = {}
+
+        def _ingest(rows: Sequence[Dict[str, Any]], market_tag: str) -> None:
+            for row in rows:
+                stock = self._parse_kis_row(row, market=market_tag, now=now, label=label)
+                if stock is None:
+                    continue
+                if self.exclude_etf_spac and is_etf_or_spac(stock.name, stock.symbol):
+                    continue
+                if stock.price < self.min_price:
+                    continue
+                existing = merged.get(stock.symbol)
+                if existing is None or stock.volume > existing.volume or (
+                    existing.volume == 0 and stock.change_pct > existing.change_pct
+                ):
+                    merged[stock.symbol] = stock
+
+        def _safe_fetch(fn_name: str, *args: Any) -> List[Dict[str, Any]]:
+            fn = getattr(self._kis, fn_name, None)
+            if not callable(fn):
+                return []
+            try:
+                rows = fn(*args)
+                return list(rows) if isinstance(rows, list) else []
+            except Exception as exc:
+                _log.warning("KIS screener %s%s failed: %s", fn_name, args, exc)
+                return []
+
+        if session == "PRE_MARKET_NXT":
+            _ingest(_safe_fetch("get_fluctuation_rank", "NX"), "NXT")
+            _ingest(_safe_fetch("get_volume_rank", "NX"), "NXT")
+        elif session == "PRE_MARKET_NXT_AND_AUCTION":
+            _ingest(_safe_fetch("get_fluctuation_rank", "NX"), "NXT")
+            _ingest(_safe_fetch("get_volume_rank", "NX"), "NXT")
+            _ingest(_safe_fetch("get_expected_match_rank"), "KRX_EXP")
+        elif session == "AFTER_MARKET_NXT":
+            _ingest(_safe_fetch("get_fluctuation_rank", "NX"), "NXT")
+            _ingest(_safe_fetch("get_volume_rank", "NX"), "NXT")
+        else:
+            # REGULAR_KRX (09:00~15:29) or CLOSED
+            _ingest(_safe_fetch("get_fluctuation_rank", "J"), "KRX")
+            _ingest(_safe_fetch("get_volume_rank", "J"), "KRX")
+
+        if not merged:
+            if self._fallback is not None:
+                _log.info("KIS screener returned 0 candidates (%s); falling back to Naver", session)
+                return self._fallback.scan(
+                    top_n=top_n,
+                    label=label,
+                    min_volume=min_volume,
+                    min_return_pct=min_return_pct,
+                )
+            return ScanSnapshot(
+                label=label,
+                scanned_at=now,
+                stocks=[],
+                source=f"kis:{session}",
+            )
+
+        # In pre/after-market sessions, volume is naturally lighter than full-day KRX volume
+        eff_vol_floor = (
+            min(vol_floor, 1_000)
+            if session in ("PRE_MARKET_NXT", "PRE_MARKET_NXT_AND_AUCTION", "AFTER_MARKET_NXT")
+            else vol_floor
+        )
+        strict = [
+            s
+            for s in merged.values()
+            if s.change_pct >= ret_floor and s.volume >= eff_vol_floor
+        ]
+        if len(strict) < top_n:
+            strict_syms = {s.symbol for s in strict}
+            relaxed = [
+                s
+                for s in merged.values()
+                if s.symbol not in strict_syms and s.change_pct > 0
+            ]
+            combined = score_candidates(strict) + score_candidates(relaxed)
+        else:
+            combined = score_candidates(strict)
+
+        if self.enable_technical_analysis and self.data_provider is not None and combined:
+            pool_limit = max(int(top_n), self.tech_pool_size)
+            combined = enrich_with_technical_analysis(
+                combined[:pool_limit],
+                data_provider=self.data_provider,
+                technical_weight=self.technical_weight,
+                require_technical_signal=self.require_technical_signal,
+            )
+
+        src = f"kis:{session}+chart" if (self.enable_technical_analysis and self.data_provider is not None) else f"kis:{session}"
+        return ScanSnapshot(
+            label=label,
+            scanned_at=now,
+            stocks=combined[: max(1, int(top_n))],
+            source=src,
+        )
+
+    @staticmethod
+    def _parse_kis_row(
+        row: Dict[str, Any], market: str, now: datetime, label: str
+    ) -> Optional[ScreenedStock]:
+        symbol = str(
+            row.get("stck_shrn_iscd")
+            or row.get("mksc_shrn_iscd")
+            or row.get("pdno")
+            or ""
+        ).strip()
+        if not symbol or not is_korean_symbol(symbol):
+            return None
+
+        name = str(row.get("hts_kor_isnm") or row.get("prdt_name") or symbol).strip()
+        price = _parse_number(row.get("stck_prpr") or row.get("antc_cnpr"))
+        if price <= 0:
+            return None
+
+        change_pct = _parse_number(row.get("prdy_ctrt") or row.get("antc_cntg_prdy_ctrt"))
+        sign = str(row.get("prdy_vrss_sign") or "").strip()
+        if sign in ("4", "5") and change_pct > 0:
+            change_pct = -change_pct
+
+        volume = int(
+            _parse_number(
+                row.get("acml_vol")
+                or row.get("antc_vol")
+                or row.get("cntg_vol")
+            )
+        )
+        trading_value = _parse_number(row.get("acml_tr_pbmn"))
+        if trading_value <= 0:
+            trading_value = price * volume
+
+        prev_close = _parse_number(row.get("stck_sdpr"))
+        if prev_close <= 0:
+            prev_close = (
+                price / (1.0 + change_pct / 100.0)
+                if (1.0 + change_pct / 100.0) > 0
+                else price
+            )
 
         return ScreenedStock(
             symbol=symbol,

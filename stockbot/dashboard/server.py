@@ -164,10 +164,12 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                 )
             elif route == "/api/bars":
                 self._handle_bars(params)
+            elif route == "/api/quote":
+                self._handle_quote(params)
             elif route in ("/api/account", "/api/holdings"):
                 self._handle_holdings()
             elif route == "/api/screener/top10":
-                self._handle_screener_get()
+                self._handle_screener_get(params)
             elif route == "/api/daytrade/status":
                 self._send_json(self.state.daytrader.status_dict())
             else:
@@ -208,10 +210,12 @@ class DashboardHandler(SimpleHTTPRequestHandler):
         bars = self.state.data_provider.get_bars(symbol, interval, limit)
         closes = [b.close for b in bars]
         tech = analyze_bars(bars)
+        live_quote = self.state.daytrader.get_realtime_quote(symbol)
         self._send_json(
             {
                 "symbol": symbol,
                 "is_korean": is_korean_symbol(symbol),
+                "live_quote": live_quote,
                 "bars": [_bar_to_dict(b) for b in bars],
                 "sma_short": compute_sma(closes, sma_short),
                 "sma_long": compute_sma(closes, sma_long),
@@ -220,12 +224,31 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             }
         )
 
+    def _handle_quote(self, params: Dict[str, List[str]]) -> None:
+        raw_single = (params.get("symbol", [None])[0] or "").strip()
+        raw_multi = (params.get("symbols", [None])[0] or "").strip()
+        if raw_single:
+            quote = self.state.daytrader.get_realtime_quote(raw_single)
+            self._send_json(quote)
+            return
+        if raw_multi:
+            syms = [s.strip() for s in raw_multi.split(",") if s.strip()][:20]
+            quotes = [self.state.daytrader.get_realtime_quote(s) for s in syms]
+            self._send_json({"quotes": quotes})
+            return
+        self._send_error_json("query parameter 'symbol' or 'symbols' is required", 400)
+
     def _handle_holdings(self) -> None:
         summary = self.state.daytrader.get_holdings()
         self._send_json(summary.to_dict())
 
-    def _handle_screener_get(self) -> None:
+    def _handle_screener_get(self, params: Optional[Dict[str, List[str]]] = None) -> None:
         dt = self.state.daytrader
+        refresh = ((params or {}).get("refresh", ["false"])[0] or "").strip().lower() in {
+            "1", "true", "yes"
+        }
+        if refresh:
+            dt.run_scan(label="manual")
         scans = dt.get_today_scans()
         picks = dt.get_momentum_candidates(max_picks=dt.config.top_n)
         self._send_json(

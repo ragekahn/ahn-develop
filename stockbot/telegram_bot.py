@@ -99,7 +99,7 @@ class TelegramNotifier:
         if not self.enabled:
             return False
         lines = [
-            f"📊 [급등주 TOP {len(snapshot.stocks)}] ({snapshot.label} | {snapshot.scanned_at.strftime('%H:%M KST')})",
+            f"📊 [급등주 TOP {len(snapshot.stocks)}] ({snapshot.label} | {snapshot.scanned_at.strftime('%H:%M KST')} | {snapshot.source})",
             "",
         ]
         for idx, s in enumerate(snapshot.stocks[:10], start=1):
@@ -302,6 +302,7 @@ class TelegramCommandBot:
                 "🤖 stockbot 텔레그램 수동 명령어\n"
                 "/status — 현재 상태 · 모드 · 스케줄러\n"
                 "/holdings — 내 보유종목 (당일/장기 구분)\n"
+                "/price <종목코드> — 실시간 현재가 조회 (KIS KRX+NXT 통합)\n"
                 "/scan [08:00|09:00] — 급등주 TOP 10 + 차트 신호\n"
                 "/buy <종목코드> [수량] — 수동 매수\n"
                 "/sell <종목코드> [수량] — 수동 매도\n"
@@ -343,6 +344,22 @@ class TelegramCommandBot:
             if not summary.holdings:
                 lines.append("보유 중인 종목이 없습니다.")
             return "\n".join(lines)
+
+        if cmd in ("/price", "/quote"):
+            if not args:
+                return "사용법: /price <6자리 종목코드>  (예: /price 005930)"
+            q = self.daytrader.get_realtime_quote(args[0])
+            if not q.get("price"):
+                return f"❌ {args[0]} 실시간 시세를 조회하지 못했습니다."
+            chg = q.get("change_pct")
+            chg_str = f" ({chg:+.2f}%)" if isinstance(chg, (int, float)) else ""
+            vol = q.get("volume")
+            vol_str = f" | 거래량 {int(vol):,d}주" if vol else ""
+            return (
+                f"💹 {q.get('name') or q['symbol']} ({q['symbol']})\n"
+                f"- 현재가: {float(q['price']):,.0f}원{chg_str}{vol_str}\n"
+                f"- 세션: {q.get('session')} | 소스: {q.get('source')}"
+            )
 
         if cmd == "/scan":
             label = args[0] if args else "manual"

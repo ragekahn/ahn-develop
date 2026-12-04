@@ -41,18 +41,61 @@ class NaverDataProvider(DataProvider):
     def __init__(self) -> None:
         self.log = get_logger()
 
-    def get_price(self, symbol: str) -> Optional[float]:
-        """Fetch the latest real-time/intraday spot price for a KRX symbol."""
+    def get_quote(self, symbol: str) -> dict:
+        """Fetch Naver spot quote, preferring live NXT pre/after-market price when open."""
         url = self.BASIC_URL.format(symbol=urllib.parse.quote(symbol.strip()))
         try:
             data = _http_get_json(url, timeout=10.0)
-            if isinstance(data, dict):
-                for key in ("closePrice", "currentPrice", "nowPrice"):
-                    raw = data.get(key)
-                    if raw not in (None, ""):
-                        return float(str(raw).replace(",", ""))
         except Exception as exc:  # pragma: no cover - network
-            self.log.debug("Naver spot price failed for %s: %s", symbol, exc)
+            self.log.debug("Naver spot quote failed for %s: %s", symbol, exc)
+            return {}
+        if not isinstance(data, dict):
+            return {}
+
+        # Prefer NXT pre/after-market real-time price whenever over-market session is OPEN
+        over = data.get("overMarketPriceInfo")
+        if isinstance(over, dict) and str(over.get("overMarketStatus") or "").upper() == "OPEN":
+            over_price = over.get("overPrice")
+            if over_price not in (None, ""):
+                try:
+                    p = float(str(over_price).replace(",", ""))
+                    if p > 0:
+                        ratio_raw = str(over.get("fluctuationsRatio") or "0").replace(",", "")
+                        return {
+                            "symbol": symbol.strip(),
+                            "name": str(data.get("stockName") or "").strip(),
+                            "price": p,
+                            "change_pct": float(ratio_raw) if ratio_raw else 0.0,
+                            "session": str(over.get("tradingSessionType") or "OVER_MARKET"),
+                            "source": "naver:over_market",
+                        }
+                except (TypeError, ValueError):
+                    pass
+
+        for key in ("closePrice", "currentPrice", "nowPrice"):
+            raw = data.get(key)
+            if raw not in (None, ""):
+                try:
+                    p = float(str(raw).replace(",", ""))
+                    if p > 0:
+                        ratio_raw = str(data.get("fluctuationsRatio") or "0").replace(",", "")
+                        return {
+                            "symbol": symbol.strip(),
+                            "name": str(data.get("stockName") or "").strip(),
+                            "price": p,
+                            "change_pct": float(ratio_raw) if ratio_raw else 0.0,
+                            "session": str(data.get("marketStatus") or "REGULAR"),
+                            "source": "naver:basic",
+                        }
+                except (TypeError, ValueError):
+                    continue
+        return {}
+
+    def get_price(self, symbol: str) -> Optional[float]:
+        """Fetch the latest real-time/intraday spot price for a KRX symbol."""
+        quote = self.get_quote(symbol)
+        if quote.get("price"):
+            return float(quote["price"])
         try:
             bars = self.get_bars(symbol, "1d", 1)
             return bars[-1].close if bars else None
@@ -198,6 +241,12 @@ class MultiMarketDataProvider(DataProvider):
         if self._us is None:
             self._us = YFinanceDataProvider()
         return self._us
+
+    def get_quote(self, symbol: str) -> dict:
+        if is_korean_symbol(symbol):
+            return self._kr_provider().get_quote(symbol)
+        p = self.get_price(symbol)
+        return {"symbol": symbol.strip(), "price": p, "source": "yfinance"} if p else {}
 
     def get_price(self, symbol: str) -> Optional[float]:
         if is_korean_symbol(symbol):

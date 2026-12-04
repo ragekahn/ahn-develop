@@ -115,6 +115,9 @@ class KISBroker(Broker):
         self._min_interval = 1.05 if self._is_mock else 0.08
         self._lock = threading.RLock()
         self._last_request_ts = 0.0
+        self._balance_cache: Optional[Dict[str, Any]] = None
+        self._balance_cache_ts: float = 0.0
+        self._balance_cache_ttl: float = 2.0
 
         self._access_token: Optional[str] = None
         self._token_expires_at: float = 0.0
@@ -278,8 +281,8 @@ class KISBroker(Broker):
                         self.log.warning("KIS token expired, refreshing and retrying")
                         token = self.ensure_token(force_refresh=True)
                         continue
-                    # TPS rate limit -> exponential backoff retry (do not retry permanent errors like EGW02007)
-                    if "EGW00201" in msg or "HTTP 429" in msg:
+                    # TPS / ledger rate limit -> exponential backoff retry (EGW00201 / EGW00215 / HTTP 429)
+                    if "EGW00201" in msg or "EGW00215" in msg or "HTTP 429" in msg:
                         wait = (0.5 * (2**attempt)) if not self._is_mock else (1.2 * (attempt + 1))
                         self.log.warning("KIS rate limit (%s), retrying in %.1fs", tr_id, wait)
                         self._sleep_fn(wait)
@@ -288,9 +291,9 @@ class KISBroker(Broker):
 
                 if isinstance(data, dict):
                     msg_cd = str(data.get("msg_cd") or "")
-                    if msg_cd == "EGW00201":
+                    if msg_cd in ("EGW00201", "EGW00215"):
                         wait = (0.5 * (2**attempt)) if not self._is_mock else (1.2 * (attempt + 1))
-                        self.log.warning("KIS EGW00201 rate limit on %s, retrying in %.1fs", tr_id, wait)
+                        self.log.warning("KIS %s rate limit on %s, retrying in %.1fs", msg_cd, tr_id, wait)
                         self._sleep_fn(wait)
                         last_exc = KISAPIError(f"KIS {tr_id} rate limit: {data.get('msg1')}")
                         continue
@@ -323,35 +326,62 @@ class KISBroker(Broker):
         return json.loads(raw) if raw else {}
 
     # -- Real-time quote helper (FHKST01010100) --------------------------
-    def get_quote(self, symbol: str) -> Dict[str, float]:
-        """Fetch real-time KRX spot price and daily upper/lower limits via KIS.
+    def get_quote(self, symbol: str, market_code: str = "auto") -> Dict[str, Any]:
+        """Fetch real-time spot quote and daily limits via KIS ``inquire-price``.
 
-        TR ID ``FHKST01010100`` works on both live and mock KIS servers.
-        Returns an empty dict if the call fails so callers can gracefully fall back.
+        ``market_code="auto"`` queries ``UN`` (KRX + NXT unified 08:00~20:00)
+        first on live servers and falls back to ``J`` (KRX) if unavailable.
         """
         code = (symbol or "").strip()
         if not (len(code) == 6 and code.isdigit()):
             return {}
-        try:
-            data = self._api_call(
-                "GET",
-                "/uapi/domestic-stock/v1/quotations/inquire-price",
-                tr_id="FHKST01010100",
-                params={
-                    "FID_COND_MRKT_DIV_CODE": "J",
-                    "FID_INPUT_ISCD": code,
-                },
-            )
-        except Exception as exc:
-            self.log.debug("KIS inquire-price failed for %s: %s", code, exc)
+
+        if market_code == "auto":
+            codes_to_try = ("J",) if self._is_mock else ("UN", "J")
+        else:
+            codes_to_try = (market_code.upper(),)
+
+        out: Optional[Dict[str, Any]] = None
+        used_mkt = codes_to_try[0]
+        for mkt in codes_to_try:
+            try:
+                data = self._api_call(
+                    "GET",
+                    "/uapi/domestic-stock/v1/quotations/inquire-price",
+                    tr_id="FHKST01010100",
+                    params={
+                        "FID_COND_MRKT_DIV_CODE": mkt,
+                        "FID_INPUT_ISCD": code,
+                    },
+                )
+            except Exception as exc:
+                self.log.debug("KIS inquire-price(%s) failed for %s: %s", mkt, code, exc)
+                continue
+            cand = data.get("output") if isinstance(data, dict) else None
+            if isinstance(cand, dict) and _to_float(cand.get("stck_prpr")) > 0:
+                out = cand
+                used_mkt = mkt
+                break
+
+        if not out:
             return {}
-        out = data.get("output") if isinstance(data, dict) else None
-        if not isinstance(out, dict):
-            return {}
+
         price = _to_float(out.get("stck_prpr"))
-        if price <= 0:
-            return {}
-        quote: Dict[str, float] = {"price": price}
+        quote: Dict[str, Any] = {
+            "symbol": code,
+            "price": price,
+            "change": _to_float(out.get("prdy_vrss")),
+            "change_pct": _to_float(out.get("prdy_ctrt")),
+            "volume": _to_int(out.get("acml_vol")),
+            "trading_value": _to_float(out.get("acml_tr_pbmn")),
+            "prev_close": _to_float(out.get("stck_sdpr")),
+            "open": _to_float(out.get("stck_oprc")),
+            "high": _to_float(out.get("stck_hgpr")),
+            "low": _to_float(out.get("stck_lwpr")),
+            "market": str(out.get("rprs_mrkt_kor_name") or "").strip(),
+            "market_code": used_mkt,
+            "source": f"kis:{used_mkt}",
+        }
         mx = _to_float(out.get("stck_mxpr"))
         ll = _to_float(out.get("stck_llam"))
         if mx > 0:
@@ -361,13 +391,111 @@ class KISBroker(Broker):
         return quote
 
     def get_price(self, symbol: str) -> Optional[float]:
-        """Return real-time KRX current price from KIS (or ``None``)."""
+        """Return real-time KRX/NXT current price from KIS (or ``None``)."""
         q = self.get_quote(symbol)
         p = q.get("price")
         return float(p) if p and p > 0 else None
 
+    # -- Real-time ranking APIs (KRX J & NXT NX) -------------------------
+    def get_fluctuation_rank(self, market_code: str = "J") -> list[Dict[str, Any]]:
+        """Fetch real-time top rising stocks (``FHPST01700000``).
+
+        Supports ``J`` (KRX regular 09:00~15:30) and ``NX`` (NXT pre/after-market 08:00~20:00).
+        """
+        if self._is_mock:
+            return []
+        data = self._api_call(
+            "GET",
+            "/uapi/domestic-stock/v1/ranking/fluctuation",
+            tr_id="FHPST01700000",
+            params={
+                "fid_rsfl_rate2": "",
+                "fid_cond_mrkt_div_code": market_code.upper(),
+                "fid_cond_scr_div_code": "20170",
+                "fid_input_iscd": "0000",
+                "fid_rank_sort_cls_code": "0",
+                "fid_input_cnt_1": "0",
+                "fid_prc_cls_code": "0",
+                "fid_input_price_1": "",
+                "fid_input_price_2": "",
+                "fid_vol_cnt": "",
+                "fid_trgt_cls_code": "0",
+                "fid_trgt_exls_cls_code": "0",
+                "fid_div_cls_code": "0",
+                "fid_rsfl_rate1": "",
+            },
+        )
+        rows = data.get("output") if isinstance(data, dict) else []
+        return [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
+
+    def get_volume_rank(self, market_code: str = "J") -> list[Dict[str, Any]]:
+        """Fetch real-time top volume stocks (``FHPST01710000``).
+
+        Supports ``J`` (KRX regular) and ``NX`` (NXT pre/after-market).
+        """
+        if self._is_mock:
+            return []
+        data = self._api_call(
+            "GET",
+            "/uapi/domestic-stock/v1/quotations/volume-rank",
+            tr_id="FHPST01710000",
+            params={
+                "FID_COND_MRKT_DIV_CODE": market_code.upper(),
+                "FID_COND_SCR_DIV_CODE": "20171",
+                "FID_INPUT_ISCD": "0000",
+                "FID_DIV_CLS_CODE": "0",
+                "FID_BLNG_CLS_CODE": "0",
+                "FID_TRGT_CLS_CODE": "111111111",
+                "FID_TRGT_EXLS_CLS_CODE": "0000000000",
+                "FID_INPUT_PRICE_1": "",
+                "FID_INPUT_PRICE_2": "",
+                "FID_VOL_CNT": "",
+                "FID_INPUT_DATE_1": "",
+            },
+        )
+        rows = data.get("output") if isinstance(data, dict) else []
+        return [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
+
+    def get_expected_match_rank(self) -> list[Dict[str, Any]]:
+        """Fetch KRX pre/post-market expected-match rising stocks (``FHPST01820000``)."""
+        if self._is_mock:
+            return []
+        data = self._api_call(
+            "GET",
+            "/uapi/domestic-stock/v1/ranking/exp-trans-updown",
+            tr_id="FHPST01820000",
+            params={
+                "fid_rank_sort_cls_code": "0",
+                "fid_cond_mrkt_div_code": "J",
+                "fid_cond_scr_div_code": "20182",
+                "fid_input_iscd": "0000",
+                "fid_div_cls_code": "0",
+                "fid_aply_rang_prc_1": "",
+                "fid_vol_cnt": "",
+                "fid_pbmn": "",
+                "fid_blng_cls_code": "0",
+                "fid_mkop_cls_code": "0",
+            },
+        )
+        rows = data.get("output") if isinstance(data, dict) else []
+        return [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
+
     # -- Balance helper --------------------------------------------------
-    def _inquire_balance(self) -> Dict[str, Any]:
+    def invalidate_balance_cache(self) -> None:
+        with self._lock:
+            self._balance_cache = None
+            self._balance_cache_ts = 0.0
+
+    def _inquire_balance(self, force_refresh: bool = False) -> Dict[str, Any]:
+        with self._lock:
+            now = time.monotonic()
+            if (
+                not force_refresh
+                and self._balance_cache is not None
+                and (now - self._balance_cache_ts) < self._balance_cache_ttl
+            ):
+                return self._balance_cache
+
         params = {
             "CANO": self._cano,
             "ACNT_PRDT_CD": self._prdt_cd,
@@ -381,12 +509,16 @@ class KISBroker(Broker):
             "CTX_AREA_FK100": "",
             "CTX_AREA_NK100": "",
         }
-        return self._api_call(
+        res = self._api_call(
             "GET",
             "/uapi/domestic-stock/v1/trading/inquire-balance",
             tr_id=self._tr("TTTC8434R", "VTTC8434R"),
             params=params,
         )
+        with self._lock:
+            self._balance_cache = res
+            self._balance_cache_ts = time.monotonic()
+        return res
 
     # -- Broker API ------------------------------------------------------
     def get_account(self) -> AccountState:
@@ -459,6 +591,7 @@ class KISBroker(Broker):
             tr_id=tr_id,
             body=body,
         )
+        self.invalidate_balance_cache()
         rt_cd = str(data.get("rt_cd", ""))
         out = data.get("output") if isinstance(data.get("output"), dict) else {}
         order.order_id = str(out.get("ODNO") or order.order_id or "")
@@ -495,4 +628,5 @@ class KISBroker(Broker):
             tr_id=self._tr("TTTC0013U", "VTTC0013U"),
             body=body,
         )
+        self.invalidate_balance_cache()
         return None

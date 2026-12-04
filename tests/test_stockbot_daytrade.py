@@ -963,6 +963,154 @@ def test_kis_live_quote_refreshes_price_and_submits_limit_order(tmp_path):
     assert order_body["ORD_QTY"] == "5"
 
 
+def test_kis_market_screener_uses_nxt_at_0800_and_krx_at_0905():
+    from stockbot.screener import KISMarketScreener, detect_krx_session
+
+    assert detect_krx_session(datetime(2026, 12, 4, 8, 5, tzinfo=KST)) == "PRE_MARKET_NXT"
+    assert detect_krx_session(datetime(2026, 12, 4, 8, 40, tzinfo=KST)) == "PRE_MARKET_NXT_AND_AUCTION"
+    assert detect_krx_session(datetime(2026, 12, 4, 9, 5, tzinfo=KST)) == "REGULAR_KRX"
+    assert detect_krx_session(datetime(2026, 12, 4, 17, 0, tzinfo=KST)) == "AFTER_MARKET_NXT"
+    assert detect_krx_session(datetime(2026, 12, 5, 10, 0, tzinfo=KST)) == "CLOSED"
+
+    calls = []
+
+    class FakeKIS:
+        is_mock = False
+
+        def get_fluctuation_rank(self, market_code="J"):
+            calls.append(("fluct", market_code))
+            return [
+                {
+                    "stck_shrn_iscd": "203650",
+                    "hts_kor_isnm": "드림시큐리티",
+                    "stck_prpr": "3800",
+                    "prdy_ctrt": "5.55",
+                    "acml_vol": "150000",
+                }
+            ]
+
+        def get_volume_rank(self, market_code="J"):
+            calls.append(("vol", market_code))
+            return []
+
+        def get_expected_match_rank(self):
+            calls.append(("exp", "J"))
+            return [
+                {
+                    "stck_shrn_iscd": "356680",
+                    "hts_kor_isnm": "엑스게이트",
+                    "stck_prpr": "27000",
+                    "prdy_ctrt": "4.45",
+                    "acml_vol": "20000",
+                }
+            ]
+
+    clock = [datetime(2026, 12, 4, 8, 5, tzinfo=KST)]
+    screener = KISMarketScreener(
+        kis_broker=FakeKIS(),
+        enable_technical_analysis=False,
+        now_fn=lambda: clock[0],
+    )
+    snap_0805 = screener.scan(top_n=5, label="08:00")
+    assert snap_0805.source == "kis:PRE_MARKET_NXT"
+    assert ("fluct", "NX") in calls and ("vol", "NX") in calls
+    assert snap_0805.stocks[0].symbol == "203650"
+
+    calls.clear()
+    clock[0] = datetime(2026, 12, 4, 8, 40, tzinfo=KST)
+    snap_0840 = screener.scan(top_n=5, label="08:40")
+    assert snap_0840.source == "kis:PRE_MARKET_NXT_AND_AUCTION"
+    assert ("exp", "J") in calls
+    assert len(snap_0840.stocks) == 2
+
+    calls.clear()
+    clock[0] = datetime(2026, 12, 4, 9, 5, tzinfo=KST)
+    snap_0905 = screener.scan(top_n=5, label="09:00")
+    assert snap_0905.source == "kis:REGULAR_KRX"
+    assert ("fluct", "J") in calls and ("vol", "J") in calls
+
+
+def test_scheduled_scan_retries_when_0900_reset_returns_empty():
+    class FlakyOpenScreener:
+        def __init__(self):
+            self.calls = 0
+
+        def scan(self, top_n=10, label="manual", min_volume=None, min_return_pct=None):
+            self.calls += 1
+            if self.calls == 1:
+                return ScanSnapshot(label=label, scanned_at=clock[0], stocks=[], source="kis:REGULAR_KRX")
+            return ScanSnapshot(
+                label=label,
+                scanned_at=clock[0],
+                stocks=[ScreenedStock("203650", "드림시큐리티", "KRX", 3800, 6.2, 500_000, score=0.9)],
+                source="kis:REGULAR_KRX",
+            )
+
+    clock = [datetime(2026, 12, 4, 9, 0, 0, tzinfo=KST)]
+    data = FakeDataProvider({"203650": 3800.0})
+    broker = PaperBroker(initial_cash=1_000_000.0, price_source=data.get_price)
+    flaky = FlakyOpenScreener()
+    trader = DayTrader(
+        config=Config(broker="paper", dry_run=False),
+        broker=broker,
+        data_provider=data,
+        screener=flaky,
+        now_fn=lambda: clock[0],
+    )
+
+    # 09:00:00 -> empty reset, should NOT finalize scan yet
+    res1 = trader.tick()
+    assert "scan_retry:09:00" in res1["actions"]
+    assert not trader.status_dict()["today"]["second_scan_done"]
+
+    # 09:00:20 -> retries and gets real stocks + buys
+    clock[0] = datetime(2026, 12, 4, 9, 0, 20, tzinfo=KST)
+    res2 = trader.tick()
+    assert "scan:09:00" in res2["actions"]
+    assert trader.status_dict()["today"]["second_scan_done"] is True
+    assert "203650" in broker.get_positions()
+
+
+def test_kis_balance_cache_and_egw00215_retry(tmp_path):
+    from stockbot.broker.kis import KISBroker, KISAPIError
+
+    balance_calls = 0
+
+    def fake_http(method, url, headers, body=None, timeout=15.0):
+        nonlocal balance_calls
+        if "/oauth2/tokenP" in url:
+            return {"access_token": "tok", "expires_in": 86400}
+        if "/inquire-balance" in url:
+            balance_calls += 1
+            if balance_calls == 1:
+                raise KISAPIError('GET ... -> HTTP 500: {"rt_cd":"1","msg_cd":"EGW00215"}')
+            return {
+                "rt_cd": "0",
+                "output1": [],
+                "output2": [{"dnca_tot_amt": "1000000", "tot_evlu_amt": "1000000"}],
+            }
+        return {}
+
+    broker = KISBroker(
+        app_key="k",
+        app_secret="s",
+        account_no="12345678-01",
+        is_mock=False,
+        token_cache_path=str(tmp_path / "kis.json"),
+        http_request_fn=fake_http,
+        sleep_fn=lambda _s: None,
+    )
+    acct = broker.get_account()
+    assert acct.cash == 1_000_000.0
+    assert balance_calls == 2  # 1 failed EGW00215 + 1 retry succeeded
+
+    # Immediate get_positions() reuses cached balance -> NO extra TTTC8434R call
+    pos = broker.get_positions()
+    assert pos == {}
+    assert balance_calls == 2
+
+
+
 
 
 

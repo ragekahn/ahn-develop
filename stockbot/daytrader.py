@@ -32,10 +32,12 @@ from .models import (
 from .portfolio import PortfolioSummary, _resolve_live_price, fetch_portfolio_summary
 from .risk import RiskManager
 from .screener import (
+    KISMarketScreener,
     MarketScreener,
     NaverMarketScreener,
     ScanHistoryStore,
     compare_scans,
+    detect_krx_session,
 )
 from .telegram_bot import TelegramNotifier
 
@@ -81,24 +83,48 @@ class DayTrader:
             self.tz = ZoneInfo("Asia/Seoul")
 
         self._now_fn = now_fn or (lambda: datetime.now(self.tz))
-        self.screener = screener or NaverMarketScreener(
-            min_volume=config.min_volume,
-            min_return_pct=config.min_return_pct,
-            min_price=config.min_price,
-            exclude_etf_spac=config.exclude_etf_spac,
-            data_provider=data_provider,
-            enable_technical_analysis=config.enable_technical_analysis,
-            require_technical_signal=config.require_technical_signal,
-            technical_weight=config.technical_weight,
-            tech_pool_size=config.tech_pool_size,
-            now_fn=self._now_fn,
-        )
+        if screener is not None:
+            self.screener = screener
+        else:
+            naver_screener = NaverMarketScreener(
+                min_volume=config.min_volume,
+                min_return_pct=config.min_return_pct,
+                min_price=config.min_price,
+                exclude_etf_spac=config.exclude_etf_spac,
+                data_provider=data_provider,
+                enable_technical_analysis=config.enable_technical_analysis,
+                require_technical_signal=config.require_technical_signal,
+                technical_weight=config.technical_weight,
+                tech_pool_size=config.tech_pool_size,
+                now_fn=self._now_fn,
+            )
+            if callable(getattr(broker, "get_fluctuation_rank", None)) and not getattr(
+                broker, "is_mock", False
+            ):
+                self.screener = KISMarketScreener(
+                    kis_broker=broker,
+                    fallback=naver_screener,
+                    min_volume=config.min_volume,
+                    min_return_pct=config.min_return_pct,
+                    min_price=config.min_price,
+                    exclude_etf_spac=config.exclude_etf_spac,
+                    data_provider=data_provider,
+                    enable_technical_analysis=config.enable_technical_analysis,
+                    require_technical_signal=config.require_technical_signal,
+                    technical_weight=config.technical_weight,
+                    tech_pool_size=config.tech_pool_size,
+                    now_fn=self._now_fn,
+                )
+            else:
+                self.screener = naver_screener
 
         self._lock = threading.RLock()
         self.day_symbols: Dict[str, str] = {}  # symbols bought today: code -> name
         self.long_term_symbols: Set[str] = set()  # pre-existing holdings excluded from day-trading
         self.trade_log: List[DayTradeRecord] = []
         self._completed_scans: Set[Tuple[str, str]] = set()
+        self._empty_scan_retries: Dict[Tuple[str, str], int] = {}
+        self._empty_scan_last_ts: Dict[Tuple[str, str], datetime] = {}
         self._buy_executed_dates: Set[str] = set()
         self._liquidated_dates: Set[str] = set()
         self._summary_sent_dates: Set[str] = set()
@@ -169,12 +195,62 @@ class DayTrader:
             tz_name=self.config.timezone,
         )
 
+    def get_realtime_quote(self, symbol: str) -> Dict[str, Any]:
+        """Fetch the freshest real-time quote (KIS UN/J first, then Naver over-market/basic)."""
+        sym = symbol.strip().upper()
+        now = self.now()
+        session = detect_krx_session(now)
+
+        get_quote = getattr(self.broker, "get_quote", None)
+        if callable(get_quote):
+            try:
+                q = get_quote(sym)
+                if isinstance(q, dict) and q.get("price") and float(q["price"]) > 0:
+                    result = dict(q)
+                    result["symbol"] = sym
+                    result["session"] = session
+                    result["fetched_at"] = now.isoformat()
+                    return result
+            except Exception as exc:
+                _log.debug("Broker get_quote failed for %s: %s", sym, exc)
+
+        dp_quote = getattr(self.data_provider, "get_quote", None)
+        if callable(dp_quote):
+            try:
+                q = dp_quote(sym)
+                if isinstance(q, dict) and q.get("price") and float(q["price"]) > 0:
+                    result = dict(q)
+                    result["symbol"] = sym
+                    result.setdefault("session", session)
+                    result["fetched_at"] = now.isoformat()
+                    return result
+            except Exception as exc:
+                _log.debug("DataProvider get_quote failed for %s: %s", sym, exc)
+
+        price = self._lookup_price(sym)
+        if price is not None and price > 0:
+            return {
+                "symbol": sym,
+                "price": float(price),
+                "session": session,
+                "source": "fallback",
+                "fetched_at": now.isoformat(),
+            }
+        return {
+            "symbol": sym,
+            "price": None,
+            "session": session,
+            "source": "unavailable",
+            "fetched_at": now.isoformat(),
+        }
+
     # -- 2. TOP 10 Surge Screener ----------------------------------------
     def run_scan(
         self,
         label: str = "manual",
         min_volume: Optional[int] = None,
         min_return_pct: Optional[float] = None,
+        scheduled: bool = False,
     ) -> ScanSnapshot:
         """Execute a TOP-N market scan and store the snapshot."""
         with self._lock:
@@ -185,9 +261,27 @@ class DayTrader:
                 min_return_pct=min_return_pct,
             )
             day = self.today_str()
+            key = (day, label)
+
+            # Right at 09:00:00 market open, exchange rankings can momentarily
+            # reset to 0 rows. Retry up to 5 times before finalizing an empty scan.
+            if scheduled and not snap.stocks:
+                retries = self._empty_scan_retries.get(key, 0) + 1
+                self._empty_scan_retries[key] = retries
+                self._empty_scan_last_ts[key] = self.now()
+                if retries <= 5:
+                    self._last_event = f"{label} 스캔 0종목 — 장 개시 직후 재시도 대기 ({retries}/5)"
+                    _log.info(
+                        "Scheduled %s scan (%s) returned 0 stocks; will retry (%d/5)",
+                        label, snap.source, retries,
+                    )
+                    return snap
+
             self.store.save(snap, date_str=day)
-            self._completed_scans.add((day, label))
-            self._last_event = f"{label} TOP {len(snap.stocks)} 스캔 완료"
+            self._completed_scans.add(key)
+            self._empty_scan_retries.pop(key, None)
+            self._empty_scan_last_ts.pop(key, None)
+            self._last_event = f"{label} TOP {len(snap.stocks)} 스캔 완료 ({snap.source})"
             _log.info(
                 "Completed %s scan (%s): %d stocks found",
                 label, snap.source, len(snap.stocks),
@@ -580,6 +674,9 @@ class DayTrader:
     def monitor_positions(self, include_all: bool = False) -> List[DayTradeRecord]:
         """Check held positions against take-profit (+5%) and stop-loss (-3%) thresholds."""
         with self._lock:
+            # Avoid hammering KIS TTTC8434R every 5s when no day-traded positions exist
+            if not include_all and self._long_term_synced and not self.day_symbols:
+                return []
             positions = self._safe_positions()
             if not positions:
                 return []
@@ -721,20 +818,34 @@ class DayTrader:
             t_liq = _parse_hhmm(self.config.liquidation_time, (15, 15))
             t_summary = _parse_hhmm(getattr(self.config, "summary_time", "15:35"), (15, 35))
 
-            # 1) 08:00 1st scan
-            if t_first <= t_now < t_second and (day, self.first_scan_label) not in self._completed_scans:
+            # 1) 08:00 1st scan (pre-market NXT / expected-match)
+            first_key = (day, self.first_scan_label)
+            first_last = self._empty_scan_last_ts.get(first_key)
+            first_ready = first_last is None or (now - first_last).total_seconds() >= 15
+            if t_first <= t_now < t_second and first_key not in self._completed_scans and first_ready:
                 try:
-                    self.run_scan(label=self.first_scan_label)
-                    actions.append(f"scan:{self.first_scan_label}")
+                    snap = self.run_scan(label=self.first_scan_label, scheduled=True)
+                    actions.append(
+                        f"scan:{self.first_scan_label}"
+                        if first_key in self._completed_scans
+                        else f"scan_retry:{self.first_scan_label}"
+                    )
                 except Exception as exc:
                     _log.error("Scheduled %s scan failed: %s", self.first_scan_label, exc)
                     actions.append(f"scan_error:{self.first_scan_label}")
 
-            # 2) 09:00 2nd scan + auto-buy
-            if t_second <= t_now < t_liq and (day, self.second_scan_label) not in self._completed_scans:
+            # 2) 09:00 2nd scan (regular KRX) + auto-buy
+            second_key = (day, self.second_scan_label)
+            second_last = self._empty_scan_last_ts.get(second_key)
+            second_ready = second_last is None or (now - second_last).total_seconds() >= 15
+            if t_second <= t_now < t_liq and second_key not in self._completed_scans and second_ready:
                 try:
-                    self.run_scan(label=self.second_scan_label)
-                    actions.append(f"scan:{self.second_scan_label}")
+                    snap = self.run_scan(label=self.second_scan_label, scheduled=True)
+                    actions.append(
+                        f"scan:{self.second_scan_label}"
+                        if second_key in self._completed_scans
+                        else f"scan_retry:{self.second_scan_label}"
+                    )
                 except Exception as exc:
                     _log.error("Scheduled %s scan failed: %s", self.second_scan_label, exc)
                     actions.append(f"scan_error:{self.second_scan_label}")
@@ -881,7 +992,12 @@ class DayTrader:
             try:
                 q = get_quote(symbol)
                 if isinstance(q, dict) and q.get("price") and float(q["price"]) > 0:
-                    return {k: float(v) for k, v in q.items() if v is not None and float(v) > 0}
+                    numeric: Dict[str, float] = {}
+                    for key in ("price", "upper_limit", "lower_limit", "prev_close", "change_pct"):
+                        val = q.get(key)
+                        if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
+                            numeric[key] = float(val)
+                    return numeric
             except Exception as exc:
                 _log.debug("Broker get_quote failed for %s: %s", symbol, exc)
         return {}
