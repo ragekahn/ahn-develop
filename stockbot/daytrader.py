@@ -125,6 +125,7 @@ class DayTrader:
         self._completed_scans: Set[Tuple[str, str]] = set()
         self._empty_scan_retries: Dict[Tuple[str, str], int] = {}
         self._empty_scan_last_ts: Dict[Tuple[str, str], datetime] = {}
+        self._trading_day_cache: Dict[str, bool] = {}
         self._buy_executed_dates: Set[str] = set()
         self._liquidated_dates: Set[str] = set()
         self._summary_sent_dates: Set[str] = set()
@@ -145,6 +146,25 @@ class DayTrader:
 
     def today_str(self) -> str:
         return self.now().strftime("%Y-%m-%d")
+
+    def is_trading_day(self, dt: Optional[datetime] = None) -> bool:
+        """Return True if *dt* (default now KST) is a KRX trading day (excludes weekends & KIS holidays)."""
+        target = dt.astimezone(self.tz) if dt is not None else self.now()
+        if target.weekday() >= 5:
+            return False
+        day_key = target.strftime("%Y-%m-%d")
+        if day_key in self._trading_day_cache:
+            return self._trading_day_cache[day_key]
+        check_fn = getattr(self.broker, "is_market_open_day", None)
+        if callable(check_fn):
+            try:
+                res = check_fn(target.strftime("%Y%m%d"))
+                if isinstance(res, bool):
+                    self._trading_day_cache[day_key] = res
+                    return res
+            except Exception as exc:
+                _log.debug("is_market_open_day check failed for %s: %s", day_key, exc)
+        return True
 
     @property
     def first_scan_label(self) -> str:
@@ -200,6 +220,8 @@ class DayTrader:
         sym = symbol.strip().upper()
         now = self.now()
         session = detect_krx_session(now)
+        if session != "CLOSED" and not self.is_trading_day(now):
+            session = "HOLIDAY_CLOSED"
 
         get_quote = getattr(self.broker, "get_quote", None)
         if callable(get_quote):
@@ -812,6 +834,10 @@ class DayTrader:
             if not allow_weekends and now.weekday() >= 5:
                 return {"time": now.isoformat(), "actions": ["weekend_skip"]}
 
+            if not allow_weekends and not self.is_trading_day(now):
+                self._last_event = f"KRX 휴장일 ({day}) — 자동매매 휴무"
+                return {"time": now.isoformat(), "actions": ["holiday_skip"]}
+
             t_now = now.time()
             t_first = _parse_hhmm(self.first_scan_label, (8, 0))
             t_second = _parse_hhmm(self.second_scan_label, (9, 0))
@@ -957,6 +983,7 @@ class DayTrader:
                 },
                 "today": {
                     "date": day,
+                    "is_trading_day": self.is_trading_day(self.now()),
                     "first_scan_done": (day, self.first_scan_label) in self._completed_scans,
                     "second_scan_done": (day, self.second_scan_label) in self._completed_scans,
                     "morning_buy_done": day in self._buy_executed_dates,

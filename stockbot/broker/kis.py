@@ -118,6 +118,7 @@ class KISBroker(Broker):
         self._balance_cache: Optional[Dict[str, Any]] = None
         self._balance_cache_ts: float = 0.0
         self._balance_cache_ttl: float = 2.0
+        self._open_day_cache: Dict[str, bool] = {}
 
         self._access_token: Optional[str] = None
         self._token_expires_at: float = 0.0
@@ -479,6 +480,45 @@ class KISBroker(Broker):
         )
         rows = data.get("output") if isinstance(data, dict) else []
         return [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
+
+    # -- Domestic market holiday calendar (CTCA0903R) --------------------
+    def is_market_open_day(self, date_str: str) -> Optional[bool]:
+        """Return whether *date_str* (``YYYY-MM-DD`` or ``YYYYMMDD``) is a KRX open trading day.
+
+        Uses KIS ``CTCA0903R`` (``chk-holiday``), which returns ~24 days per call;
+        all returned dates are cached in memory so at most ~1 call per 3 weeks is needed.
+        Returns ``None`` on mock servers or if the API call fails.
+        """
+        ymd = "".join(ch for ch in str(date_str or "") if ch.isdigit())[:8]
+        if len(ymd) != 8:
+            return None
+        with self._lock:
+            if ymd in self._open_day_cache:
+                return self._open_day_cache[ymd]
+        if self._is_mock:
+            return None
+        try:
+            data = self._api_call(
+                "GET",
+                "/uapi/domestic-stock/v1/quotations/chk-holiday",
+                tr_id="CTCA0903R",
+                params={"BASS_DT": ymd, "CTX_AREA_NK": "", "CTX_AREA_FK": ""},
+            )
+        except Exception as exc:
+            self.log.debug("KIS chk-holiday(%s) failed: %s", ymd, exc)
+            return None
+        rows = data.get("output") if isinstance(data, dict) else []
+        if not isinstance(rows, list) or not rows:
+            return None
+        with self._lock:
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                dt_key = str(row.get("bass_dt") or "").strip()
+                opnd = str(row.get("opnd_yn") or "").strip().upper()
+                if len(dt_key) == 8 and opnd in ("Y", "N"):
+                    self._open_day_cache[dt_key] = opnd == "Y"
+            return self._open_day_cache.get(ymd)
 
     # -- Balance helper --------------------------------------------------
     def invalidate_balance_cache(self) -> None:

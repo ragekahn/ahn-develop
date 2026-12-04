@@ -1110,6 +1110,59 @@ def test_kis_balance_cache_and_egw00215_retry(tmp_path):
     assert balance_calls == 2
 
 
+def test_kis_holiday_calendar_caches_and_skips_weekday_holidays(tmp_path):
+    from stockbot.broker.kis import KISBroker
+
+    holiday_calls = 0
+
+    def fake_http(method, url, headers, body=None, timeout=15.0):
+        nonlocal holiday_calls
+        if "/oauth2/tokenP" in url:
+            return {"access_token": "tok", "expires_in": 86400}
+        if "/chk-holiday" in url:
+            holiday_calls += 1
+            return {
+                "rt_cd": "0",
+                "output": [
+                    {"bass_dt": "20261224", "bzdy_yn": "Y", "opnd_yn": "Y"},
+                    {"bass_dt": "20261225", "bzdy_yn": "N", "opnd_yn": "N"},  # Christmas (Fri)
+                    {"bass_dt": "20261231", "bzdy_yn": "Y", "opnd_yn": "N"},  # Year-end KRX holiday (Thu)
+                ],
+            }
+        if "/inquire-price" in url:
+            return {"rt_cd": "0", "output": {"stck_prpr": "190900", "prdy_ctrt": "0.0"}}
+        return {}
+
+    broker = KISBroker(
+        app_key="k",
+        app_secret="s",
+        account_no="12345678-01",
+        is_mock=False,
+        token_cache_path=str(tmp_path / "kis.json"),
+        http_request_fn=fake_http,
+        sleep_fn=lambda _s: None,
+    )
+    assert broker.is_market_open_day("2026-12-24") is True
+    assert broker.is_market_open_day("2026-12-25") is False
+    assert broker.is_market_open_day("2026-12-31") is False
+    assert holiday_calls == 1  # All 3 dates served from a single CTCA0903R response
+
+    # Friday 2026-12-25 09:05 KST -> holiday_skip, no scans/orders
+    clock = [datetime(2026, 12, 25, 9, 5, tzinfo=KST)]
+    trader = DayTrader(
+        config=Config(broker="kis", dry_run=False),
+        broker=broker,
+        data_provider=FakeDataProvider({"005930": 190900.0}),
+        screener=StubScreener({}),
+        now_fn=lambda: clock[0],
+    )
+    res = trader.tick()
+    assert res["actions"] == ["holiday_skip"]
+    assert trader.status_dict()["today"]["is_trading_day"] is False
+    assert trader.get_realtime_quote("005930")["session"] == "HOLIDAY_CLOSED"
+
+
+
 
 
 

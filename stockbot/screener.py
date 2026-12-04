@@ -420,6 +420,13 @@ class KISMarketScreener(MarketScreener):
         ret_floor = self.min_return_pct if min_return_pct is None else float(min_return_pct)
         now = self._now_fn()
         session = detect_krx_session(now)
+        is_open_fn = getattr(self._kis, "is_market_open_day", None)
+        if session != "CLOSED" and callable(is_open_fn):
+            try:
+                if is_open_fn(now.strftime("%Y%m%d")) is False:
+                    session = "CLOSED"
+            except Exception:
+                pass
 
         merged: Dict[str, ScreenedStock] = {}
 
