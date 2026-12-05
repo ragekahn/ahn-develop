@@ -154,6 +154,7 @@ class NaverMarketScreener(MarketScreener):
         self,
         min_volume: int = 100_000,
         min_return_pct: float = 2.0,
+        max_return_pct: Optional[float] = None,
         min_price: float = 1_000.0,
         exclude_etf_spac: bool = True,
         page_size: int = 60,
@@ -167,6 +168,9 @@ class NaverMarketScreener(MarketScreener):
     ) -> None:
         self.min_volume = int(min_volume)
         self.min_return_pct = float(min_return_pct)
+        self.max_return_pct = (
+            float(max_return_pct) if (max_return_pct is not None and float(max_return_pct) > 0) else None
+        )
         self.min_price = float(min_price)
         self.exclude_etf_spac = bool(exclude_etf_spac)
         self.page_size = int(page_size)
@@ -219,14 +223,17 @@ class NaverMarketScreener(MarketScreener):
                 f"Failed to fetch Naver market ranking ({len(errors)} endpoints failed): {errors[0]}"
             )
 
-        # Primary filter: rising return + high volume
+        # Primary filter: rising return (bounded by optional max_return_pct cap) + high volume
+        def _within_return_cap(s: ScreenedStock) -> bool:
+            return self.max_return_pct is None or s.change_pct <= self.max_return_pct
+
         strict = [
             s
             for s in merged.values()
-            if s.change_pct >= ret_floor and s.volume >= vol_floor
+            if s.change_pct >= ret_floor and _within_return_cap(s) and s.volume >= vol_floor
         ]
 
-        # At 08:00 (pre-market / before 09:00 regular open), intraday volume may
+        # At pre-market (before regular open), intraday volume may
         # still be building up. If strict filtering yields fewer than top_n,
         # gracefully supplement with positive-return candidates having >0 volume.
         if len(strict) < top_n:
@@ -236,6 +243,7 @@ class NaverMarketScreener(MarketScreener):
                 for s in merged.values()
                 if s.symbol not in strict_symbols
                 and s.change_pct > 0
+                and _within_return_cap(s)
                 and s.volume > 0
             ]
             strict_ranked = score_candidates(strict)
@@ -387,6 +395,7 @@ class KISMarketScreener(MarketScreener):
         fallback: Optional[MarketScreener] = None,
         min_volume: int = 100_000,
         min_return_pct: float = 2.0,
+        max_return_pct: Optional[float] = None,
         min_price: float = 1_000.0,
         exclude_etf_spac: bool = True,
         data_provider: Optional[DataProvider] = None,
@@ -400,6 +409,9 @@ class KISMarketScreener(MarketScreener):
         self._fallback = fallback
         self.min_volume = int(min_volume)
         self.min_return_pct = float(min_return_pct)
+        self.max_return_pct = (
+            float(max_return_pct) if (max_return_pct is not None and float(max_return_pct) > 0) else None
+        )
         self.min_price = float(min_price)
         self.exclude_etf_spac = bool(exclude_etf_spac)
         self.data_provider = data_provider
@@ -493,17 +505,20 @@ class KISMarketScreener(MarketScreener):
             if session in ("PRE_MARKET_NXT", "PRE_MARKET_NXT_AND_AUCTION", "AFTER_MARKET_NXT")
             else vol_floor
         )
+        def _within_return_cap(s: ScreenedStock) -> bool:
+            return self.max_return_pct is None or s.change_pct <= self.max_return_pct
+
         strict = [
             s
             for s in merged.values()
-            if s.change_pct >= ret_floor and s.volume >= eff_vol_floor
+            if s.change_pct >= ret_floor and _within_return_cap(s) and s.volume >= eff_vol_floor
         ]
         if len(strict) < top_n:
             strict_syms = {s.symbol for s in strict}
             relaxed = [
                 s
                 for s in merged.values()
-                if s.symbol not in strict_syms and s.change_pct > 0
+                if s.symbol not in strict_syms and s.change_pct > 0 and _within_return_cap(s)
             ]
             combined = score_candidates(strict) + score_candidates(relaxed)
         else:

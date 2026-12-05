@@ -100,21 +100,23 @@ class Config:
 
     # --- Surge Screener & Day-Trading Schedule (KST) ---
     timezone: str = "Asia/Seoul"
-    scan_times: List[str] = field(default_factory=lambda: ["08:00", "09:00"])
+    scan_times: List[str] = field(default_factory=lambda: ["08:35", "09:07"])
     liquidation_time: str = "15:15"  # liquidate day-traded positions before 15:20 close
     summary_time: str = "15:35"  # post-market daily investment summary notification (KST)
     top_n: int = 10
-    max_buy_count: int = 3  # max surging stocks to auto-buy after 09:00 scan
+    max_buy_count: int = 3  # max surging stocks to auto-buy after 2nd morning scan
     min_volume: int = 100_000  # minimum daily volume filter
     min_return_pct: float = 2.0  # minimum intraday return % filter
+    max_return_pct: float = 15.0  # upper intraday return % cap to avoid chasing near limit-up (<=0 disables)
     min_price: float = 1_000.0  # exclude sub-1,000 KRW penny stocks
     exclude_etf_spac: bool = True
-    require_both_scans: bool = False  # if True, only buy stocks present in BOTH 08:00 & 09:00
+    require_both_scans: bool = False  # if True, only buy stocks present in BOTH scans
     enable_technical_analysis: bool = True  # analyze daily chart (정배열/신고가/거래량급증/RSI/MACD)
     require_technical_signal: bool = False  # if True, strict filter requiring 정배열/골든크로스/신고가
     technical_weight: float = 0.40  # weight of chart technical score in final ranking (0.0~1.0)
     tech_pool_size: int = 25  # top N volume/return candidates to run daily chart analysis on
     monitor_interval_seconds: int = 5
+    unfilled_cancel_seconds: int = 60  # auto-cancel unfilled BUY limit orders after N seconds (<=0 disables)
     daytrade_liquidate_all: bool = False  # False = only liquidate symbols bought today
     scan_store_path: str = ""  # optional JSON path to persist daily 08:00/09:00 scans
 
@@ -156,10 +158,10 @@ class Config:
         symbols_raw = os.getenv("SYMBOLS", "")
         symbols = [s.strip() for s in symbols_raw.split(",") if s.strip()]
 
-        scan_times_raw = os.getenv("SCAN_TIMES", "08:00,09:00")
+        scan_times_raw = os.getenv("SCAN_TIMES", "08:35,09:07")
         scan_times = [t.strip() for t in scan_times_raw.split(",") if t.strip()]
         if not scan_times:
-            scan_times = ["08:00", "09:00"]
+            scan_times = ["08:35", "09:07"]
 
         interval = os.getenv("INTERVAL", "1d")
         if interval in {"intraday", "minute", "60m", "60", "1h"}:
@@ -196,6 +198,7 @@ class Config:
             max_buy_count=_env_int("MAX_BUY_COUNT", 3),
             min_volume=_env_int("MIN_VOLUME", 100_000),
             min_return_pct=_env_float("MIN_RETURN_PCT", 2.0),
+            max_return_pct=_env_float("MAX_RETURN_PCT", 15.0),
             min_price=_env_float("MIN_PRICE", 1_000.0),
             exclude_etf_spac=_env_bool("EXCLUDE_ETF_SPAC", True),
             require_both_scans=_env_bool("REQUIRE_BOTH_SCANS", False),
@@ -204,6 +207,7 @@ class Config:
             technical_weight=_env_float("TECHNICAL_WEIGHT", 0.40),
             tech_pool_size=_env_int("TECH_POOL_SIZE", 25),
             monitor_interval_seconds=_env_int("MONITOR_INTERVAL_SECONDS", 5),
+            unfilled_cancel_seconds=_env_int("UNFILLED_CANCEL_SECONDS", 60),
             daytrade_liquidate_all=_env_bool("DAYTRADE_LIQUIDATE_ALL", False),
             scan_store_path=_expand_path(os.getenv("SCAN_STORE_PATH", "")),
             kis_app_key=os.getenv("KIS_APP_KEY", "").strip(),

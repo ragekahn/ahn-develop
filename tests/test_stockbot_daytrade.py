@@ -343,6 +343,7 @@ def test_full_daytrade_lifecycle_kst():
     cfg = Config(
         broker="paper",
         dry_run=False,
+        scan_times=["08:00", "09:00"],
         max_buy_count=3,
         max_positions=5,
         max_position_pct=0.25,
@@ -445,7 +446,7 @@ def test_dashboard_api_end_to_end():
             "09:00": [ScreenedStock("100001", "급등주", "KOSDAQ", 10_000, 9.5, 900_000, score=0.95)],
         }
     )
-    cfg = Config(broker="paper", initial_cash=5_000_000.0, dry_run=False)
+    cfg = Config(broker="paper", initial_cash=5_000_000.0, dry_run=False, scan_times=["08:00", "09:00"])
     server = build_server("127.0.0.1", 0, config=cfg, screener=screener, data_provider=data)
     port = server.server_address[1]
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -602,7 +603,7 @@ def test_long_term_holdings_are_completely_isolated_from_daytrading():
             ]
         }
     )
-    cfg = Config(broker="paper", dry_run=False, max_positions=5, max_buy_count=3)
+    cfg = Config(broker="paper", dry_run=False, max_positions=5, max_buy_count=3, scan_times=["08:00", "09:00"])
     trader = DayTrader(config=cfg, broker=broker, data_provider=data, screener=screener)
 
     # Scan and auto-buy: despite 13 existing holdings > max_positions=5,
@@ -762,7 +763,7 @@ def test_telegram_notifier_and_command_bot():
         }
     )
     notifier = TelegramNotifier(bot_token="fake-token", chat_id="111", api_call=fake_tg)
-    cfg = Config(broker="paper", dry_run=False)
+    cfg = Config(broker="paper", dry_run=False, scan_times=["08:00", "09:00"])
     trader = DayTrader(
         config=cfg,
         broker=broker,
@@ -818,7 +819,13 @@ def test_post_market_daily_summary_fires_once_at_1535_and_reports_pnl():
     )
     clock = [datetime(2026, 12, 3, 9, 1, tzinfo=KST)]
     notifier = TelegramNotifier(bot_token="fake-token", chat_id="111", api_call=fake_tg)
-    cfg = Config(broker="paper", dry_run=False, summary_time="15:35", liquidation_time="15:15")
+    cfg = Config(
+        broker="paper",
+        dry_run=False,
+        scan_times=["08:00", "09:00"],
+        summary_time="15:35",
+        liquidation_time="15:15",
+    )
     trader = DayTrader(
         config=cfg,
         broker=broker,
@@ -1051,7 +1058,7 @@ def test_scheduled_scan_retries_when_0900_reset_returns_empty():
     broker = PaperBroker(initial_cash=1_000_000.0, price_source=data.get_price)
     flaky = FlakyOpenScreener()
     trader = DayTrader(
-        config=Config(broker="paper", dry_run=False),
+        config=Config(broker="paper", dry_run=False, scan_times=["08:00", "09:00"]),
         broker=broker,
         data_provider=data,
         screener=flaky,
@@ -1160,6 +1167,152 @@ def test_kis_holiday_calendar_caches_and_skips_weekday_holidays(tmp_path):
     assert res["actions"] == ["holiday_skip"]
     assert trader.status_dict()["today"]["is_trading_day"] is False
     assert trader.get_realtime_quote("005930")["session"] == "HOLIDAY_CLOSED"
+
+
+def test_max_return_pct_filters_out_overextended_stocks():
+    from stockbot.screener import KISMarketScreener
+
+    class FakeKIS:
+        is_mock = False
+
+        def get_fluctuation_rank(self, market_code="J"):
+            return [
+                {"stck_shrn_iscd": "111111", "hts_kor_isnm": "과열종목", "stck_prpr": "10000", "prdy_ctrt": "24.5", "acml_vol": "500000"},
+                {"stck_shrn_iscd": "222222", "hts_kor_isnm": "적정급등", "stck_prpr": "10000", "prdy_ctrt": "8.2", "acml_vol": "500000"},
+            ]
+
+        def get_volume_rank(self, market_code="J"):
+            return []
+
+    screener = KISMarketScreener(
+        kis_broker=FakeKIS(),
+        min_return_pct=2.0,
+        max_return_pct=15.0,
+        enable_technical_analysis=False,
+        now_fn=lambda: datetime(2026, 12, 4, 9, 7, tzinfo=KST),
+    )
+    snap = screener.scan(top_n=10, label="09:07")
+    syms = [s.symbol for s in snap.stocks]
+    assert "222222" in syms
+    assert "111111" not in syms
+
+
+def test_stop_loss_and_eod_use_market_while_tp_uses_limit_and_unfilled_buy_cancels(tmp_path):
+    from stockbot.broker.kis import KISBroker
+
+    order_bodies = []
+    cancel_bodies = []
+    state = {"price": 10_000, "held_qty": 0, "open_orders": []}
+
+    def fake_http(method, url, headers, body=None, timeout=15.0):
+        if "/oauth2/tokenP" in url:
+            return {"access_token": "tok", "expires_in": 86400}
+        if "/chk-holiday" in url:
+            return {"rt_cd": "0", "output": [{"bass_dt": "20261204", "bzdy_yn": "Y", "opnd_yn": "Y"}]}
+        if "/inquire-balance" in url:
+            out1 = (
+                [
+                    {
+                        "pdno": "100001",
+                        "prdt_name": "테스트주",
+                        "hldg_qty": str(state["held_qty"]),
+                        "pchs_avg_pric": "10000",
+                        "prpr": str(state["price"]),
+                    }
+                ]
+                if state["held_qty"] > 0
+                else []
+            )
+            return {
+                "rt_cd": "0",
+                "output1": out1,
+                "output2": [{"dnca_tot_amt": "1000000", "tot_evlu_amt": "1000000"}],
+            }
+        if "/inquire-price" in url:
+            return {
+                "rt_cd": "0",
+                "output": {"stck_prpr": str(state["price"]), "stck_mxpr": "13000", "stck_llam": "7000"},
+            }
+        if "/order-cash" in url:
+            order_bodies.append((headers.get("tr_id"), dict(body or {})))
+            return {"rt_cd": "0", "output": {"ODNO": "000999", "KRX_FWDG_ORD_ORGNO": "91252"}}
+        if "/inquire-psbl-rvsecncl" in url:
+            return {"rt_cd": "0", "output": list(state["open_orders"])}
+        if "/order-rvsecncl" in url:
+            cancel_bodies.append(dict(body or {}))
+            state["open_orders"] = []
+            return {"rt_cd": "0", "output": {}}
+        return {}
+
+    clock = [datetime(2026, 12, 4, 9, 7, 0, tzinfo=KST)]
+    broker = KISBroker(
+        app_key="k",
+        app_secret="s",
+        account_no="12345678-01",
+        is_mock=False,
+        token_cache_path=str(tmp_path / "kis.json"),
+        http_request_fn=fake_http,
+        sleep_fn=lambda _s: None,
+    )
+    cfg = Config(
+        broker="kis",
+        dry_run=False,
+        order_type="limit",
+        slippage_pct=0.008,
+        unfilled_cancel_seconds=60,
+    )
+    trader = DayTrader(
+        config=cfg,
+        broker=broker,
+        data_provider=FakeDataProvider({"100001": 10_000.0}),
+        screener=StubScreener({}),
+        now_fn=lambda: clock[0],
+    )
+
+    # 1) BUY uses LIMIT (ORD_DVSN=00) and tracks pending order for 60s auto-cancel
+    buy_rec = trader.buy_symbol("100001", price=10_000.0, name="테스트주", quantity=5)
+    assert buy_rec.status == OrderStatus.PENDING
+    assert order_bodies[-1][1]["ORD_DVSN"] == "00"
+
+    # Simulate order still unfilled at 30s -> should NOT cancel yet
+    state["open_orders"] = [
+        {"odno": "000999", "ord_gno_brno": "91252", "pdno": "100001", "prdt_name": "테스트주", "sll_buy_dvsn_cd": "02", "psbl_qty": "5", "ord_unpr": "10080"}
+    ]
+    clock[0] = datetime(2026, 12, 4, 9, 7, 30, tzinfo=KST)
+    assert trader.cancel_stale_buy_orders() == []
+
+    # At 65s -> auto-cancels with orgno=91252 and removes unfilled symbol from day_symbols
+    clock[0] = datetime(2026, 12, 4, 9, 8, 5, tzinfo=KST)
+    cancelled = trader.cancel_stale_buy_orders()
+    assert len(cancelled) == 1
+    assert cancelled[0].status == OrderStatus.CANCELLED
+    assert cancel_bodies[-1]["ORGN_ODNO"] == "000999"
+    assert cancel_bodies[-1]["KRX_FWDG_ORD_ORGNO"] == "91252"
+    assert "100001" not in trader.day_symbols
+
+    # 2) Simulate filled position: TAKE_PROFIT (+5%) uses LIMIT (00), STOP_LOSS (-3%) uses MARKET (01), EOD uses MARKET (01)
+    trader.day_symbols["100001"] = "테스트주"
+    state["held_qty"] = 5
+    state["price"] = 10_600  # +6% -> TP
+    broker.invalidate_balance_cache()
+    tp_recs = trader.monitor_positions()
+    assert len(tp_recs) == 1
+    assert order_bodies[-1][1]["ORD_DVSN"] == "00"
+
+    trader.day_symbols["100001"] = "테스트주"
+    state["price"] = 9_600  # -4% -> SL
+    broker.invalidate_balance_cache()
+    sl_recs = trader.monitor_positions()
+    assert len(sl_recs) == 1
+    assert order_bodies[-1][1]["ORD_DVSN"] == "01"
+
+    trader.day_symbols["100001"] = "테스트주"
+    state["price"] = 10_100
+    broker.invalidate_balance_cache()
+    eod_recs = trader.liquidate_day_positions()
+    assert len(eod_recs) == 1
+    assert order_bodies[-1][1]["ORD_DVSN"] == "01"
+
 
 
 

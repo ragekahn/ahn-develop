@@ -119,6 +119,7 @@ class KISBroker(Broker):
         self._balance_cache_ts: float = 0.0
         self._balance_cache_ttl: float = 2.0
         self._open_day_cache: Dict[str, bool] = {}
+        self._order_orgno: Dict[str, str] = {}
 
         self._access_token: Optional[str] = None
         self._token_expires_at: float = 0.0
@@ -635,6 +636,10 @@ class KISBroker(Broker):
         rt_cd = str(data.get("rt_cd", ""))
         out = data.get("output") if isinstance(data.get("output"), dict) else {}
         order.order_id = str(out.get("ODNO") or order.order_id or "")
+        orgno = str(out.get("KRX_FWDG_ORD_ORGNO") or "").strip()
+        if order.order_id and orgno:
+            with self._lock:
+                self._order_orgno[order.order_id] = orgno
 
         if rt_cd == "0":
             order.status = OrderStatus.PENDING
@@ -646,15 +651,63 @@ class KISBroker(Broker):
             order.error = str(data.get("msg1") or data.get("msg_cd") or "KIS order rejected")
         return order
 
-    def cancel_order(self, order_id: str) -> None:
+    def get_open_orders(self) -> list[Dict[str, Any]]:
+        """Query unfilled/amendable domestic orders via KIS ``TTTC8036R``."""
+        if self._is_mock:
+            return []
+        data = self._api_call(
+            "GET",
+            "/uapi/domestic-stock/v1/trading/inquire-psbl-rvsecncl",
+            tr_id="TTTC8036R",
+            params={
+                "CANO": self._cano,
+                "ACNT_PRDT_CD": self._prdt_cd,
+                "CTX_AREA_FK100": "",
+                "CTX_AREA_NK100": "",
+                "INQR_DVSN_1": "0",
+                "INQR_DVSN_2": "0",
+            },
+        )
+        rows = data.get("output") if isinstance(data, dict) else []
+        if not isinstance(rows, list):
+            return []
+        result: list[Dict[str, Any]] = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            oid = str(row.get("odno") or "").strip()
+            orgno = str(row.get("ord_gno_brno") or "").strip()
+            qty = _to_int(row.get("psbl_qty"))
+            if not oid or qty <= 0:
+                continue
+            if orgno:
+                with self._lock:
+                    self._order_orgno[oid] = orgno
+            sll_buy = str(row.get("sll_buy_dvsn_cd") or "").strip()
+            result.append(
+                {
+                    "order_id": oid,
+                    "orgno": orgno,
+                    "symbol": str(row.get("pdno") or "").strip(),
+                    "name": str(row.get("prdt_name") or "").strip(),
+                    "side": "buy" if sll_buy == "02" else ("sell" if sll_buy == "01" else ""),
+                    "open_qty": qty,
+                    "order_price": _to_float(row.get("ord_unpr")),
+                }
+            )
+        return result
+
+    def cancel_order(self, order_id: str, orgno: str = "") -> None:
         """Cancel a pending order via KIS ``order-rvsecncl``."""
         oid = (order_id or "").strip()
         if not oid:
             raise ValueError("order_id is required to cancel an order")
+        with self._lock:
+            resolved_orgno = (orgno or self._order_orgno.get(oid, "")).strip()
         body = {
             "CANO": self._cano,
             "ACNT_PRDT_CD": self._prdt_cd,
-            "KRX_FWDG_ORD_ORGNO": "",
+            "KRX_FWDG_ORD_ORGNO": resolved_orgno,
             "ORGN_ODNO": oid,
             "ORD_DVSN": "00",
             "RVSE_CNCL_DVSN_CD": "02",  # 02 = 취소

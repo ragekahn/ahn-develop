@@ -89,6 +89,7 @@ class DayTrader:
             naver_screener = NaverMarketScreener(
                 min_volume=config.min_volume,
                 min_return_pct=config.min_return_pct,
+                max_return_pct=getattr(config, "max_return_pct", None),
                 min_price=config.min_price,
                 exclude_etf_spac=config.exclude_etf_spac,
                 data_provider=data_provider,
@@ -106,6 +107,7 @@ class DayTrader:
                     fallback=naver_screener,
                     min_volume=config.min_volume,
                     min_return_pct=config.min_return_pct,
+                    max_return_pct=getattr(config, "max_return_pct", None),
                     min_price=config.min_price,
                     exclude_etf_spac=config.exclude_etf_spac,
                     data_provider=data_provider,
@@ -126,6 +128,7 @@ class DayTrader:
         self._empty_scan_retries: Dict[Tuple[str, str], int] = {}
         self._empty_scan_last_ts: Dict[Tuple[str, str], datetime] = {}
         self._trading_day_cache: Dict[str, bool] = {}
+        self._pending_buy_orders: Dict[str, Dict[str, Any]] = {}
         self._buy_executed_dates: Set[str] = set()
         self._liquidated_dates: Set[str] = set()
         self._summary_sent_dates: Set[str] = set()
@@ -168,13 +171,13 @@ class DayTrader:
 
     @property
     def first_scan_label(self) -> str:
-        return self.config.scan_times[0] if self.config.scan_times else "08:00"
+        return self.config.scan_times[0] if self.config.scan_times else "08:35"
 
     @property
     def second_scan_label(self) -> str:
         if len(self.config.scan_times) >= 2:
             return self.config.scan_times[1]
-        return "09:00"
+        return "09:07"
 
     # -- 1. Holdings inquiry & long-term classification ------------------
     def sync_long_term_holdings(self, positions: Optional[Dict[str, Position]] = None) -> Set[str]:
@@ -480,6 +483,19 @@ class DayTrader:
                 set_name = getattr(self.broker, "set_symbol_name", None)
                 if callable(set_name) and name:
                     set_name(sym, name)
+                if (
+                    filled.status is OrderStatus.PENDING
+                    and order.order_type is OrderType.LIMIT
+                    and filled.order_id
+                ):
+                    self._pending_buy_orders[filled.order_id] = {
+                        "order_id": filled.order_id,
+                        "symbol": sym,
+                        "name": name or sym,
+                        "quantity": order.quantity,
+                        "limit_price": limit_price or fill_price,
+                        "submitted_at": self.now(),
+                    }
 
             rec = DayTradeRecord(
                 timestamp=self.now(),
@@ -503,6 +519,7 @@ class DayTrader:
         price: Optional[float] = None,
         reason: str = "MANUAL_SELL",
         allow_long_term: bool = False,
+        force_market: bool = False,
     ) -> DayTradeRecord:
         """Risk-check and submit a SELL order for a held *symbol*."""
         with self._lock:
@@ -550,7 +567,10 @@ class DayTrader:
             )
             name = pos.name or self.day_symbols.get(sym, "")
 
-            use_limit = (getattr(self.config, "order_type", "limit") or "limit").lower() == "limit"
+            use_limit = (
+                not force_market
+                and (getattr(self.config, "order_type", "limit") or "limit").lower() == "limit"
+            )
             slippage_pct = max(0.0, float(getattr(self.config, "slippage_pct", 0.008)))
             limit_price: Optional[float] = None
             if use_limit and ref_price > 0:
@@ -730,7 +750,10 @@ class DayTrader:
                         f"STOP_LOSS ({ret_ratio * 100:+.2f}% <= "
                         f"-{self.config.stop_loss_pct * 100:.1f}%)"
                     )
-                    records.append(self.sell_symbol(sym, price=cur_price, reason=reason))
+                    # Emergency stop-loss always uses MARKET order for guaranteed exit
+                    records.append(
+                        self.sell_symbol(sym, price=cur_price, reason=reason, force_market=True)
+                    )
 
             if records and self.notifier and self.notifier.enabled:
                 self.notifier.notify_trades("장중 익절/손절 매도", records)
@@ -759,6 +782,7 @@ class DayTrader:
                         quantity=pos.quantity,
                         price=cur_price,
                         reason=f"EOD_LIQUIDATION ({self.config.liquidation_time} 당일 청산)",
+                        force_market=True,
                     )
                 )
             self._liquidated_dates.add(self.today_str())
@@ -771,6 +795,92 @@ class DayTrader:
             else:
                 self._last_event = "당일 청산 대상 종목 없음"
             return records
+
+    def cancel_stale_buy_orders(self) -> List[DayTradeRecord]:
+        """Cancel pending BUY limit orders still unfilled after ``unfilled_cancel_seconds``."""
+        with self._lock:
+            timeout_sec = int(getattr(self.config, "unfilled_cancel_seconds", 60) or 0)
+            if timeout_sec <= 0 or not self._pending_buy_orders:
+                return []
+
+            now = self.now()
+            overdue = [
+                info
+                for info in list(self._pending_buy_orders.values())
+                if (now - info["submitted_at"]).total_seconds() >= timeout_sec
+            ]
+            if not overdue:
+                return []
+
+            get_open = getattr(self.broker, "get_open_orders", None)
+            if not callable(get_open):
+                # Broker does not expose open-order status (e.g. synchronous PaperBroker)
+                for info in overdue:
+                    self._pending_buy_orders.pop(info["order_id"], None)
+                return []
+
+            try:
+                open_rows = get_open() or []
+            except Exception as exc:
+                _log.warning("Could not query open orders for auto-cancel: %s", exc)
+                return []
+
+            open_by_id = {
+                str(row.get("order_id") or "").strip(): row
+                for row in open_rows
+                if isinstance(row, dict) and row.get("order_id")
+            }
+
+            cancelled: List[DayTradeRecord] = []
+            for info in overdue:
+                oid = info["order_id"]
+                sym = info["symbol"]
+                name = info["name"]
+                open_row = open_by_id.get(oid)
+                if not open_row or int(open_row.get("open_qty") or 0) <= 0:
+                    # Already filled or cancelled externally
+                    self._pending_buy_orders.pop(oid, None)
+                    continue
+
+                orgno = str(open_row.get("orgno") or "").strip()
+                open_qty = int(open_row.get("open_qty") or info["quantity"])
+                try:
+                    try:
+                        self.broker.cancel_order(oid, orgno=orgno)  # type: ignore[call-arg]
+                    except TypeError:
+                        self.broker.cancel_order(oid)
+                except Exception as exc:
+                    _log.warning("Failed to auto-cancel unfilled buy %s (%s): %s", oid, sym, exc)
+                    continue
+
+                self._pending_buy_orders.pop(oid, None)
+                rec = DayTradeRecord(
+                    timestamp=now,
+                    symbol=sym,
+                    name=name,
+                    side=Side.BUY,
+                    quantity=open_qty,
+                    price=float(open_row.get("order_price") or info["limit_price"]),
+                    status=OrderStatus.CANCELLED,
+                    order_id=oid,
+                    reason=f"UNFILLED_TIMEOUT ({timeout_sec}초 미체결 자동 취소)",
+                )
+                self.trade_log.append(rec)
+                cancelled.append(rec)
+                _log.info("Auto-cancelled unfilled BUY %s (%s, open_qty=%d)", oid, sym, open_qty)
+
+            if cancelled:
+                # If full quantity went unfilled (0 shares held), clean up day_symbols
+                positions = self._safe_positions()
+                for rec in cancelled:
+                    pos = positions.get(rec.symbol)
+                    if pos is None or pos.quantity <= 0:
+                        self.day_symbols.pop(rec.symbol, None)
+                self._last_event = f"매수 미체결 자동 취소 ({len(cancelled)}건)"
+                if self.notifier and self.notifier.enabled:
+                    self.notifier.notify_trades("매수 미체결 자동 취소", cancelled)
+
+            return cancelled
 
     def send_daily_summary(
         self,
@@ -839,8 +949,8 @@ class DayTrader:
                 return {"time": now.isoformat(), "actions": ["holiday_skip"]}
 
             t_now = now.time()
-            t_first = _parse_hhmm(self.first_scan_label, (8, 0))
-            t_second = _parse_hhmm(self.second_scan_label, (9, 0))
+            t_first = _parse_hhmm(self.first_scan_label, (8, 35))
+            t_second = _parse_hhmm(self.second_scan_label, (9, 7))
             t_liq = _parse_hhmm(self.config.liquidation_time, (15, 15))
             t_summary = _parse_hhmm(getattr(self.config, "summary_time", "15:35"), (15, 35))
 
@@ -884,8 +994,11 @@ class DayTrader:
                 buys = self.execute_morning_buys()
                 actions.append(f"morning_buy:{len(buys)}")
 
-            # 3) Intraday TP/SL monitor (09:00 ~ 15:14)
+            # 3) Intraday unfilled-buy auto-cancel + TP/SL monitor
             if t_second <= t_now < t_liq:
+                cancelled = self.cancel_stale_buy_orders()
+                if cancelled:
+                    actions.append(f"cancel_unfilled:{len(cancelled)}")
                 exits = self.monitor_positions()
                 if exits:
                     actions.append(f"monitor_exit:{len(exits)}")
@@ -971,6 +1084,8 @@ class DayTrader:
                     "stop_loss_pct": round(self.config.stop_loss_pct * 100, 2),
                     "order_type": getattr(self.config, "order_type", "limit"),
                     "slippage_pct": round(float(getattr(self.config, "slippage_pct", 0.008)) * 100, 2),
+                    "max_return_pct": getattr(self.config, "max_return_pct", 15.0),
+                    "unfilled_cancel_seconds": getattr(self.config, "unfilled_cancel_seconds", 60),
                     "monitor_interval_seconds": self.config.monitor_interval_seconds,
                     "min_volume": self.config.min_volume,
                     "min_return_pct": self.config.min_return_pct,
