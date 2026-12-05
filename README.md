@@ -75,5 +75,6 @@ Open `http://127.0.0.1:8501` in your browser.
 ## Documentation
 - Trading & screener rules: [`docs/TRADING_RULES.md`](docs/TRADING_RULES.md)
 - macOS · KIS · Hermes · Telegram guide: [`docs/HERMES_TELEGRAM.md`](docs/HERMES_TELEGRAM.md)
+- Remote access & safe remote editing (Tailscale + SSH + `agy` + Hermes): [`docs/REMOTE_ACCESS.md`](docs/REMOTE_ACCESS.md)
 - macOS handoff checklist: [`docs/WORKLOG_MACOS_HANDOFF.md`](docs/WORKLOG_MACOS_HANDOFF.md)
-- Hermes Agent skill: [`hermes/stockbot/SKILL.md`](hermes/stockbot/SKILL.md)
+- Hermes Agent skills: [`hermes/stockbot/SKILL.md`](hermes/stockbot/SKILL.md), [`hermes/ahn-dev/SKILL.md`](hermes/ahn-dev/SKILL.md)
