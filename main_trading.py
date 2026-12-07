@@ -73,8 +73,16 @@ def parse_args(argv=None) -> argparse.Namespace:
     p.add_argument("--no-tech", action="store_true", help="차트 기술적 분석 비활성화 (수급·수익률만 사용)")
     p.add_argument("--max-buy", type=int, default=None, help="아침 자동매수 최대 종목 수 (기본 3)")
     p.add_argument("--take-profit", type=float, default=None, help="목표 익절률 %% (기본 5.0)")
-    p.add_argument("--stop-loss", type=float, default=None, help="손절 기준 %% (기본 3.0)")
+    p.add_argument("--stop-loss", type=float, default=None, help="1단계 소프트 손절 기준 %% (기본 3.0)")
+    p.add_argument("--hard-stop-loss", type=float, default=None, help="2단계 하드 손절 기준 %% (기본 5.0)")
+    p.add_argument(
+        "--no-stop-loss-analysis",
+        action="store_true",
+        help="소프트 손절 구간 분봉 추세 분석 비활성화 (1단계 도달 시 즉시 손절)",
+    )
     p.add_argument("--liquidation-time", default=None, help="당일 전량 청산 시각 KST (기본 15:15)")
+    p.add_argument("--afternoon-buy-time", default=None, help="오후 추가 매수 시각 KST (예: 14:00)")
+    p.add_argument("--afternoon-max-order-value", type=float, default=None, help="오후 추가 매수 금액 한도(원)")
     p.add_argument("--monitor-interval", type=int, default=None, help="장중 모니터링 주기(초, 기본 30)")
     p.add_argument(
         "--run-once",
@@ -130,8 +138,16 @@ def build_config(args: argparse.Namespace) -> Config:
         cfg.take_profit_pct = args.take_profit / 100.0
     if args.stop_loss is not None:
         cfg.stop_loss_pct = args.stop_loss / 100.0
+    if args.hard_stop_loss is not None:
+        cfg.hard_stop_loss_pct = args.hard_stop_loss / 100.0
+    if args.no_stop_loss_analysis:
+        cfg.stop_loss_analysis_enabled = False
     if args.liquidation_time:
         cfg.liquidation_time = args.liquidation_time
+    if args.afternoon_buy_time is not None:
+        cfg.afternoon_buy_time = args.afternoon_buy_time.strip()
+    if args.afternoon_max_order_value is not None:
+        cfg.afternoon_max_order_value = args.afternoon_max_order_value
     if args.monitor_interval is not None:
         cfg.monitor_interval_seconds = args.monitor_interval
 
@@ -207,12 +223,19 @@ def _run_daytrade(cfg: Config, run_once: bool, enable_tg_bot: bool = False) -> i
         tg_bot.start()
     log = get_logger()
     log.info(
-        "DayTrader 시작 | broker=%s dry_run=%s scans=%s TP=+%.1f%% SL=-%.1f%% 청산=%s",
+        "DayTrader 시작 | broker=%s dry_run=%s scans=%s 오전종료=%s 오후매수=%s~%s 분할=%s 사전분석=%s TP=+%.1f%% SL=-%.1f%%(분석:%s)/하드=-%.1f%% 청산=%s",
         cfg.broker,
         cfg.dry_run,
         cfg.scan_times,
+        cfg.morning_exit_time or "OFF",
+        cfg.afternoon_buy_time or "OFF",
+        cfg.afternoon_buy_end_time or cfg.liquidation_time,
+        f"ON({int(cfg.split_first_ratio*100)}%)" if cfg.split_buy_enabled else "OFF",
+        cfg.evening_prep_time or "OFF",
         cfg.take_profit_pct * 100,
         cfg.stop_loss_pct * 100,
+        "ON" if cfg.stop_loss_analysis_enabled else "OFF",
+        cfg.hard_stop_loss_pct * 100,
         cfg.liquidation_time,
     )
     stop_event = threading.Event()

@@ -13,14 +13,14 @@ import re
 import urllib.request
 from abc import ABC, abstractmethod
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, time as dtime
+from datetime import date, datetime, time as dtime, timezone
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence
 from zoneinfo import ZoneInfo
 
 from .data.base import DataProvider, is_korean_symbol
 from .http_utils import default_user_agent, urlopen as _urlopen
 from .logger import get_logger
-from .models import ScanSnapshot, ScreenedStock
+from .models import Bar, ScanSnapshot, ScreenedStock
 from .technical import analyze_bars
 
 _log = get_logger()
@@ -156,9 +156,12 @@ class NaverMarketScreener(MarketScreener):
         min_return_pct: float = 2.0,
         max_return_pct: Optional[float] = None,
         min_price: float = 1_000.0,
+        max_price: Optional[float] = None,
         exclude_etf_spac: bool = True,
         page_size: int = 60,
         data_provider: Optional[DataProvider] = None,
+        daily_cache: Optional[Any] = None,
+        watchlist_bonus: float = 0.15,
         enable_technical_analysis: bool = True,
         require_technical_signal: bool = False,
         technical_weight: float = 0.40,
@@ -172,9 +175,14 @@ class NaverMarketScreener(MarketScreener):
             float(max_return_pct) if (max_return_pct is not None and float(max_return_pct) > 0) else None
         )
         self.min_price = float(min_price)
+        self.max_price = (
+            float(max_price) if (max_price is not None and float(max_price) > 0) else None
+        )
         self.exclude_etf_spac = bool(exclude_etf_spac)
         self.page_size = int(page_size)
         self.data_provider = data_provider
+        self.daily_cache = daily_cache
+        self.watchlist_bonus = max(0.0, float(watchlist_bonus))
         self.enable_technical_analysis = bool(enable_technical_analysis)
         self.require_technical_signal = bool(require_technical_signal)
         self.technical_weight = max(0.0, min(1.0, float(technical_weight)))
@@ -214,6 +222,8 @@ class NaverMarketScreener(MarketScreener):
                     continue
                 if stock.price < self.min_price:
                     continue
+                if self.max_price is not None and stock.price > self.max_price:
+                    continue
                 existing = merged.get(stock.symbol)
                 if existing is None or stock.volume > existing.volume:
                     merged[stock.symbol] = stock
@@ -252,11 +262,14 @@ class NaverMarketScreener(MarketScreener):
         else:
             combined = score_candidates(strict)
 
-        if self.enable_technical_analysis and self.data_provider is not None and combined:
+        if self.enable_technical_analysis and (self.data_provider is not None or self.daily_cache is not None) and combined:
             pool_limit = max(int(top_n), self.tech_pool_size)
             combined = enrich_with_technical_analysis(
                 combined[:pool_limit],
                 data_provider=self.data_provider,
+                daily_cache=self.daily_cache,
+                watchlist_bonus=self.watchlist_bonus,
+                today_date=now.astimezone(_KST).date(),
                 technical_weight=self.technical_weight,
                 require_technical_signal=self.require_technical_signal,
             )
@@ -265,7 +278,7 @@ class NaverMarketScreener(MarketScreener):
             label=label,
             scanned_at=now,
             stocks=combined[: max(1, int(top_n))],
-            source="naver+chart" if (self.enable_technical_analysis and self.data_provider is not None) else "naver",
+            source="naver+chart" if (self.enable_technical_analysis and (self.data_provider is not None or self.daily_cache is not None)) else "naver",
         )
 
     @staticmethod
@@ -397,8 +410,11 @@ class KISMarketScreener(MarketScreener):
         min_return_pct: float = 2.0,
         max_return_pct: Optional[float] = None,
         min_price: float = 1_000.0,
+        max_price: Optional[float] = None,
         exclude_etf_spac: bool = True,
         data_provider: Optional[DataProvider] = None,
+        daily_cache: Optional[Any] = None,
+        watchlist_bonus: float = 0.15,
         enable_technical_analysis: bool = True,
         require_technical_signal: bool = False,
         technical_weight: float = 0.40,
@@ -413,8 +429,13 @@ class KISMarketScreener(MarketScreener):
             float(max_return_pct) if (max_return_pct is not None and float(max_return_pct) > 0) else None
         )
         self.min_price = float(min_price)
+        self.max_price = (
+            float(max_price) if (max_price is not None and float(max_price) > 0) else None
+        )
         self.exclude_etf_spac = bool(exclude_etf_spac)
         self.data_provider = data_provider
+        self.daily_cache = daily_cache
+        self.watchlist_bonus = max(0.0, float(watchlist_bonus))
         self.enable_technical_analysis = bool(enable_technical_analysis)
         self.require_technical_signal = bool(require_technical_signal)
         self.technical_weight = max(0.0, min(1.0, float(technical_weight)))
@@ -450,6 +471,8 @@ class KISMarketScreener(MarketScreener):
                 if self.exclude_etf_spac and is_etf_or_spac(stock.name, stock.symbol):
                     continue
                 if stock.price < self.min_price:
+                    continue
+                if self.max_price is not None and stock.price > self.max_price:
                     continue
                 existing = merged.get(stock.symbol)
                 if existing is None or stock.volume > existing.volume or (
@@ -524,16 +547,19 @@ class KISMarketScreener(MarketScreener):
         else:
             combined = score_candidates(strict)
 
-        if self.enable_technical_analysis and self.data_provider is not None and combined:
+        if self.enable_technical_analysis and (self.data_provider is not None or self.daily_cache is not None) and combined:
             pool_limit = max(int(top_n), self.tech_pool_size)
             combined = enrich_with_technical_analysis(
                 combined[:pool_limit],
                 data_provider=self.data_provider,
+                daily_cache=self.daily_cache,
+                watchlist_bonus=self.watchlist_bonus,
+                today_date=now.astimezone(_KST).date(),
                 technical_weight=self.technical_weight,
                 require_technical_signal=self.require_technical_signal,
             )
 
-        src = f"kis:{session}+chart" if (self.enable_technical_analysis and self.data_provider is not None) else f"kis:{session}"
+        src = f"kis:{session}+chart" if (self.enable_technical_analysis and (self.data_provider is not None or self.daily_cache is not None)) else f"kis:{session}"
         return ScanSnapshot(
             label=label,
             scanned_at=now,
@@ -847,18 +873,20 @@ class ScanHistoryStore:
 
 def enrich_with_technical_analysis(
     candidates: Sequence[ScreenedStock],
-    data_provider: DataProvider,
+    data_provider: Optional[DataProvider] = None,
     technical_weight: float = 0.40,
     require_technical_signal: bool = False,
     bars_limit: int = 80,
     max_workers: int = 6,
+    daily_cache: Optional[Any] = None,
+    watchlist_bonus: float = 0.15,
+    today_date: Optional[date] = None,
 ) -> List[ScreenedStock]:
     """Enrich *candidates* with daily chart analysis (정배열, 신고가, 거래량 급증, RSI, MACD).
 
-    Fetches daily OHLCV bars in parallel, computes each stock's
-    :class:`TechnicalReport`, blends ``technical_weight`` into ``score``,
-    optionally applies ``require_technical_signal`` strict filtering, and
-    re-sorts best-first.
+    Checks *daily_cache* (evening pre-cached 80d bars) first for sub-millisecond
+    evaluation without live HTTP calls; falls back to *data_provider* on cache
+    miss. Stocks in the evening pre-screened watchlist receive *watchlist_bonus*.
     """
     items = list(candidates)
     if not items:
@@ -866,15 +894,46 @@ def enrich_with_technical_analysis(
 
     w_tech = max(0.0, min(1.0, float(technical_weight)))
     w_base = 1.0 - w_tech
+    bonus = max(0.0, float(watchlist_bonus))
+    ref_today = today_date or datetime.now(_KST).date()
 
     def _evaluate(stock: ScreenedStock) -> tuple[ScreenedStock, bool]:
-        try:
-            bars = data_provider.get_bars(stock.symbol, "1d", bars_limit)
-        except Exception as exc:
-            _log.debug("Technical bars fetch failed for %s: %s", stock.symbol, exc)
-            return stock, False
+        bars: Optional[List[Bar]] = None
+        used_cache = False
+        if daily_cache is not None and callable(getattr(daily_cache, "get_bars", None)):
+            try:
+                cached = daily_cache.get_bars(stock.symbol)
+                if cached:
+                    bars = list(cached)
+                    used_cache = True
+            except Exception as exc:
+                _log.debug("Daily cache lookup failed for %s: %s", stock.symbol, exc)
+
+        if not bars and data_provider is not None:
+            try:
+                bars = data_provider.get_bars(stock.symbol, "1d", bars_limit)
+            except Exception as exc:
+                _log.debug("Technical bars fetch failed for %s: %s", stock.symbol, exc)
+                return stock, False
         if not bars:
             return stock, False
+
+        # If cached bars end on a prior date (yesterday evening), append a live
+        # intraday candle for today so today's breakout does not overwrite yesterday's close.
+        if used_cache and bars[-1].timestamp.date() < ref_today and stock.price > 0:
+            bars = list(bars) + [
+                Bar(
+                    symbol=stock.symbol,
+                    timestamp=datetime(
+                        ref_today.year, ref_today.month, ref_today.day, tzinfo=timezone.utc
+                    ),
+                    open=float(stock.price),
+                    high=float(stock.price),
+                    low=float(stock.price),
+                    close=float(stock.price),
+                    volume=float(stock.volume),
+                )
+            ]
 
         report = analyze_bars(
             bars,
@@ -884,8 +943,20 @@ def enrich_with_technical_analysis(
         stock.tech_score = report.score
         stock.tech_signals = list(report.signals)
         stock.technical = report.to_dict()
-        stock.score = round(w_base * stock.score + w_tech * report.score, 6)
-        return stock, report.passes_strict
+        blended = w_base * stock.score + w_tech * report.score
+
+        in_watchlist = bool(
+            daily_cache is not None
+            and callable(getattr(daily_cache, "is_watchlist", None))
+            and daily_cache.is_watchlist(stock.symbol)
+        )
+        if in_watchlist and bonus > 0:
+            blended += bonus
+            stock.tech_signals.insert(0, "★사전후보")
+            if isinstance(stock.technical, dict):
+                stock.technical["in_evening_watchlist"] = True
+        stock.score = round(blended, 6)
+        return stock, (report.passes_strict or in_watchlist)
 
     workers = max(1, min(int(max_workers), len(items)))
     if workers == 1:

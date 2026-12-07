@@ -226,8 +226,24 @@ async function loadDaytradeStatus() {
     }
 
     const r = st.rules || {};
-    $('rule-scans').textContent = (r.scan_times || ['08:00', '09:00']).join(' · ');
-    $('rule-tpsl').textContent = `+${r.take_profit_pct ?? 5}% / -${r.stop_loss_pct ?? 3}%`;
+    const scanTimes = [...(r.scan_times || ['08:00', '09:00'])];
+    if (r.morning_exit_time) {
+      scanTimes.push(`${r.morning_exit_time}(오전종료)`);
+    }
+    if (r.afternoon_buy_time) {
+      const afLabel = r.afternoon_buy_end_time
+        ? `${r.afternoon_buy_time}~${r.afternoon_buy_end_time}(오후)`
+        : `${r.afternoon_buy_time}(오후)`;
+      scanTimes.push(afLabel);
+    }
+    if (r.evening_prep_time) {
+      scanTimes.push(`${r.evening_prep_time}(사전분석)`);
+    }
+    $('rule-scans').textContent = scanTimes.join(' · ');
+    const slText = (r.stop_loss_analysis_enabled && r.hard_stop_loss_pct > (r.stop_loss_pct ?? 3))
+      ? `-${r.stop_loss_pct ?? 3}%(분석) · -${r.hard_stop_loss_pct}%(강제)`
+      : `-${r.stop_loss_pct ?? 3}%`;
+    $('rule-tpsl').textContent = `+${r.take_profit_pct ?? 5}% / ${slText}`;
     $('rule-liq').textContent = `${r.liquidation_time || '15:15'} KST`;
 
     const td = st.today || {};
@@ -235,8 +251,17 @@ async function loadDaytradeStatus() {
       `8시${td.first_scan_done ? '✓' : '·'}`,
       `9시${td.second_scan_done ? '✓' : '·'}`,
       `매수${td.morning_buy_done ? '✓' : '·'}`,
-      `청산${td.liquidated ? '✓' : '·'}`,
     ];
+    if (r.morning_exit_time) {
+      marks.push(`오전종료${td.morning_closed ? '✓' : '·'}`);
+    }
+    if (r.afternoon_buy_time) {
+      marks.push(`오후${td.afternoon_buy_done ? '✓' : '·'}`);
+    }
+    marks.push(`청산${td.liquidated ? '✓' : '·'}`);
+    if (r.evening_prep_time) {
+      marks.push(`사전${td.evening_prep_done ? '✓' : '·'}`);
+    }
     $('today-progress').textContent = marks.join(' ');
     $('last-event').textContent = st.last_event || '대기 중';
 

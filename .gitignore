@@ -17,6 +17,7 @@ env/
 !.env.example
 .kis_token_cache.json
 .stockbot_scans.json
+.stockbot_daily_cache.json
 
 # ---- IDE / OS ----
 .idea/

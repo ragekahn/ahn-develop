@@ -157,9 +157,22 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                         "initial_cash": cfg.initial_cash,
                         "dry_run": cfg.dry_run,
                         "scan_times": list(cfg.scan_times),
+                        "morning_exit_time": (cfg.morning_exit_time or None),
+                        "afternoon_buy_time": (cfg.afternoon_buy_time or None),
+                        "afternoon_buy_end_time": (cfg.afternoon_buy_end_time or None),
+                        "afternoon_max_order_value": cfg.afternoon_max_order_value,
+                        "max_order_value": cfg.max_order_value,
+                        "max_price": cfg.max_price,
+                        "split_buy_enabled": cfg.split_buy_enabled,
+                        "split_first_ratio": round(cfg.split_first_ratio * 100, 1),
+                        "evening_prep_time": (cfg.evening_prep_time or None),
                         "liquidation_time": cfg.liquidation_time,
                         "take_profit_pct": round(cfg.take_profit_pct * 100, 2),
                         "stop_loss_pct": round(cfg.stop_loss_pct * 100, 2),
+                        "hard_stop_loss_pct": round(float(getattr(cfg, "hard_stop_loss_pct", 0.05)) * 100, 2),
+                        "stop_loss_analysis_enabled": bool(getattr(cfg, "stop_loss_analysis_enabled", True)),
+                        "stop_loss_min_signals": int(getattr(cfg, "stop_loss_min_signals", 2)),
+                        "stop_loss_require_volume": bool(getattr(cfg, "stop_loss_require_volume", True)),
                     }
                 )
             elif route == "/api/bars":
@@ -315,6 +328,22 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                     "status": dt.status_dict(),
                 }
             )
+            return
+
+        if action == "afternoon_buy":
+            records = dt.execute_afternoon_buys()
+            self._send_json(
+                {
+                    "ok": True,
+                    "records": [r.to_dict() for r in records],
+                    "status": dt.status_dict(),
+                }
+            )
+            return
+
+        if action == "evening_prep":
+            summary = dt.run_evening_prep(notify=bool(body.get("notify", True)))
+            self._send_json({"ok": True, "summary": summary, "status": dt.status_dict()})
             return
 
         if action == "buy_symbol":

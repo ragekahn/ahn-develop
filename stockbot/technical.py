@@ -393,3 +393,361 @@ def analyze_bars(
         score=score,
         signals=signals,
     )
+
+
+@dataclass
+class StopLossAnalysis:
+    """Intraday trend-breakdown evaluation used in the soft stop-loss zone."""
+
+    bars_count: int = 0
+    data_available: bool = False
+    should_sell: bool = True
+    breakdown_count: int = 0
+    min_signals: int = 2
+    vwap: Optional[float] = None
+    ma5: Optional[float] = None
+    ma15: Optional[float] = None
+    recent_low: Optional[float] = None
+    volume_ratio: Optional[float] = None
+    rsi_14: Optional[float] = None
+    below_vwap: bool = False
+    ma_bearish: bool = False
+    volume_selloff: bool = False
+    heavy_selling: bool = False
+    support_broken: bool = False
+    signals: List[str] = field(default_factory=list)
+    support_signals: List[str] = field(default_factory=list)
+    summary: str = ""
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "bars_count": self.bars_count,
+            "data_available": self.data_available,
+            "should_sell": self.should_sell,
+            "breakdown_count": self.breakdown_count,
+            "min_signals": self.min_signals,
+            "vwap": round(self.vwap, 2) if self.vwap is not None else None,
+            "ma5": round(self.ma5, 2) if self.ma5 is not None else None,
+            "ma15": round(self.ma15, 2) if self.ma15 is not None else None,
+            "recent_low": round(self.recent_low, 2) if self.recent_low is not None else None,
+            "volume_ratio": round(self.volume_ratio, 2) if self.volume_ratio is not None else None,
+            "rsi_14": round(self.rsi_14, 2) if self.rsi_14 is not None else None,
+            "below_vwap": self.below_vwap,
+            "ma_bearish": self.ma_bearish,
+            "volume_selloff": self.volume_selloff,
+            "heavy_selling": self.heavy_selling,
+            "support_broken": self.support_broken,
+            "signals": list(self.signals),
+            "support_signals": list(self.support_signals),
+            "summary": self.summary,
+        }
+
+
+def analyze_intraday_stop_loss(
+    bars: Sequence[Bar],
+    current_price: float,
+    min_signals: int = 2,
+    vwap_tolerance: float = 0.002,
+    require_volume_selloff: bool = True,
+) -> StopLossAnalysis:
+    """Evaluate intraday 1-minute bars to decide soft stop-loss vs pullback hold.
+
+    Checks 4 intraday breakdown conditions:
+      1. **VWAP 이탈**: ``current_price`` breaks below intraday VWAP.
+      2. **단기이평 이탈**: ``current_price`` < 5-bar MA with bearish alignment/slope.
+      3. **매도거래량 급증**: high-volume red candle (>= 1.5x prior avg volume, or
+         >= 1.8x on previous completed bar without bounce).
+      4. **단기저점 붕괴**: ``current_price`` breaks below recent 15-bar swing low.
+
+    When ``require_volume_selloff=True`` (default), soft stop-loss only triggers
+    when high-volume selling (투매) accompanies the trend breakdown (preventing
+    shakeouts on low-volume pullbacks, while the 2nd-tier hard stop-loss still
+    caps maximum loss unconditionally).
+
+    If fewer than 3 intraday bars are available (``data_available=False``),
+    returns ``should_sell=True`` as a fail-safe so risk protection never silently
+    disables on API outages.
+    """
+    req_signals = max(1, int(min_signals))
+    n = len(bars)
+    if n < 3 or current_price <= 0:
+        return StopLossAnalysis(
+            bars_count=n,
+            data_available=False,
+            should_sell=True,
+            breakdown_count=0,
+            min_signals=req_signals,
+            summary="분봉 데이터 부족 -> 기본 손절",
+        )
+
+    opens = [float(b.open) for b in bars]
+    highs = [float(b.high) for b in bars]
+    lows = [float(b.low) for b in bars]
+    closes = [float(b.close) for b in bars]
+    volumes = [max(0.0, float(b.volume)) for b in bars]
+
+    cur = float(current_price)
+    closes[-1] = cur
+    highs[-1] = max(highs[-1], cur)
+    lows[-1] = min(lows[-1], cur)
+
+    signals: List[str] = []
+    support_signals: List[str] = []
+
+    # 1. Intraday VWAP breakdown
+    total_vol = sum(volumes)
+    if total_vol > 0:
+        vwap = sum(((h + l + c) / 3.0) * v for h, l, c, v in zip(highs, lows, closes, volumes)) / total_vol
+    else:
+        vwap = sum(closes) / n
+    below_vwap = cur < vwap * (1.0 - max(0.0, vwap_tolerance))
+    if below_vwap:
+        signals.append("VWAP 이탈")
+    else:
+        support_signals.append("VWAP 지지")
+
+    # 2. Short-term minute MA breakdown (MA5 vs MA15 / falling slope)
+    short_win = min(5, n)
+    ma_short_series = sma_series(closes, short_win)
+    ma5 = ma_short_series[-1]
+    ma15: Optional[float] = None
+    if n >= 8:
+        long_win = min(15, n)
+        ma15 = sma_series(closes, long_win)[-1]
+
+    ma_falling = bool(
+        n >= short_win + 2
+        and ma_short_series[-1] is not None
+        and ma_short_series[-2] is not None
+        and ma_short_series[-3] is not None
+        and ma_short_series[-1] < ma_short_series[-2] < ma_short_series[-3]
+    )
+    ma_bearish = bool(
+        ma5 is not None
+        and cur < ma5
+        and (
+            (ma15 is not None and ma5 < ma15)
+            or ma_falling
+            or (ma15 is None and cur < ma5 * 0.995)
+        )
+    )
+    if ma_bearish:
+        signals.append("단기이평 이탈")
+    else:
+        support_signals.append("단기이평 유지")
+
+    # 3. Heavy bearish volume or 3 consecutive declining red candles
+    prior_vols = volumes[:-1]
+    avg_vol = (sum(prior_vols) / len(prior_vols)) if prior_vols else 0.0
+    volume_ratio: Optional[float] = (volumes[-1] / avg_vol) if avg_vol > 0 else None
+
+    last_bearish = closes[-1] < opens[-1]
+    vol_selloff = bool(last_bearish and volume_ratio is not None and volume_ratio >= 1.5)
+    if not vol_selloff and n >= 4:
+        prev_vols = volumes[:-2]
+        prev_avg = (sum(prev_vols) / len(prev_vols)) if prev_vols else 0.0
+        if (
+            prev_avg > 0
+            and closes[-2] < opens[-2]
+            and (volumes[-2] / prev_avg) >= 1.8
+            and closes[-1] <= closes[-2]
+        ):
+            vol_selloff = True
+            volume_ratio = volumes[-2] / prev_avg
+
+    three_red = bool(
+        n >= 3
+        and closes[-1] < opens[-1]
+        and closes[-2] < opens[-2]
+        and closes[-3] < opens[-3]
+        and closes[-1] < closes[-2] < closes[-3]
+    )
+    heavy_selling = vol_selloff or three_red
+    if vol_selloff:
+        tag = f"매도거래량 급증({volume_ratio:.1f}배)" if volume_ratio is not None else "매도거래량 급증"
+        signals.append(tag)
+    elif three_red:
+        signals.append("연속 음봉 하락")
+    else:
+        support_signals.append("투매 없음")
+
+    # 4. Recent intraday swing-low support breakdown
+    prior_lows = lows[max(0, n - 16) : n - 1]
+    recent_low: Optional[float] = min(prior_lows) if prior_lows else None
+    support_broken = bool(recent_low is not None and recent_low > 0 and cur < recent_low)
+    if support_broken:
+        signals.append("단기저점 붕괴")
+    else:
+        support_signals.append("단기저점 지지")
+
+    rsi_14 = compute_rsi(closes, 14)
+    breakdown_count = len(signals)
+    if require_volume_selloff:
+        should_sell = bool(vol_selloff and breakdown_count >= req_signals)
+    else:
+        should_sell = breakdown_count >= req_signals
+
+    if should_sell:
+        summary = f"투매 동반 추세 이탈({breakdown_count}/4: {', '.join(signals)})" if vol_selloff else f"추세 이탈({breakdown_count}/4: {', '.join(signals)})"
+    elif require_volume_selloff and not vol_selloff and breakdown_count >= req_signals:
+        summary = f"무거래량 눌림목 보류(투매 없음 | 이탈 {breakdown_count}/4: {', '.join(signals)})"
+    else:
+        sup_text = ", ".join(support_signals[:2]) if support_signals else "지지 확인"
+        sig_text = f" | 주의: {', '.join(signals)}" if signals else ""
+        summary = f"추세 유지({breakdown_count}/{req_signals} 미만 | {sup_text}{sig_text})"
+
+    return StopLossAnalysis(
+        bars_count=n,
+        data_available=True,
+        should_sell=should_sell,
+        breakdown_count=breakdown_count,
+        min_signals=req_signals,
+        vwap=vwap,
+        ma5=ma5,
+        ma15=ma15,
+        recent_low=recent_low,
+        volume_ratio=volume_ratio,
+        rsi_14=rsi_14,
+        below_vwap=below_vwap,
+        ma_bearish=ma_bearish,
+        volume_selloff=vol_selloff,
+        heavy_selling=heavy_selling,
+        support_broken=support_broken,
+        signals=signals,
+        support_signals=support_signals,
+        summary=summary,
+    )
+
+
+@dataclass
+class AddOnBuyAnalysis:
+    """Intraday evaluation for triggering the 2nd 50% split-buy tranche."""
+
+    should_add: bool = False
+    trigger_type: str = ""  # "MOMENTUM_ADDON" | "PULLBACK_ADDON" | ""
+    return_pct: float = 0.0
+    vwap: Optional[float] = None
+    ma5: Optional[float] = None
+    volume_selloff: bool = False
+    summary: str = ""
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "should_add": self.should_add,
+            "trigger_type": self.trigger_type,
+            "return_pct": round(self.return_pct, 2),
+            "vwap": round(self.vwap, 2) if self.vwap is not None else None,
+            "ma5": round(self.ma5, 2) if self.ma5 is not None else None,
+            "volume_selloff": self.volume_selloff,
+            "summary": self.summary,
+        }
+
+
+def analyze_intraday_addon_buy(
+    bars: Sequence[Bar],
+    current_price: float,
+    entry_price: float,
+    momentum_min_pct: float = 0.015,
+    momentum_max_pct: float = 0.038,
+    pullback_min_pct: float = -0.025,
+    pullback_max_pct: float = -0.012,
+) -> AddOnBuyAnalysis:
+    """Decide whether to execute the 2nd split-buy tranche (50% add-on).
+
+    Supports BOTH user-selected triggers (whichever confirms first, max once):
+      1. **상승 확인 (MOMENTUM_ADDON)**: ``+1.5% ~ +3.8%`` above 1st entry
+         with intraday VWAP support (and no panic volume selloff).
+      2. **눌림목 반등 (PULLBACK_ADDON)**: ``-1.2% ~ -2.5%`` pullback from 1st
+         entry with NO panic selloff, VWAP/MA5 support, and bullish bounce candle.
+         Never averages down inside the ``-3%`` stop-loss zone.
+    """
+    if entry_price <= 0 or current_price <= 0:
+        return AddOnBuyAnalysis(summary="기준가 오류")
+
+    cur = float(current_price)
+    ret_ratio = (cur - float(entry_price)) / float(entry_price)
+    ret_pct = ret_ratio * 100.0
+
+    vwap: Optional[float] = None
+    ma5: Optional[float] = None
+    vol_selloff = False
+    bouncing = False
+    has_intraday = len(bars) >= 3
+
+    if has_intraday:
+        opens = [float(b.open) for b in bars]
+        highs = [float(b.high) for b in bars]
+        lows = [float(b.low) for b in bars]
+        closes = [float(b.close) for b in bars]
+        volumes = [max(0.0, float(b.volume)) for b in bars]
+        closes[-1] = cur
+        highs[-1] = max(highs[-1], cur)
+        lows[-1] = min(lows[-1], cur)
+
+        total_vol = sum(volumes)
+        if total_vol > 0:
+            vwap = sum(((h + l + c) / 3.0) * v for h, l, c, v in zip(highs, lows, closes, volumes)) / total_vol
+        else:
+            vwap = sum(closes) / len(closes)
+
+        short_win = min(5, len(closes))
+        ma5 = sma_series(closes, short_win)[-1]
+
+        prior_vols = volumes[:-1]
+        avg_vol = (sum(prior_vols) / len(prior_vols)) if prior_vols else 0.0
+        vol_selloff = bool(
+            closes[-1] < opens[-1] and avg_vol > 0 and (volumes[-1] / avg_vol) >= 1.5
+        )
+        # Bullish bar or meaningful rebound off bar low
+        bouncing = bool(
+            closes[-1] >= opens[-1]
+            or (lows[-1] > 0 and cur >= lows[-1] * 1.004)
+            or (len(closes) >= 2 and cur > closes[-2])
+        )
+
+    # 1) Momentum confirmation add-on (+1.5% ~ +3.8% & VWAP support)
+    if momentum_min_pct <= ret_ratio <= momentum_max_pct:
+        if not has_intraday:
+            return AddOnBuyAnalysis(
+                should_add=True,
+                trigger_type="MOMENTUM_ADDON",
+                return_pct=ret_pct,
+                summary=f"상승 추세 확인 추가매수 ({ret_pct:+.2f}%)",
+            )
+        if not vol_selloff and (vwap is None or cur >= vwap * 0.998):
+            return AddOnBuyAnalysis(
+                should_add=True,
+                trigger_type="MOMENTUM_ADDON",
+                return_pct=ret_pct,
+                vwap=vwap,
+                ma5=ma5,
+                volume_selloff=vol_selloff,
+                summary=f"상승 추세 확인 추가매수 ({ret_pct:+.2f}%, VWAP 지지)",
+            )
+
+    # 2) Pullback support bounce add-on (-2.5% ~ -1.2%, no panic selloff, support + bounce)
+    if pullback_min_pct <= ret_ratio <= pullback_max_pct and has_intraday and not vol_selloff:
+        supported = bool(
+            (vwap is not None and cur >= vwap * 0.995)
+            or (ma5 is not None and cur >= ma5 * 0.997)
+        )
+        if supported and bouncing:
+            return AddOnBuyAnalysis(
+                should_add=True,
+                trigger_type="PULLBACK_ADDON",
+                return_pct=ret_pct,
+                vwap=vwap,
+                ma5=ma5,
+                volume_selloff=vol_selloff,
+                summary=f"눌림목 지지 반등 추가매수 ({ret_pct:+.2f}%, 투매 없음)",
+            )
+
+    return AddOnBuyAnalysis(
+        should_add=False,
+        trigger_type="",
+        return_pct=ret_pct,
+        vwap=vwap,
+        ma5=ma5,
+        volume_selloff=vol_selloff,
+        summary=f"추가매수 조건 대기 ({ret_pct:+.2f}%)",
+    )

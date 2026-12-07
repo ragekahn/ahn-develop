@@ -1314,6 +1314,679 @@ def test_stop_loss_and_eod_use_market_while_tp_uses_limit_and_unfilled_buy_cance
     assert order_bodies[-1][1]["ORD_DVSN"] == "01"
 
 
+# ---------------------------------------------------------------------------
+# 10. Two-tier Stop-Loss + Intraday Breakdown Analysis
+# ---------------------------------------------------------------------------
+def _make_minute_bars(
+    symbol: str,
+    rows: list[tuple[float, float, float, float, float]],
+    start: Optional[datetime] = None,
+) -> List[Bar]:
+    """Build chronological 1-minute Bars from ``(open, high, low, close, volume)`` tuples."""
+    from datetime import timedelta
+
+    base = start or datetime(2026, 12, 7, 9, 0, tzinfo=KST)
+    return [
+        Bar(
+            symbol=symbol,
+            timestamp=base + timedelta(minutes=idx),
+            open=o,
+            high=h,
+            low=l,
+            close=c,
+            volume=v,
+        )
+        for idx, (o, h, l, c, v) in enumerate(rows)
+    ]
+
+
+def test_intraday_stop_loss_analysis_pullback_vs_breakdown():
+    from stockbot.technical import analyze_intraday_stop_loss
+
+    # 1) Healthy low-volume pullback: strong opening ramp with heavy volume near 9,300~9,600,
+    #    then a light-volume dip to 9,650 (still above VWAP, above recent low, no heavy selloff)
+    pullback_bars = _make_minute_bars(
+        "263860",
+        [
+            (9_200, 9_400, 9_150, 9_350, 200_000),
+            (9_350, 9_550, 9_300, 9_500, 180_000),
+            (9_500, 9_750, 9_480, 9_700, 150_000),
+            (9_700, 9_900, 9_650, 9_850, 120_000),
+            (9_850, 10_050, 9_800, 10_000, 100_000),
+            (10_000, 10_020, 9_720, 9_750, 40_000),
+            (9_750, 9_780, 9_640, 9_650, 30_000),  # light-volume dip
+        ],
+    )
+    res_hold = analyze_intraday_stop_loss(pullback_bars, current_price=9_650.0, min_signals=2)
+    assert res_hold.data_available is True
+    assert res_hold.below_vwap is False
+    assert res_hold.heavy_selling is False
+    assert res_hold.support_broken is False
+    assert res_hold.should_sell is False
+    assert "추세 유지" in res_hold.summary
+
+    # 2) Real trend breakdown: drops below VWAP, falling MA, heavy sell volume, breaks prior low
+    breakdown_bars = _make_minute_bars(
+        "263860",
+        [
+            (10_000, 10_150, 9_950, 10_100, 80_000),
+            (10_100, 10_200, 10_020, 10_050, 75_000),
+            (10_050, 10_100, 9_960, 9_980, 70_000),
+            (9_980, 10_000, 9_880, 9_900, 85_000),
+            (9_900, 9_920, 9_820, 9_840, 90_000),
+            (9_840, 9_860, 9_740, 9_750, 100_000),
+            (9_750, 9_760, 9_600, 9_620, 260_000),  # high-volume breakdown below all prior lows
+        ],
+    )
+    res_sell = analyze_intraday_stop_loss(breakdown_bars, current_price=9_620.0, min_signals=2)
+    assert res_sell.data_available is True
+    assert res_sell.below_vwap is True
+    assert res_sell.heavy_selling is True
+    assert res_sell.support_broken is True
+    assert res_sell.breakdown_count >= 3
+    assert res_sell.should_sell is True
+    assert "추세 이탈" in res_sell.summary
+
+    # 3) Low-volume pullback even below VWAP/MA/low (no panic volume selloff) -> HOLD when require_volume_selloff=True
+    low_vol_dip_bars = _make_minute_bars(
+        "263860",
+        [
+            (10_000, 10_200, 9_950, 10_150, 120_000),
+            (10_150, 10_300, 10_100, 10_200, 110_000),
+            (10_200, 10_250, 10_050, 10_080, 95_000),
+            (10_080, 10_100, 9_920, 9_950, 45_000),
+            (9_950, 9_980, 9_820, 9_850, 30_000),
+            (9_850, 9_880, 9_650, 9_680, 25_000),  # light volume (~0.3x avg), 3 red candles, below VWAP/MA/low
+        ],
+    )
+    res_low_vol = analyze_intraday_stop_loss(
+        low_vol_dip_bars, current_price=9_680.0, min_signals=2, require_volume_selloff=True
+    )
+    assert res_low_vol.data_available is True
+    assert res_low_vol.volume_selloff is False
+    assert res_low_vol.breakdown_count >= 2
+    assert res_low_vol.should_sell is False
+    assert "무거래량 눌림목 보류" in res_low_vol.summary
+
+    # With require_volume_selloff=False, the same bars trigger soft stop-loss
+    res_low_vol_legacy = analyze_intraday_stop_loss(
+        low_vol_dip_bars, current_price=9_680.0, min_signals=2, require_volume_selloff=False
+    )
+    assert res_low_vol_legacy.should_sell is True
+
+    # 4) Insufficient bars (< 3) -> fail-safe triggers stop-loss
+    res_nodata = analyze_intraday_stop_loss(pullback_bars[:2], current_price=9_650.0, min_signals=2)
+    assert res_nodata.data_available is False
+    assert res_nodata.should_sell is True
+
+
+def test_kis_get_intraday_bars_parses_chronological(tmp_path):
+    from stockbot.broker.kis import KISBroker
+
+    def fake_http(method, url, headers, body=None, timeout=15.0):
+        if "/oauth2/tokenP" in url:
+            return {"access_token": "tok-1m", "expires_in": 86400}
+        if "/inquire-time-itemchartprice" in url:
+            assert headers.get("tr_id") == "FHKST03010200"
+            return {
+                "rt_cd": "0",
+                # KIS returns reverse-chronological order (newest first)
+                "output2": [
+                    {
+                        "stck_bsop_date": "20261207",
+                        "stck_cntg_hour": "090900",
+                        "stck_oprc": "9700",
+                        "stck_hgpr": "9750",
+                        "stck_lwpr": "9620",
+                        "stck_prpr": "9650",
+                        "cntg_vol": "12000",
+                    },
+                    {
+                        "stck_bsop_date": "20261207",
+                        "stck_cntg_hour": "090800",
+                        "stck_oprc": "9800",
+                        "stck_hgpr": "9820",
+                        "stck_lwpr": "9680",
+                        "stck_prpr": "9700",
+                        "cntg_vol": "18000",
+                    },
+                    {
+                        "stck_bsop_date": "20261207",
+                        "stck_cntg_hour": "090700",
+                        "stck_oprc": "10000",
+                        "stck_hgpr": "10050",
+                        "stck_lwpr": "9790",
+                        "stck_prpr": "9800",
+                        "cntg_vol": "25000",
+                    },
+                ],
+            }
+        return {}
+
+    broker = KISBroker(
+        app_key="k",
+        app_secret="s",
+        account_no="12345678-01",
+        is_mock=False,
+        token_cache_path=str(tmp_path / "kis.json"),
+        http_request_fn=fake_http,
+        sleep_fn=lambda _s: None,
+    )
+    bars = broker.get_intraday_bars("263860", limit=10, as_of_hhmmss="090930")
+    assert len(bars) == 3
+    assert [b.timestamp.strftime("%H%M") for b in bars] == ["0907", "0908", "0909"]
+    assert bars[0].close == 9_800.0
+    assert bars[-1].close == 9_650.0
+    assert bars[-1].volume == 12_000.0
+
+
+def test_two_tier_stop_loss_hold_soft_sell_and_hard_sell():
+    from stockbot.telegram_bot import TelegramNotifier
+
+    class IntradayFakeData(FakeDataProvider):
+        def __init__(self, prices: Dict[str, float]) -> None:
+            super().__init__(prices)
+            self.minute_bars: Dict[str, List[Bar]] = {}
+
+        def get_bars(self, symbol: str, interval: str = "1d", limit: int = 60) -> List[Bar]:
+            if interval in {"1m", "minute", "intraday"}:
+                return list(self.minute_bars.get(symbol, []))[-limit:]
+            return super().get_bars(symbol, interval, limit)
+
+    pullback_bars = _make_minute_bars(
+        "263860",
+        [
+            (9_200, 9_400, 9_150, 9_350, 200_000),
+            (9_350, 9_550, 9_300, 9_500, 180_000),
+            (9_500, 9_750, 9_480, 9_700, 150_000),
+            (9_700, 9_900, 9_650, 9_850, 120_000),
+            (9_850, 10_050, 9_800, 10_000, 100_000),
+            (10_000, 10_020, 9_720, 9_750, 40_000),
+            (9_750, 9_780, 9_640, 9_650, 30_000),
+        ],
+    )
+    breakdown_bars = _make_minute_bars(
+        "263860",
+        [
+            (10_000, 10_150, 9_950, 10_100, 80_000),
+            (10_100, 10_200, 10_020, 10_050, 75_000),
+            (10_050, 10_100, 9_960, 9_980, 70_000),
+            (9_980, 10_000, 9_880, 9_900, 85_000),
+            (9_900, 9_920, 9_820, 9_840, 90_000),
+            (9_840, 9_860, 9_740, 9_750, 100_000),
+            (9_750, 9_760, 9_600, 9_650, 260_000),
+        ],
+    )
+
+    clock = [datetime(2026, 12, 7, 9, 7, 0, tzinfo=KST)]
+    sent_msgs: list[str] = []
+
+    def fake_tg(_token, _method, payload, timeout=15.0):
+        sent_msgs.append(payload["text"])
+        return {"ok": True}
+
+    data = IntradayFakeData({"263860": 10_000.0})
+    data.minute_bars["263860"] = pullback_bars
+    broker = PaperBroker(initial_cash=5_000_000.0, price_source=data.get_price)
+    cfg = Config(
+        broker="paper",
+        dry_run=False,
+        take_profit_pct=0.05,
+        stop_loss_pct=0.03,
+        hard_stop_loss_pct=0.05,
+        stop_loss_analysis_enabled=True,
+        stop_loss_min_signals=2,
+    )
+    notifier = TelegramNotifier(bot_token="tok", chat_id="123", api_call=fake_tg)
+    trader = DayTrader(
+        config=cfg,
+        broker=broker,
+        data_provider=data,
+        screener=StubScreener({}),
+        notifier=notifier,
+        now_fn=lambda: clock[0],
+    )
+
+    # Buy at 10,000
+    buy_rec = trader.buy_symbol("263860", price=10_000.0, name="지니언스", quantity=10)
+    assert buy_rec.status == OrderStatus.FILLED
+
+    # A) Drops to 9,650 (-3.5%, in soft SL zone) with healthy pullback -> HOLD!
+    data.prices["263860"] = 9_650.0
+    exits1 = trader.monitor_positions()
+    assert exits1 == []
+    assert "263860" in broker.get_positions()
+    st = trader.status_dict()
+    assert len(st["today"]["soft_stop_loss_holds"]) == 1
+    assert any("소프트 손절 보류" in m for m in sent_msgs)
+    prev_msg_count = len(sent_msgs)
+
+    # Repeat 5s later -> still HOLD, Telegram notification throttled (no spam)
+    clock[0] = datetime(2026, 12, 7, 9, 7, 5, tzinfo=KST)
+    assert trader.monitor_positions() == []
+    assert len(sent_msgs) == prev_msg_count
+
+    # B) 20s later (past 15s cache), intraday trend breaks down -> SOFT_STOP_LOSS sells!
+    clock[0] = datetime(2026, 12, 7, 9, 7, 25, tzinfo=KST)
+    data.minute_bars["263860"] = breakdown_bars
+    exits2 = trader.monitor_positions()
+    assert len(exits2) == 1
+    assert "SOFT_STOP_LOSS" in exits2[0].reason
+    assert "추세 이탈" in exits2[0].reason
+    assert "263860" not in broker.get_positions()
+    assert trader.status_dict()["today"]["soft_stop_loss_holds"] == []
+
+    # C) Re-buy at 10,000, drop to 9,480 (-5.2%) EVEN WITH healthy pullback -> HARD_STOP_LOSS sells!
+    clock[0] = datetime(2026, 12, 7, 9, 10, 0, tzinfo=KST)
+    data.prices["263860"] = 10_000.0
+    data.minute_bars["263860"] = pullback_bars
+    trader.buy_symbol("263860", price=10_000.0, name="지니언스", quantity=10)
+
+    clock[0] = datetime(2026, 12, 7, 9, 10, 30, tzinfo=KST)
+    data.prices["263860"] = 9_480.0
+    exits3 = trader.monitor_positions()
+    assert len(exits3) == 1
+    assert "HARD_STOP_LOSS" in exits3[0].reason
+    assert "263860" not in broker.get_positions()
+
+    # D) With stop_loss_analysis_enabled=False -> -3.5% sells immediately even on pullback
+    cfg.stop_loss_analysis_enabled = False
+    clock[0] = datetime(2026, 12, 7, 9, 15, 0, tzinfo=KST)
+    data.prices["263860"] = 10_000.0
+    trader.buy_symbol("263860", price=10_000.0, name="지니언스", quantity=10)
+
+    clock[0] = datetime(2026, 12, 7, 9, 15, 20, tzinfo=KST)
+    data.prices["263860"] = 9_650.0
+    exits4 = trader.monitor_positions()
+    assert len(exits4) == 1
+    assert "STOP_LOSS" in exits4[0].reason
+    assert "SOFT_STOP_LOSS" not in exits4[0].reason
+
+
+# ---------------------------------------------------------------------------
+# 11. Afternoon 14:00 Additional Buy Schedule + 100,000 KRW Cap & Restart Guard
+# ---------------------------------------------------------------------------
+def test_afternoon_1400_schedule_scan_buy_and_100k_cap():
+    clock = [datetime(2026, 12, 7, 9, 7, tzinfo=KST)]
+    prices = {
+        "100001": 10_000.0,  # bought at 09:07, stopped out at 10:00 -> skipped at 14:00
+        "200002": 15_000.0,  # afternoon pick at 14:00 -> capped at 100,000 KRW (6 shares)
+    }
+    data = FakeDataProvider(prices)
+    broker = PaperBroker(initial_cash=10_000_000.0, price_source=data.get_price)
+    screener = StubScreener(
+        {
+            "09:07": [
+                ScreenedStock("100001", "아침주", "KOSDAQ", 10_000, 8.0, 500_000, score=0.90),
+            ],
+            "14:00": [
+                ScreenedStock("100001", "아침주", "KOSDAQ", 9_400, 4.0, 800_000, score=0.95),
+                ScreenedStock("200002", "오후급등주", "KOSDAQ", 15_000, 7.5, 900_000, score=0.88),
+            ],
+        }
+    )
+    cfg = Config(
+        broker="paper",
+        dry_run=False,
+        scan_times=["08:35", "09:07"],
+        afternoon_buy_time="14:00",
+        afternoon_max_buy_count=1,
+        afternoon_max_order_value=100_000.0,
+        max_order_value=100_000.0,
+        max_buy_count=1,
+        max_position_pct=0.25,
+        liquidation_time="15:15",
+    )
+    trader = DayTrader(
+        config=cfg,
+        broker=broker,
+        data_provider=data,
+        screener=screener,
+        now_fn=lambda: clock[0],
+    )
+
+    # 09:07 -> morning scan + buy 100001 (<= 100,000 KRW)
+    r_am = trader.tick()
+    assert "scan:09:07" in r_am["actions"]
+    assert "morning_buy:1" in r_am["actions"]
+    pos_am = broker.get_positions()["100001"]
+    assert pos_am.quantity * 10_000.0 <= 100_000.0
+
+    # 10:00 -> 100001 hits hard SL (-6%) and is sold
+    clock[0] = datetime(2026, 12, 7, 10, 0, tzinfo=KST)
+    data.prices["100001"] = 9_400.0
+    r_sl = trader.tick()
+    assert "monitor_exit:1" in r_sl["actions"]
+    assert "100001" not in broker.get_positions()
+
+    # 13:55 -> before 14:00, no afternoon scan/buy yet
+    clock[0] = datetime(2026, 12, 7, 13, 55, tzinfo=KST)
+    r_pre = trader.tick()
+    assert not any(a.startswith("afternoon_buy") for a in r_pre["actions"])
+
+    # 14:00 -> afternoon scan + buy (skips stopped-out 100001, buys 200002 <= 100,000 KRW)
+    clock[0] = datetime(2026, 12, 7, 14, 0, tzinfo=KST)
+    r_pm = trader.tick()
+    assert "scan:14:00" in r_pm["actions"]
+    assert "afternoon_buy:1" in r_pm["actions"]
+    positions = broker.get_positions()
+    assert "100001" not in positions
+    assert "200002" in positions
+    assert positions["200002"].quantity == 6  # 100,000 // (15,000 * 1.008 rounded to tick) = 6
+    assert positions["200002"].quantity * 15_000.0 <= 100_000.0
+
+    # 14:05 -> does not duplicate afternoon buy
+    clock[0] = datetime(2026, 12, 7, 14, 5, tzinfo=KST)
+    r_pm2 = trader.tick()
+    assert not any(a.startswith("afternoon_buy") for a in r_pm2["actions"])
+
+    # 15:15 -> EOD liquidation closes afternoon buy
+    clock[0] = datetime(2026, 12, 7, 15, 15, tzinfo=KST)
+    r_eod = trader.tick()
+    assert "liquidate:1" in r_eod["actions"]
+    assert "200002" not in broker.get_positions()
+
+
+def test_midday_restart_hydrates_morning_scan_and_runs_only_afternoon(tmp_path):
+    store_path = str(tmp_path / "scans.json")
+    store = ScanHistoryStore(store_path)
+    t9 = datetime(2026, 12, 7, 9, 7, tzinfo=KST)
+    store.save(
+        ScanSnapshot(
+            label="09:07",
+            scanned_at=t9,
+            stocks=[ScreenedStock("100001", "아침주", "KOSDAQ", 10_000, 8.0, 500_000, score=0.9)],
+        ),
+        date_str="2026-12-07",
+    )
+
+    clock = [datetime(2026, 12, 7, 9, 50, tzinfo=KST)]
+    data = FakeDataProvider({"100001": 10_000.0, "200002": 20_000.0})
+    broker = PaperBroker(initial_cash=5_000_000.0, price_source=data.get_price)
+    screener = StubScreener(
+        {
+            "14:00": [ScreenedStock("200002", "오후주", "KOSDAQ", 20_000, 6.0, 600_000, score=0.85)],
+        }
+    )
+    cfg = Config(
+        broker="paper",
+        dry_run=False,
+        scan_times=["08:35", "09:07"],
+        afternoon_buy_time="14:00",
+        afternoon_max_order_value=100_000.0,
+        max_order_value=100_000.0,
+        max_buy_count=1,
+        scan_store_path=store_path,
+    )
+    trader = DayTrader(
+        config=cfg,
+        broker=broker,
+        data_provider=data,
+        screener=screener,
+        now_fn=lambda: clock[0],
+    )
+
+    # Restarted at 09:50 -> morning buy already hydrated from store, must NOT re-buy!
+    r1 = trader.tick()
+    assert not any(a.startswith("morning_buy") for a in r1["actions"])
+    assert broker.get_positions() == {}
+
+    # At 14:00 -> afternoon scan + buy fires cleanly (<= 100,000 KRW)
+    clock[0] = datetime(2026, 12, 7, 14, 0, tzinfo=KST)
+    r2 = trader.tick()
+    assert "scan:14:00" in r2["actions"]
+    assert "afternoon_buy:1" in r2["actions"]
+    assert "200002" in broker.get_positions()
+    assert broker.get_positions()["200002"].quantity * 20_000.0 <= 100_000.0
+
+
+# ---------------------------------------------------------------------------
+# 12. Hybrid Mode B: Evening Daily Cache + Split Buy + 10:30 Exit + 13~14h Buy
+# ---------------------------------------------------------------------------
+def test_evening_cache_and_cache_first_screener(tmp_path):
+    from datetime import timedelta, timezone
+    from stockbot.precache import DailyBarCache, build_evening_cache
+    from stockbot.screener import enrich_with_technical_analysis
+
+    class CountingDailyProvider(DataProvider):
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        def get_bars(self, symbol: str, interval: str = "1d", limit: int = 80) -> List[Bar]:
+            self.calls.append(symbol)
+            base_day = datetime(2026, 9, 1, tzinfo=timezone.utc)
+            bars: List[Bar] = []
+            # Uptrending aligned chart for 111111, flat chart for 222222
+            for i in range(65):
+                if symbol == "111111":
+                    c = 15_000.0 + i * 150.0  # strong uptrend -> 정배열 + 신고가
+                    v = 500_000.0 if i == 64 else 150_000.0
+                elif symbol == "999999":
+                    c = 62_000.0  # exceeds max_price=50,000
+                    v = 200_000.0
+                else:
+                    c = 10_000.0 + (i % 3) * 10.0
+                    v = 100_000.0
+                bars.append(
+                    Bar(
+                        symbol=symbol,
+                        timestamp=base_day + timedelta(days=i),
+                        open=c * 0.99,
+                        high=c * 1.01,
+                        low=c * 0.98,
+                        close=c,
+                        volume=v,
+                    )
+                )
+            return bars[-limit:]
+
+    ev_time = datetime(2026, 12, 7, 18, 0, tzinfo=KST)
+    cache_file = str(tmp_path / "daily_cache.json")
+    cache = DailyBarCache(cache_file, now_fn=lambda: ev_time)
+    provider = CountingDailyProvider()
+
+    universe = [
+        {"symbol": "111111", "name": "우량돌파주", "market": "KOSDAQ", "price": 24_600.0, "volume": 500_000},
+        {"symbol": "222222", "name": "횡보주", "market": "KOSDAQ", "price": 10_000.0, "volume": 100_000},
+        {"symbol": "999999", "name": "고가주", "market": "KOSDAQ", "price": 62_000.0, "volume": 300_000},
+    ]
+    summary = build_evening_cache(
+        cache=cache,
+        data_provider=provider,
+        universe=universe,
+        max_price=50_000.0,
+        now_fn=lambda: ev_time,
+    )
+    # 999999 (> 50,000) excluded; 111111 & 222222 cached; 111111 in watchlist
+    assert summary["cached_count"] == 2
+    assert cache.is_watchlist("111111") is True
+    assert cache.get_bars("999999") is None
+
+    # Next morning: reload cache from disk and run enrich_with_technical_analysis
+    next_morning = datetime(2026, 12, 8, 9, 7, tzinfo=KST)
+    reloaded = DailyBarCache(cache_file, now_fn=lambda: next_morning)
+    provider.calls.clear()
+
+    cands = [
+        ScreenedStock("111111", "우량돌파주", "KOSDAQ", 25_500.0, 4.0, 400_000, score=0.70),
+        ScreenedStock("333333", "돌발신규주", "KOSDAQ", 12_000.0, 5.0, 300_000, score=0.70),
+    ]
+    enriched = enrich_with_technical_analysis(
+        cands,
+        data_provider=provider,
+        daily_cache=reloaded,
+        watchlist_bonus=0.15,
+        today_date=next_morning.date(),
+    )
+    # 111111 used cache (ZERO provider calls!), 333333 missed cache -> fell back to provider!
+    assert provider.calls == ["333333"]
+    assert enriched[0].symbol == "111111"
+    assert "★사전후보" in enriched[0].tech_signals
+
+
+def test_intraday_addon_buy_momentum_and_pullback():
+    from stockbot.technical import analyze_intraday_addon_buy
+
+    # 1) Momentum confirmation (+2.0% above entry, above VWAP, no panic selloff) -> ADD
+    mom_bars = _make_minute_bars(
+        "111111",
+        [
+            (19_900, 20_050, 19_850, 20_000, 50_000),
+            (20_000, 20_200, 19_950, 20_150, 60_000),
+            (20_150, 20_450, 20_100, 20_400, 75_000),
+        ],
+    )
+    res_mom = analyze_intraday_addon_buy(mom_bars, current_price=20_400.0, entry_price=20_000.0)
+    assert res_mom.should_add is True
+    assert res_mom.trigger_type == "MOMENTUM_ADDON"
+
+    # 2) Pullback support bounce (-1.5% dip, above VWAP, bullish bounce candle, light volume) -> ADD
+    pb_bars = _make_minute_bars(
+        "111111",
+        [
+            (19_000, 19_600, 18_950, 19_500, 200_000),
+            (19_500, 20_050, 19_450, 20_000, 150_000),
+            (20_000, 20_020, 19_650, 19_700, 40_000),
+            (19_620, 19_750, 19_600, 19_700, 35_000),  # bullish bounce above VWAP (~19,480)
+        ],
+    )
+    res_pb = analyze_intraday_addon_buy(pb_bars, current_price=19_700.0, entry_price=20_000.0)
+    assert res_pb.should_add is True
+    assert res_pb.trigger_type == "PULLBACK_ADDON"
+
+    # 3) Pullback with heavy panic selling volume -> DO NOT ADD
+    panic_bars = _make_minute_bars(
+        "111111",
+        [
+            (19_500, 20_000, 19_450, 20_000, 50_000),
+            (20_000, 20_050, 19_900, 19_950, 50_000),
+            (19_950, 19_960, 19_650, 19_700, 150_000),  # 3x volume red bar!
+        ],
+    )
+    res_panic = analyze_intraday_addon_buy(panic_bars, current_price=19_700.0, entry_price=20_000.0)
+    assert res_panic.should_add is False
+
+    # 4) Deep in stop-loss zone (-3.2%) -> NEVER ADD
+    res_sl = analyze_intraday_addon_buy(pb_bars, current_price=19_360.0, entry_price=20_000.0)
+    assert res_sl.should_add is False
+
+
+def test_split_buy_morning_1030_exit_and_afternoon_13_14_conditional():
+    class IntradaySplitData(FakeDataProvider):
+        def __init__(self, prices: Dict[str, float]) -> None:
+            super().__init__(prices)
+            self.minute_bars: Dict[str, List[Bar]] = {}
+
+        def get_bars(self, symbol: str, interval: str = "1d", limit: int = 60) -> List[Bar]:
+            if interval in {"1m", "minute", "intraday"}:
+                return list(self.minute_bars.get(symbol, []))[-limit:]
+            return super().get_bars(symbol, interval, limit)
+
+    clock = [datetime(2026, 12, 8, 9, 7, 0, tzinfo=KST)]
+    data = IntradaySplitData(
+        {
+            "005930": 70_000.0,  # pre-existing long-term holding (never touched)
+            "263860": 62_300.0,  # > max_price=50,000 -> excluded!
+            "100001": 20_000.0,  # morning pick (<= 50,000)
+            "200002": 10_000.0,  # afternoon pick (<= 50,000)
+        }
+    )
+    data.minute_bars["100001"] = _make_minute_bars(
+        "100001",
+        [
+            (19_800, 20_050, 19_750, 20_000, 60_000),
+            (20_000, 20_250, 19_980, 20_200, 70_000),
+            (20_200, 20_500, 20_180, 20_400, 80_000),
+        ],
+    )
+    broker = PaperBroker(initial_cash=1_000_000.0, price_source=data.get_price)
+    broker.place_order(Order(symbol="005930", side=Side.BUY, quantity=2, limit_price=70_000.0))
+
+    screener = StubScreener(
+        {
+            "09:07": [
+                ScreenedStock("263860", "고가주", "KOSDAQ", 62_300, 14.0, 900_000, score=0.99),
+                ScreenedStock("100001", "오전분할주", "KOSDAQ", 20_000, 6.0, 500_000, score=0.90),
+            ],
+            "13:00": [
+                ScreenedStock("200002", "오후분할주", "KOSDAQ", 10_000, 5.5, 600_000, score=0.88),
+            ],
+        }
+    )
+    cfg = Config(
+        broker="paper",
+        dry_run=False,
+        scan_times=["08:35", "09:07"],
+        morning_exit_time="10:30",
+        afternoon_buy_time="13:00",
+        afternoon_buy_end_time="14:00",
+        afternoon_max_buy_count=1,
+        afternoon_max_order_value=100_000.0,
+        max_order_value=100_000.0,
+        max_price=50_000.0,
+        max_buy_count=1,
+        max_position_pct=0.25,
+        split_buy_enabled=True,
+        split_first_ratio=0.50,
+        split_addon_delay_seconds=60,
+        liquidation_time="15:15",
+    )
+    trader = DayTrader(
+        config=cfg,
+        broker=broker,
+        data_provider=data,
+        screener=screener,
+        now_fn=lambda: clock[0],
+    )
+
+    # 1) 09:07 -> skips 263860 (>50k), buys 1st 50% tranche of 100001 (<= 50,000 KRW -> 2 shares)
+    r_am = trader.tick()
+    assert "morning_buy:1" in r_am["actions"]
+    assert "263860" not in broker.get_positions()
+    pos1 = broker.get_positions()["100001"]
+    assert pos1.quantity == 2  # 50,000 // (20,000 * 1.008) = 2 shares = 40,000 KRW
+    assert "100001" in trader._split_addon_plans
+
+    # 2) 09:09 (past 60s delay, price +2.0% above VWAP) -> 2nd 50% add-on fires!
+    clock[0] = datetime(2026, 12, 8, 9, 9, 0, tzinfo=KST)
+    data.prices["100001"] = 20_400.0
+    r_add = trader.tick()
+    assert "split_addon:1" in r_add["actions"]
+    assert "100001" not in trader._split_addon_plans
+    pos2 = broker.get_positions()["100001"]
+    assert pos2.quantity == 4  # 2 initial + 2 add-on (total ~80,800 <= 100,000 KRW)
+
+    # 3) Verify afternoon gate blocks if morning stock were still held
+    ok_while_held, _ = trader._can_run_afternoon_buy()
+    assert ok_while_held is False
+
+    # 4) 10:30 -> morning cutoff closes 100001, keeps long-term 005930
+    clock[0] = datetime(2026, 12, 8, 10, 30, 0, tzinfo=KST)
+    r_mexit = trader.tick()
+    assert "morning_exit:1" in r_mexit["actions"]
+    assert "100001" not in broker.get_positions()
+    assert "005930" in broker.get_positions()
+
+    # 5) 13:00 -> morning position sold & cash remaining -> afternoon 1st 50% buy fires!
+    clock[0] = datetime(2026, 12, 8, 13, 0, 0, tzinfo=KST)
+    r_pm = trader.tick()
+    assert "scan:13:00" in r_pm["actions"]
+    assert "afternoon_buy:1" in r_pm["actions"]
+    pos_pm = broker.get_positions()["200002"]
+    assert pos_pm.quantity == 4  # 50,000 // (10,000 * 1.008) = 4 shares (~40,000 KRW)
+    assert "200002" in trader._split_addon_plans
+
+    # 6) 15:15 -> EOD liquidation closes afternoon 200002, keeps long-term 005930
+    clock[0] = datetime(2026, 12, 8, 15, 15, 0, tzinfo=KST)
+    r_eod = trader.tick()
+    assert "liquidate:1" in r_eod["actions"]
+    assert "200002" not in broker.get_positions()
+    assert "005930" in broker.get_positions()
+
+
+
+
+
 
 
 

@@ -95,7 +95,8 @@ class RiskManager:
                 notional = price * scaled
 
         # --- BUY guard: max order notional -------------------------------
-        max_notional = self.config.max_order_value
+        order_cap = getattr(order, "_max_order_value", None)
+        max_notional = order_cap if (order_cap is not None and order_cap > 0) else self.config.max_order_value
         if order.side is Side.BUY and max_notional and notional > max_notional:
             scaled = int(max_notional // price)
             if scaled <= 0:
@@ -128,6 +129,7 @@ class RiskManager:
         price: float,
         account: AccountState,
         slots: int = 1,
+        max_order_value: Optional[float] = None,
     ) -> int:
         """Compute share count for a new BUY order respecting budget & caps."""
         if price <= 0 or account.cash <= 0:
@@ -136,8 +138,13 @@ class RiskManager:
         budget = account.cash / slots
         if self.config.max_position_pct > 0 and account.equity > 0:
             budget = min(budget, account.equity * self.config.max_position_pct)
-        if self.config.max_order_value:
-            budget = min(budget, self.config.max_order_value)
+        effective_cap = (
+            max_order_value
+            if (max_order_value is not None and max_order_value > 0)
+            else self.config.max_order_value
+        )
+        if effective_cap:
+            budget = min(budget, effective_cap)
         return max(0, int(budget // price))
 
     @staticmethod

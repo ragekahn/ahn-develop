@@ -306,7 +306,8 @@ class TelegramCommandBot:
                 "/scan [08:00|09:00] — 급등주 TOP 10 + 차트 신호\n"
                 "/buy <종목코드> [수량] — 수동 매수\n"
                 "/sell <종목코드> [수량] — 수동 매도\n"
-                "/monitor — 익절(+5%)/손절(-3%) 즉시 점검\n"
+                "/monitor — 익절(+5%)/2단계 손절(-3% 분석·-5% 강제) 즉시 점검\n"
+                "/prep — 저녁 사전 일봉 캐시 & 내일 관심후보 생성\n"
                 "/liquidate — 당일 매수 종목 전량 청산\n"
                 "/summary — 오늘 투자 결과 요약 알림\n"
                 "/mode dry|live — 모의(DRY_RUN) / 실주문 전환"
@@ -315,14 +316,28 @@ class TelegramCommandBot:
         if cmd == "/status":
             st = self.daytrader.status_dict()
             td = st["today"]
+            rules = st.get("rules") or {}
+            af_time = rules.get("afternoon_buy_time")
+            af_end = rules.get("afternoon_buy_end_time")
+            af_rng = f"{af_time}~{af_end}" if (af_time and af_end) else af_time
+            af_str = f" 오후({af_rng}:{'✓' if td.get('afternoon_buy_done') else '·'})" if af_time else ""
+            m_exit = rules.get("morning_exit_time")
+            m_str = f" 오전종료({m_exit}:{'✓' if td.get('morning_closed') else '·'})" if m_exit else ""
+            cache_info = td.get("daily_cache") or {}
+            cache_str = (
+                f"\n- 사전캐시: {cache_info.get('cached_count', 0)}종목 / 관심후보 {cache_info.get('watchlist_count', 0)}종목 ({cache_info.get('prepared_date') or '없음'})"
+                if cache_info
+                else ""
+            )
+            addon_cnt = len(td.get("pending_split_addons") or [])
             return (
                 f"📌 stockbot 상태\n"
                 f"- 브로커: {st['broker']}\n"
                 f"- 주문모드: {'DRY_RUN (모의)' if st['dry_run'] else 'LIVE (실주문)'}\n"
                 f"- 스케줄러: {'실행 중' if st['scheduler_running'] else '중지'}\n"
-                f"- 당일매매 종목: {len(td['day_symbols'])}개 | 장기보유: {td['long_term_count']}개\n"
+                f"- 당일매매 종목: {len(td['day_symbols'])}개 (2차 추가매수 대기 {addon_cnt}건) | 장기보유: {td['long_term_count']}개\n"
                 f"- 진행: 8시({'✓' if td['first_scan_done'] else '·'}) 9시({'✓' if td['second_scan_done'] else '·'}) "
-                f"매수({'✓' if td['morning_buy_done'] else '·'}) 청산({'✓' if td['liquidated'] else '·'})\n"
+                f"매수({'✓' if td['morning_buy_done'] else '·'}){m_str}{af_str} 청산({'✓' if td['liquidated'] else '·'}){cache_str}\n"
                 f"- 최근 이벤트: {st['last_event']}"
             )
 
@@ -397,11 +412,35 @@ class TelegramCommandBot:
         if cmd == "/monitor":
             recs = self.daytrader.monitor_positions()
             if not recs:
-                return "✅ 익절(+5%)/손절(-3%) 도달한 당일매매 종목이 없습니다."
+                holds = list(getattr(self.daytrader, "_soft_sl_holds", {}).values())
+                if holds:
+                    lines = ["⚠️ 소프트 손절 보류 중인 종목:"]
+                    for h in holds:
+                        summary = (h.get("analysis") or {}).get("summary", "")
+                        lines.append(
+                            f"- {h.get('name') or h.get('symbol')}({h.get('symbol')}) "
+                            f"{float(h.get('return_pct', 0.0)):+.2f}% | {summary}"
+                        )
+                    return "\n".join(lines)
+                return "✅ 익절/손절 도달한 당일매매 종목이 없습니다."
             return "\n".join(
                 f"- 매도 {r.name or r.symbol}({r.symbol}) {r.quantity}주 [{r.status.value}] {r.reason}"
                 for r in recs
             )
+
+        if cmd == "/prep":
+            summary = self.daytrader.run_evening_prep(notify=False)
+            top = summary.get("top_watchlist") or []
+            lines = [
+                f"🌙 저녁 사전 분석 완료 ({summary.get('elapsed_seconds', 0)}초)",
+                f"- 일봉 캐시: {summary.get('cached_count', 0)}종목 | 관심후보: {summary.get('watchlist_count', 0)}종목",
+            ]
+            for idx, item in enumerate(top[:5], start=1):
+                sigs = ", ".join((item.get("signals") or [])[:2])
+                lines.append(
+                    f"{idx}. {item.get('name')}({item.get('symbol')}) {float(item.get('close') or 0):,.0f}원 | {sigs}"
+                )
+            return "\n".join(lines)
 
         if cmd == "/liquidate":
             recs = self.daytrader.liquidate_day_positions()

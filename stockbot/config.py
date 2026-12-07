@@ -92,7 +92,11 @@ class Config:
     max_position_pct: float = 0.25  # per-symbol exposure as % of equity
     max_positions: int = 5
     take_profit_pct: float = 0.05  # +5% triggers intraday take-profit sell
-    stop_loss_pct: float = 0.03  # -3% triggers intraday stop-loss sell
+    stop_loss_pct: float = 0.03  # -3% triggers 1st-tier soft stop-loss (evaluated with intraday analysis)
+    hard_stop_loss_pct: float = 0.05  # -5% triggers 2nd-tier unconditional market stop-loss (<=0 disables tier-2)
+    stop_loss_analysis_enabled: bool = True  # analyze intraday VWAP/MA/volume/support at soft stop-loss
+    stop_loss_min_signals: int = 2  # minimum intraday breakdown signals (1~4) required to execute soft stop-loss
+    stop_loss_require_volume: bool = True  # require high-volume bearish selloff (투매) to trigger soft stop-loss
     order_type: str = "limit"  # "limit" (KRX marketable limit w/ slippage guard) | "market"
     slippage_pct: float = 0.008  # +/- 0.8% marketable limit buffer to prevent bad fills & KIS upper-limit margin rejections
 
@@ -101,14 +105,28 @@ class Config:
     # --- Surge Screener & Day-Trading Schedule (KST) ---
     timezone: str = "Asia/Seoul"
     scan_times: List[str] = field(default_factory=lambda: ["08:35", "09:07"])
+    morning_exit_time: str = ""  # optional KST HH:MM to close morning positions (e.g. "10:30", "" disables)
+    afternoon_buy_time: str = ""  # optional KST HH:MM for 2nd intraday scan+buy start (e.g. "13:00", "" disables)
+    afternoon_buy_end_time: str = ""  # optional KST HH:MM end of afternoon entry window (e.g. "14:00")
+    afternoon_max_buy_count: int = 0  # <=0 falls back to max_buy_count
+    afternoon_max_order_value: Optional[float] = None  # optional notional cap for afternoon buy (None -> max_order_value)
     liquidation_time: str = "15:15"  # liquidate day-traded positions before 15:20 close
     summary_time: str = "15:35"  # post-market daily investment summary notification (KST)
+    evening_prep_time: str = ""  # optional KST HH:MM for evening daily-bar cache & watchlist prep (e.g. "18:00")
+    daily_cache_path: str = ""  # optional JSON path for pre-cached 80d daily bars & watchlist
+    evening_universe_size: int = 250  # number of active KRX stocks to pre-cache each evening
+    evening_watchlist_size: int = 50  # number of top technical watchlist candidates saved each evening
+    watchlist_bonus: float = 0.15  # score bonus for stocks in the evening pre-screened watchlist
     top_n: int = 10
     max_buy_count: int = 3  # max surging stocks to auto-buy after 2nd morning scan
     min_volume: int = 100_000  # minimum daily volume filter
     min_return_pct: float = 2.0  # minimum intraday return % filter
     max_return_pct: float = 15.0  # upper intraday return % cap to avoid chasing near limit-up (<=0 disables)
     min_price: float = 1_000.0  # exclude sub-1,000 KRW penny stocks
+    max_price: Optional[float] = None  # optional upper share price cap (e.g. 50000 for 50/50 split on 100k cap)
+    split_buy_enabled: bool = False  # if True, buy split_first_ratio (50%) first and add rest on intraday confirmation
+    split_first_ratio: float = 0.50  # initial buy tranche ratio (0.1~0.9)
+    split_addon_delay_seconds: int = 60  # minimum seconds after 1st fill before 2nd tranche add-on can trigger
     exclude_etf_spac: bool = True
     require_both_scans: bool = False  # if True, only buy stocks present in BOTH scans
     enable_technical_analysis: bool = True  # analyze daily chart (정배열/신고가/거래량급증/RSI/MACD)
@@ -183,6 +201,10 @@ class Config:
             max_positions=_env_int("MAX_POSITIONS", 5),
             take_profit_pct=_env_float("TAKE_PROFIT_PCT", 0.05),
             stop_loss_pct=_env_float("STOP_LOSS_PCT", 0.03),
+            hard_stop_loss_pct=_env_float("HARD_STOP_LOSS_PCT", 0.05),
+            stop_loss_analysis_enabled=_env_bool("STOP_LOSS_ANALYSIS_ENABLED", True),
+            stop_loss_min_signals=max(1, _env_int("STOP_LOSS_MIN_SIGNALS", 2)),
+            stop_loss_require_volume=_env_bool("STOP_LOSS_REQUIRE_VOLUME", True),
             order_type=(
                 v
                 if (v := os.getenv("ORDER_TYPE", "limit").strip().lower()) in {"limit", "market"}
@@ -192,14 +214,36 @@ class Config:
             dry_run=_env_bool("DRY_RUN", True),
             timezone=os.getenv("TIMEZONE", "Asia/Seoul").strip() or "Asia/Seoul",
             scan_times=scan_times,
+            morning_exit_time=os.getenv("MORNING_EXIT_TIME", "").strip(),
+            afternoon_buy_time=os.getenv("AFTERNOON_BUY_TIME", "").strip(),
+            afternoon_buy_end_time=os.getenv("AFTERNOON_BUY_END_TIME", "").strip(),
+            afternoon_max_buy_count=_env_int("AFTERNOON_MAX_BUY_COUNT", 0),
+            afternoon_max_order_value=(
+                float(v)
+                if (v := os.getenv("AFTERNOON_MAX_ORDER_VALUE", "").strip())
+                else None
+            ),
             liquidation_time=os.getenv("LIQUIDATION_TIME", "15:15").strip() or "15:15",
             summary_time=os.getenv("SUMMARY_TIME", "15:35").strip() or "15:35",
+            evening_prep_time=os.getenv("EVENING_PREP_TIME", "").strip(),
+            daily_cache_path=_expand_path(os.getenv("DAILY_CACHE_PATH", "")),
+            evening_universe_size=max(20, _env_int("EVENING_UNIVERSE_SIZE", 250)),
+            evening_watchlist_size=max(5, _env_int("EVENING_WATCHLIST_SIZE", 50)),
+            watchlist_bonus=max(0.0, min(0.5, _env_float("WATCHLIST_BONUS", 0.15))),
             top_n=_env_int("TOP_N", 10),
             max_buy_count=_env_int("MAX_BUY_COUNT", 3),
             min_volume=_env_int("MIN_VOLUME", 100_000),
             min_return_pct=_env_float("MIN_RETURN_PCT", 2.0),
             max_return_pct=_env_float("MAX_RETURN_PCT", 15.0),
             min_price=_env_float("MIN_PRICE", 1_000.0),
+            max_price=(
+                float(v)
+                if (v := os.getenv("MAX_PRICE", "").strip()) and float(v) > 0
+                else None
+            ),
+            split_buy_enabled=_env_bool("SPLIT_BUY_ENABLED", False),
+            split_first_ratio=max(0.1, min(0.9, _env_float("SPLIT_FIRST_RATIO", 0.50))),
+            split_addon_delay_seconds=max(0, _env_int("SPLIT_ADDON_DELAY_SECONDS", 60)),
             exclude_etf_spac=_env_bool("EXCLUDE_ETF_SPAC", True),
             require_both_scans=_env_bool("REQUIRE_BOTH_SCANS", False),
             enable_technical_analysis=_env_bool("ENABLE_TECHNICAL_ANALYSIS", True),

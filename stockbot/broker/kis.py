@@ -25,12 +25,15 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any, Callable, Dict, Optional
+from datetime import datetime
+from typing import Any, Callable, Dict, List, Optional
+from zoneinfo import ZoneInfo
 
 from ..http_utils import urlopen as _urlopen
 from ..logger import get_logger
 from ..models import (
     AccountState,
+    Bar,
     Order,
     OrderStatus,
     OrderType,
@@ -40,6 +43,7 @@ from ..models import (
 from .base import Broker
 
 _USER_AGENT = "stockbot-kis/1.0"
+_KST = ZoneInfo("Asia/Seoul")
 
 
 class KISAPIError(RuntimeError):
@@ -397,6 +401,79 @@ class KISBroker(Broker):
         q = self.get_quote(symbol)
         p = q.get("price")
         return float(p) if p and p > 0 else None
+
+    def get_intraday_bars(
+        self,
+        symbol: str,
+        limit: int = 30,
+        as_of_hhmmss: Optional[str] = None,
+    ) -> List[Bar]:
+        """Fetch intraday 1-minute OHLCV bars via KIS ``FHKST03010200`` (chronological)."""
+        code = (symbol or "").strip()
+        if not (len(code) == 6 and code.isdigit()):
+            return []
+
+        now_kst = datetime.now(_KST)
+        hhmmss = (as_of_hhmmss or now_kst.strftime("%H%M%S")).strip()
+        if len(hhmmss) != 6 or not hhmmss.isdigit():
+            hhmmss = now_kst.strftime("%H%M%S")
+
+        try:
+            data = self._api_call(
+                "GET",
+                "/uapi/domestic-stock/v1/quotations/inquire-time-itemchartprice",
+                tr_id="FHKST03010200",
+                params={
+                    "FID_ETC_CLS_CODE": "",
+                    "FID_COND_MRKT_DIV_CODE": "J",
+                    "FID_INPUT_ISCD": code,
+                    "FID_INPUT_HOUR_1": hhmmss,
+                    "FID_PW_DATA_INCU_YN": "N",
+                },
+            )
+        except Exception as exc:
+            self.log.debug("KIS inquire-time-itemchartprice failed for %s: %s", code, exc)
+            return []
+
+        rows = data.get("output2") if isinstance(data, dict) else None
+        if not isinstance(rows, list) or not rows:
+            return []
+
+        parsed: List[Bar] = []
+        today_ymd = now_kst.strftime("%Y%m%d")
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            close_p = _to_float(row.get("stck_prpr"))
+            if close_p <= 0:
+                continue
+            open_p = _to_float(row.get("stck_oprc"), close_p) or close_p
+            high_p = _to_float(row.get("stck_hgpr"), max(open_p, close_p)) or max(open_p, close_p)
+            low_p = _to_float(row.get("stck_lwpr"), min(open_p, close_p)) or min(open_p, close_p)
+            vol = max(0.0, _to_float(row.get("cntg_vol")))
+
+            ymd = str(row.get("stck_bsop_date") or today_ymd).strip()
+            hms = str(row.get("stck_cntg_hour") or "").strip().zfill(6)
+            if len(ymd) != 8 or len(hms) != 6:
+                continue
+            try:
+                ts = datetime.strptime(f"{ymd}{hms}", "%Y%m%d%H%M%S").replace(tzinfo=_KST)
+            except ValueError:
+                continue
+            parsed.append(
+                Bar(
+                    symbol=code,
+                    timestamp=ts,
+                    open=open_p,
+                    high=max(high_p, open_p, close_p),
+                    low=min(low_p, open_p, close_p),
+                    close=close_p,
+                    volume=vol,
+                )
+            )
+
+        parsed.sort(key=lambda b: b.timestamp)
+        return parsed[-max(1, int(limit)) :] if parsed else []
 
     # -- Real-time ranking APIs (KRX J & NXT NX) -------------------------
     def get_fluctuation_rank(self, market_code: str = "J") -> list[Dict[str, Any]]:

@@ -15,6 +15,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from typing import List, Optional
+from zoneinfo import ZoneInfo
 
 from ..http_utils import default_user_agent, urlopen as _urlopen
 from ..logger import get_logger
@@ -22,6 +23,7 @@ from ..models import Bar
 from .base import DataProvider, is_korean_symbol
 
 _USER_AGENT = default_user_agent()
+_KST = ZoneInfo("Asia/Seoul")
 
 
 def _http_get_json(url: str, timeout: float = 15.0) -> object:
@@ -36,6 +38,7 @@ class NaverDataProvider(DataProvider):
 
     BASE_URL = "https://api.finance.naver.com/siseJson.naver"
     CHART_URL = "https://api.stock.naver.com/chart/domestic/item/{symbol}/day"
+    MINUTE_CHART_URL = "https://api.stock.naver.com/chart/domestic/item/{symbol}/minute"
     BASIC_URL = "https://m.stock.naver.com/api/stock/{symbol}/basic"
 
     def __init__(self) -> None:
@@ -102,12 +105,82 @@ class NaverDataProvider(DataProvider):
         except Exception:
             return None
 
+    def get_intraday_bars(self, symbol: str, limit: int = 30) -> List[Bar]:
+        """Fetch today's 1-minute OHLCV bars from Naver Finance (chronological)."""
+        now_kst = datetime.now(_KST)
+        day_str = now_kst.strftime("%Y%m%d")
+        params = {
+            "startDateTime": f"{day_str}0900",
+            "endDateTime": f"{day_str}1535",
+        }
+        url = (
+            self.MINUTE_CHART_URL.format(symbol=urllib.parse.quote(symbol.strip()))
+            + "?"
+            + urllib.parse.urlencode(params)
+        )
+        try:
+            data = _http_get_json(url, timeout=10.0)
+        except Exception as exc:  # pragma: no cover - network
+            self.log.debug("Naver minute chart failed for %s: %s", symbol, exc)
+            return []
+        if not isinstance(data, list) or not data:
+            return []
+
+        bars: List[Bar] = []
+        prev_cum_vol: Optional[float] = None
+        for row in data:
+            if not isinstance(row, dict):
+                continue
+            dt_str = str(row.get("localDateTime") or "").strip()
+            if len(dt_str) < 12:
+                continue
+            fmt = "%Y%m%d%H%M%S" if len(dt_str) >= 14 else "%Y%m%d%H%M"
+            try:
+                ts = datetime.strptime(dt_str[: 14 if len(dt_str) >= 14 else 12], fmt).replace(
+                    tzinfo=_KST
+                )
+                close_p = float(row.get("currentPrice") or row.get("closePrice") or 0)
+            except (TypeError, ValueError):
+                continue
+            if close_p <= 0:
+                continue
+            open_p = float(row.get("openPrice") or close_p)
+            high_p = float(row.get("highPrice") or max(open_p, close_p))
+            low_p = float(row.get("lowPrice") or min(open_p, close_p))
+
+            bar_vol_raw = row.get("tradingVolume")
+            if bar_vol_raw not in (None, ""):
+                vol = max(0.0, float(bar_vol_raw))
+            else:
+                cum_vol = float(row.get("accumulatedTradingVolume") or 0)
+                if prev_cum_vol is None:
+                    vol = max(0.0, cum_vol)
+                else:
+                    vol = max(0.0, cum_vol - prev_cum_vol)
+                prev_cum_vol = cum_vol
+
+            bars.append(
+                Bar(
+                    symbol=symbol,
+                    timestamp=ts,
+                    open=open_p,
+                    high=max(high_p, open_p, close_p),
+                    low=min(low_p, open_p, close_p),
+                    close=close_p,
+                    volume=vol,
+                )
+            )
+        bars.sort(key=lambda b: b.timestamp)
+        return bars[-max(1, int(limit)) :] if bars else []
+
     def get_bars(
         self, symbol: str, interval: str = "1d", limit: int = 60
     ) -> List[Bar]:
+        if interval in {"1m", "minute", "intraday"}:
+            return self.get_intraday_bars(symbol, limit=limit)
         if interval not in {"1d", "day"}:
             self.log.warning(
-                "NaverDataProvider only supports daily bars for MVP, "
+                "NaverDataProvider only supports daily/1m bars, "
                 "ignoring interval=%s", interval
             )
 
