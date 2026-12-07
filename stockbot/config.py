@@ -86,7 +86,8 @@ class Config:
     interval: str = "1d"
     lookback: int = 60
     bars_limit: int = 60
-    max_order_value: Optional[float] = None  # optional notional cap per order
+    max_order_value: Optional[float] = None  # optional notional cap per order (None = full available cash)
+    cash_fee_buffer_pct: float = 0.002  # 0.2% fee/margin safety reserve when sizing against full cash
 
     initial_cash: float = 10_000_000.0  # default 10M KRW for KRX paper trading
     max_position_pct: float = 0.25  # per-symbol exposure as % of equity
@@ -193,9 +194,10 @@ class Config:
             bars_limit=_env_int("BARS_LIMIT", 60),
             max_order_value=(
                 float(v)
-                if (v := os.getenv("MAX_ORDER_VALUE", "").strip())
+                if (v := os.getenv("MAX_ORDER_VALUE", "").strip()) and float(v) > 0
                 else None
             ),
+            cash_fee_buffer_pct=max(0.0, min(0.05, _env_float("CASH_FEE_BUFFER_PCT", 0.002))),
             initial_cash=_env_float("INITIAL_CASH", 10_000_000.0),
             max_position_pct=_env_float("MAX_POSITION_PCT", 0.25),
             max_positions=_env_int("MAX_POSITIONS", 5),
@@ -220,7 +222,7 @@ class Config:
             afternoon_max_buy_count=_env_int("AFTERNOON_MAX_BUY_COUNT", 0),
             afternoon_max_order_value=(
                 float(v)
-                if (v := os.getenv("AFTERNOON_MAX_ORDER_VALUE", "").strip())
+                if (v := os.getenv("AFTERNOON_MAX_ORDER_VALUE", "").strip()) and float(v) > 0
                 else None
             ),
             liquidation_time=os.getenv("LIQUIDATION_TIME", "15:15").strip() or "15:15",

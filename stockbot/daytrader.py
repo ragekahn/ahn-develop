@@ -779,6 +779,7 @@ class DayTrader:
         total_cap: Optional[float],
         session: str,
         deadline_hhmm: str,
+        use_full_cash: bool = False,
     ) -> None:
         """Register a pending 2nd-tranche 50% add-on plan after a 1st split buy."""
         if not bool(getattr(self.config, "split_buy_enabled", False)):
@@ -791,7 +792,7 @@ class DayTrader:
         else:
             ratio = max(0.1, min(0.9, float(getattr(self.config, "split_first_ratio", 0.50))))
             remaining = spent * ((1.0 - ratio) / ratio)
-        if remaining < float(rec.price) * 0.9:
+        if not use_full_cash and remaining < float(rec.price) * 0.9:
             return
         sym = symbol.strip().upper()
         self._split_addon_plans[sym] = {
@@ -801,20 +802,39 @@ class DayTrader:
             "entry_price": float(rec.price),
             "first_qty": int(rec.quantity),
             "remaining_budget": round(remaining, 2),
+            "use_full_cash": bool(use_full_cash),
             "created_at": self.now(),
             "deadline_hhmm": deadline_hhmm,
         }
+
+    def _candidate_est_sizing_price(self, symbol: str, price: float) -> float:
+        """Estimate BUY order sizing price (including marketable limit slippage if enabled)."""
+        if price <= 0:
+            return 0.0
+        use_limit = (getattr(self.config, "order_type", "limit") or "limit").lower() == "limit"
+        if not use_limit:
+            return float(price)
+        slippage_pct = max(0.0, float(getattr(self.config, "slippage_pct", 0.008)))
+        return compute_marketable_limit_price(
+            symbol=symbol,
+            ref_price=float(price),
+            side=Side.BUY,
+            slippage_pct=slippage_pct,
+        )
 
     def _tranche_order_cap(
         self, total_cap: Optional[float], account: AccountState, slots: int
     ) -> Tuple[Optional[float], Optional[float]]:
         """Return ``(effective_total_cap, first_tranche_cap)`` respecting ``split_buy_enabled``."""
         eff_total = total_cap if (total_cap is not None and total_cap > 0) else self.config.max_order_value
+        if eff_total is not None and eff_total <= 0:
+            eff_total = None
         if not bool(getattr(self.config, "split_buy_enabled", False)):
             return (eff_total, eff_total)
         ratio = max(0.1, min(0.9, float(getattr(self.config, "split_first_ratio", 0.50))))
         if eff_total is None or eff_total <= 0:
-            budget = account.cash / max(1, int(slots))
+            usable_cash = self.risk._usable_cash(account.cash)
+            budget = usable_cash / max(1, int(slots))
             if self.config.max_position_pct > 0 and account.equity > 0:
                 budget = min(budget, account.equity * self.config.max_position_pct)
             eff_total = max(0.0, budget)
@@ -836,29 +856,46 @@ class DayTrader:
 
             positions = self._safe_positions()
             self.sync_long_term_holdings(positions)
+            account = self._safe_account()
             max_price = getattr(self.config, "max_price", None)
-            to_buy = [
+            max_slots = max(1, self.config.max_buy_count)
+            session_order_cap = self.config.max_order_value
+            _, est_first_cap = self._tranche_order_cap(session_order_cap, account, max_slots)
+
+            eligible = [
                 c
                 for c in picks
                 if c.symbol.strip().upper() not in self.long_term_symbols
                 and (c.symbol not in positions or positions[c.symbol].quantity <= 0)
                 and (max_price is None or max_price <= 0 or c.price <= max_price)
-            ][: max(1, self.config.max_buy_count)]
+            ]
+            affordable = [
+                c
+                for c in eligible
+                if self.risk.calculate_buy_quantity(
+                    self._candidate_est_sizing_price(c.symbol, c.price),
+                    account,
+                    slots=max_slots,
+                    max_order_value=est_first_cap,
+                )
+                >= 1
+            ]
+            to_buy = affordable[:max_slots]
 
             if not to_buy:
-                self._last_event = "추천 종목 이미 보유 중 또는 주가 상한 초과"
+                self._last_event = "추천 종목 이미 보유 중 또는 예수금/주가 상한 초과"
                 return []
 
-            account = self._safe_account()
             split_on = bool(getattr(self.config, "split_buy_enabled", False))
             first_pct = int(round(float(getattr(self.config, "split_first_ratio", 0.50)) * 100))
             deadline = self.morning_exit_label or self.config.liquidation_time
+            use_full_cash = session_order_cap is None or session_order_cap <= 0
 
             records: List[DayTradeRecord] = []
             remaining_slots = len(to_buy)
             for cand in to_buy:
                 total_cap, first_cap = self._tranche_order_cap(
-                    self.config.max_order_value, account, remaining_slots
+                    session_order_cap, account, remaining_slots
                 )
                 prefix = f"[1차 {first_pct}%] " if split_on else ""
                 tag = (
@@ -885,6 +922,7 @@ class DayTrader:
                         total_cap=total_cap,
                         session="morning",
                         deadline_hhmm=deadline,
+                        use_full_cash=use_full_cash,
                     )
                 remaining_slots = max(1, remaining_slots - 1)
 
@@ -945,26 +983,41 @@ class DayTrader:
 
             positions = self._safe_positions()
             self.sync_long_term_holdings(positions)
+            account = self._safe_account()
             stopped_today = self._stopped_out_by_date.get(day, set())
             max_price = getattr(self.config, "max_price", None)
-            to_buy = [
+            _, est_first_cap = self._tranche_order_cap(order_cap, account, max_count)
+
+            eligible = [
                 c
                 for c in picks
                 if c.symbol.strip().upper() not in self.long_term_symbols
                 and c.symbol.strip().upper() not in stopped_today
                 and (c.symbol not in positions or positions[c.symbol].quantity <= 0)
                 and (max_price is None or max_price <= 0 or c.price <= max_price)
-            ][:max_count]
+            ]
+            affordable = [
+                c
+                for c in eligible
+                if self.risk.calculate_buy_quantity(
+                    self._candidate_est_sizing_price(c.symbol, c.price),
+                    account,
+                    slots=max_count,
+                    max_order_value=est_first_cap,
+                )
+                >= 1
+            ]
+            to_buy = affordable[:max_count]
 
             if not to_buy:
                 if mark_done_on_empty:
                     self._afternoon_buy_executed_dates.add(day)
-                self._last_event = f"오후({label}) 신규 매수 대상 종목 없음 (보유/손절/상한 제외)"
+                self._last_event = f"오후({label}) 신규 매수 대상 종목 없음 (보유/손절/예수금 제외)"
                 return []
 
-            account = self._safe_account()
             split_on = bool(getattr(self.config, "split_buy_enabled", False))
             first_pct = int(round(float(getattr(self.config, "split_first_ratio", 0.50)) * 100))
+            use_full_cash = order_cap is None or order_cap <= 0
 
             records: List[DayTradeRecord] = []
             remaining_slots = len(to_buy)
@@ -995,6 +1048,7 @@ class DayTrader:
                         total_cap=total_cap,
                         session="afternoon",
                         deadline_hhmm="14:50",
+                        use_full_cash=use_full_cash,
                     )
                 remaining_slots = max(1, remaining_slots - 1)
 
@@ -1032,10 +1086,20 @@ class DayTrader:
                 cur_price = _resolve_live_price(pos, self.data_provider)
                 if cur_price <= 0:
                     continue
-                rem_budget = float(plan.get("remaining_budget") or 0.0)
-                if rem_budget < cur_price:
-                    self._split_addon_plans.pop(sym, None)
-                    continue
+                use_full_cash_addon = bool(plan.get("use_full_cash")) and len(self._split_addon_plans) == 1
+                est_price = self._candidate_est_sizing_price(sym, cur_price)
+                if use_full_cash_addon:
+                    acct_now = self._safe_account()
+                    if self.risk._usable_cash(acct_now.cash) < est_price:
+                        self._split_addon_plans.pop(sym, None)
+                        continue
+                    addon_cap: Optional[float] = None
+                else:
+                    rem_budget = float(plan.get("remaining_budget") or 0.0)
+                    if rem_budget < cur_price:
+                        self._split_addon_plans.pop(sym, None)
+                        continue
+                    addon_cap = rem_budget
 
                 bars = self._fetch_intraday_bars(sym, limit=30)
                 addon: AddOnBuyAnalysis = analyze_intraday_addon_buy(
@@ -1052,7 +1116,7 @@ class DayTrader:
                     name=str(plan.get("name") or pos.name or sym),
                     reason=f"[2차 추가매수] {addon.summary}",
                     slots=1,
-                    max_order_value=rem_budget,
+                    max_order_value=addon_cap,
                 )
                 self._split_addon_plans.pop(sym, None)
                 records.append(rec)
@@ -1746,6 +1810,14 @@ class DayTrader:
                         or self.config.max_order_value
                     ),
                     "max_order_value": self.config.max_order_value,
+                    "budget_mode": (
+                        "full_cash"
+                        if (self.config.max_order_value is None and self.config.max_position_pct <= 0)
+                        else "capped"
+                    ),
+                    "cash_fee_buffer_pct": round(
+                        float(getattr(self.config, "cash_fee_buffer_pct", 0.002)) * 100, 2
+                    ),
                     "max_price": getattr(self.config, "max_price", None),
                     "split_buy_enabled": bool(getattr(self.config, "split_buy_enabled", False)),
                     "split_first_ratio": round(float(getattr(self.config, "split_first_ratio", 0.50)) * 100, 1),

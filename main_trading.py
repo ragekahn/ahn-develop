@@ -119,7 +119,7 @@ def build_config(args: argparse.Namespace) -> Config:
     if args.bars:
         cfg.bars_limit = args.bars
     if args.max_order_value is not None:
-        cfg.max_order_value = args.max_order_value
+        cfg.max_order_value = args.max_order_value if args.max_order_value > 0 else None
     if args.cash is not None:
         cfg.initial_cash = args.cash
     if args.top_n is not None:
@@ -147,7 +147,9 @@ def build_config(args: argparse.Namespace) -> Config:
     if args.afternoon_buy_time is not None:
         cfg.afternoon_buy_time = args.afternoon_buy_time.strip()
     if args.afternoon_max_order_value is not None:
-        cfg.afternoon_max_order_value = args.afternoon_max_order_value
+        cfg.afternoon_max_order_value = (
+            args.afternoon_max_order_value if args.afternoon_max_order_value > 0 else None
+        )
     if args.monitor_interval is not None:
         cfg.monitor_interval_seconds = args.monitor_interval
 

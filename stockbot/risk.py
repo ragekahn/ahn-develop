@@ -27,6 +27,13 @@ class RiskManager:
         self.config = config
         self.log = get_logger()
 
+    def _usable_cash(self, cash: float) -> float:
+        """Return orderable cash after reserving a tiny fee/margin buffer."""
+        if cash <= 0:
+            return 0.0
+        buf = max(0.0, min(0.05, float(getattr(self.config, "cash_fee_buffer_pct", 0.002) or 0.0)))
+        return max(0.0, float(cash) * (1.0 - buf))
+
     def evaluate(
         self,
         order: Order,
@@ -112,8 +119,9 @@ class RiskManager:
             notional = price * scaled
 
         # --- BUY guard: cash availability -------------------------------
-        if order.side is Side.BUY and notional > account.cash:
-            affordable = int(account.cash // price)
+        usable_cash = self._usable_cash(account.cash)
+        if order.side is Side.BUY and notional > usable_cash:
+            affordable = int(usable_cash // price)
             if affordable <= 0:
                 return RiskDecision(False, reason="insufficient cash")
             self.log.info(
@@ -135,7 +143,7 @@ class RiskManager:
         if price <= 0 or account.cash <= 0:
             return 0
         slots = max(1, int(slots))
-        budget = account.cash / slots
+        budget = self._usable_cash(account.cash) / slots
         if self.config.max_position_pct > 0 and account.equity > 0:
             budget = min(budget, account.equity * self.config.max_position_pct)
         effective_cap = (

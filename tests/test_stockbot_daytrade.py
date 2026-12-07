@@ -1984,6 +1984,136 @@ def test_split_buy_morning_1030_exit_and_afternoon_13_14_conditional():
     assert "005930" in broker.get_positions()
 
 
+def test_full_cash_budget_split_buy_dynamic_affordability_and_addon():
+    class IntradayFullCashData(FakeDataProvider):
+        def __init__(self, prices: Dict[str, float]) -> None:
+            super().__init__(prices)
+            self.minute_bars: Dict[str, List[Bar]] = {}
+
+        def get_bars(self, symbol: str, interval: str = "1d", limit: int = 60) -> List[Bar]:
+            if interval in {"1m", "minute", "intraday"}:
+                return list(self.minute_bars.get(symbol, []))[-limit:]
+            return super().get_bars(symbol, interval, limit)
+
+    clock = [datetime(2026, 12, 8, 9, 7, 0, tzinfo=KST)]
+    data = IntradayFullCashData(
+        {
+            "005930": 70_000.0,  # pre-existing long-term holding (140k)
+            "999999": 250_000.0,  # exceeds 1st tranche (~199.6k) -> dynamically skipped
+            "100001": 20_000.0,  # morning pick
+            "200002": 10_000.0,  # afternoon pick
+        }
+    )
+    data.minute_bars["100001"] = _make_minute_bars(
+        "100001",
+        [
+            (19_800, 20_050, 19_750, 20_000, 60_000),
+            (20_000, 20_250, 19_980, 20_200, 70_000),
+            (20_200, 20_500, 20_180, 20_400, 80_000),
+        ],
+    )
+    # 540,000 initial - 140,000 long-term = 400,000 available cash
+    broker = PaperBroker(initial_cash=540_000.0, price_source=data.get_price)
+    broker.place_order(Order(symbol="005930", side=Side.BUY, quantity=2, limit_price=70_000.0))
+
+    screener = StubScreener(
+        {
+            "09:07": [
+                ScreenedStock("999999", "초고가주", "KOSPI", 250_000, 8.0, 500_000, score=0.99),
+                ScreenedStock("100001", "전액분할주", "KOSDAQ", 20_000, 6.0, 500_000, score=0.90),
+            ],
+            "13:00": [
+                ScreenedStock("200002", "오후전액주", "KOSDAQ", 10_000, 5.5, 600_000, score=0.88),
+            ],
+        }
+    )
+    cfg = Config(
+        broker="paper",
+        dry_run=False,
+        scan_times=["08:35", "09:07"],
+        morning_exit_time="10:30",
+        afternoon_buy_time="13:00",
+        afternoon_buy_end_time="14:00",
+        afternoon_max_buy_count=1,
+        afternoon_max_order_value=None,
+        max_order_value=None,
+        max_price=None,
+        max_buy_count=1,
+        max_position_pct=0.0,
+        cash_fee_buffer_pct=0.002,
+        split_buy_enabled=True,
+        split_first_ratio=0.50,
+        split_addon_delay_seconds=60,
+        liquidation_time="15:15",
+    )
+    trader = DayTrader(
+        config=cfg,
+        broker=broker,
+        data_provider=data,
+        screener=screener,
+        now_fn=lambda: clock[0],
+    )
+    assert trader.status_dict()["rules"]["budget_mode"] == "full_cash"
+
+    # 1) 09:07 -> skips 999999, buys 1st 50% of 400k usable cash (~199.6k // 20,200 = 9 shares)
+    r_am = trader.tick()
+    assert "morning_buy:1" in r_am["actions"]
+    assert "999999" not in broker.get_positions()
+    pos1 = broker.get_positions()["100001"]
+    assert pos1.quantity == 9
+    assert trader._split_addon_plans["100001"]["use_full_cash"] is True
+
+    # 2) 09:09 -> 2nd tranche deploys live remaining usable cash (~220k * 0.998 // 20,600 = 10 shares)
+    clock[0] = datetime(2026, 12, 8, 9, 9, 0, tzinfo=KST)
+    data.prices["100001"] = 20_400.0
+    r_add = trader.tick()
+    assert "split_addon:1" in r_add["actions"]
+    pos2 = broker.get_positions()["100001"]
+    assert pos2.quantity == 19  # 9 + 10 shares (uses ~384k of 400k cash; remaining < 1 share)
+    assert broker.get_account().cash < 20_600.0
+
+    # 3) 10:30 morning exit -> cash restored (> 400k with small profit)
+    clock[0] = datetime(2026, 12, 8, 10, 30, 0, tzinfo=KST)
+    r_exit = trader.tick()
+    assert "morning_exit:1" in r_exit["actions"]
+    assert "100001" not in broker.get_positions()
+
+    # 4) 13:00 afternoon buy -> uses 50% of full restored cash (~201.4k // 10,100 = 19 shares)
+    clock[0] = datetime(2026, 12, 8, 13, 0, 0, tzinfo=KST)
+    r_pm = trader.tick()
+    assert "afternoon_buy:1" in r_pm["actions"]
+    pos_pm = broker.get_positions()["200002"]
+    assert pos_pm.quantity >= 19
+    assert "200002" in trader._split_addon_plans
+
+
+def test_config_from_env_full_cash_parsing(tmp_path, monkeypatch):
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "MAX_ORDER_VALUE=0\n"
+        "AFTERNOON_MAX_ORDER_VALUE=\n"
+        "MAX_POSITION_PCT=0\n"
+        "MAX_PRICE=\n"
+        "CASH_FEE_BUFFER_PCT=0.002\n",
+        encoding="utf-8",
+    )
+    for key in (
+        "MAX_ORDER_VALUE",
+        "AFTERNOON_MAX_ORDER_VALUE",
+        "MAX_POSITION_PCT",
+        "MAX_PRICE",
+        "CASH_FEE_BUFFER_PCT",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    cfg = Config.from_env(str(env_file))
+    assert cfg.max_order_value is None
+    assert cfg.afternoon_max_order_value is None
+    assert cfg.max_position_pct == 0.0
+    assert cfg.max_price is None
+    assert cfg.cash_fee_buffer_pct == 0.002
+
+
+
 
 
 
