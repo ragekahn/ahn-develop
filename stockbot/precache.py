@@ -357,6 +357,10 @@ def build_evening_cache(
     bars_limit: int = 80,
     min_price: float = 1_000.0,
     max_price: Optional[float] = None,
+    max_rsi: Optional[float] = None,
+    max_prev_day_return_pct: Optional[float] = None,
+    max_disparity_5d_pct: Optional[float] = None,
+    max_bb_upper_excess_pct: Optional[float] = None,
     exclude_etf_spac: bool = True,
     max_workers: int = 8,
     http_get_json: Optional[Callable[[str], Any]] = None,
@@ -400,6 +404,40 @@ def build_evening_cache(
             return None
         if max_price is not None and max_price > 0 and last_close > max_price:
             return None
+        last_day_ret: Optional[float] = None
+        if len(bars) >= 2 and float(bars[-2].close) > 0:
+            last_day_ret = (last_close - float(bars[-2].close)) / float(bars[-2].close) * 100.0
+        disp5_pct: Optional[float] = (
+            ((last_close - report.sma5) / report.sma5 * 100.0)
+            if (report.sma5 is not None and report.sma5 > 0)
+            else None
+        )
+        bb_excess_pct: Optional[float] = (
+            ((last_close - report.bb_upper) / report.bb_upper * 100.0)
+            if (report.bb_upper is not None and report.bb_upper > 0)
+            else None
+        )
+        overheated = bool(
+            (max_rsi is not None and max_rsi > 0 and report.rsi_14 is not None and report.rsi_14 >= max_rsi)
+            or (
+                max_disparity_5d_pct is not None
+                and max_disparity_5d_pct > 0
+                and disp5_pct is not None
+                and disp5_pct >= max_disparity_5d_pct
+            )
+            or (
+                max_bb_upper_excess_pct is not None
+                and max_bb_upper_excess_pct > 0
+                and bb_excess_pct is not None
+                and bb_excess_pct >= max_bb_upper_excess_pct
+            )
+            or (
+                max_prev_day_return_pct is not None
+                and max_prev_day_return_pct > 0
+                and last_day_ret is not None
+                and last_day_ret >= max_prev_day_return_pct
+            )
+        )
         wl_entry = {
             "symbol": sym,
             "name": str(meta.get("name") or sym),
@@ -407,6 +445,8 @@ def build_evening_cache(
             "close": round(last_close, 2),
             "tech_score": round(report.score, 4),
             "passes_strict": report.passes_strict,
+            "overheated": overheated,
+            "last_day_return_pct": round(last_day_ret, 2) if last_day_ret is not None else None,
             "signals": list(report.signals),
             "rsi_14": round(report.rsi_14, 1) if report.rsi_14 is not None else None,
             "volume_ratio_20d": (
@@ -436,7 +476,7 @@ def build_evening_cache(
             continue
         sym, bars, entry = res
         bars_by_sym[sym] = bars
-        if entry["tech_score"] > 0:
+        if entry["tech_score"] > 0 and not entry.get("overheated", False):
             candidates.append(entry)
 
     candidates.sort(

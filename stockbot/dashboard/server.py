@@ -173,6 +173,11 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                         "stop_loss_analysis_enabled": bool(getattr(cfg, "stop_loss_analysis_enabled", True)),
                         "stop_loss_min_signals": int(getattr(cfg, "stop_loss_min_signals", 2)),
                         "stop_loss_require_volume": bool(getattr(cfg, "stop_loss_require_volume", True)),
+                        "max_rsi": getattr(cfg, "max_rsi", None),
+                        "max_prev_day_return_pct": getattr(cfg, "max_prev_day_return_pct", None),
+                        "max_disparity_5d_pct": getattr(cfg, "max_disparity_5d_pct", None),
+                        "max_bb_upper_excess_pct": getattr(cfg, "max_bb_upper_excess_pct", None),
+                        "entry_filter_enabled": bool(getattr(cfg, "entry_filter_enabled", False)),
                     }
                 )
             elif route == "/api/bars":

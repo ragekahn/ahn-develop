@@ -166,6 +166,10 @@ class NaverMarketScreener(MarketScreener):
         require_technical_signal: bool = False,
         technical_weight: float = 0.40,
         tech_pool_size: int = 25,
+        max_rsi: Optional[float] = None,
+        max_prev_day_return_pct: Optional[float] = None,
+        max_disparity_5d_pct: Optional[float] = None,
+        max_bb_upper_excess_pct: Optional[float] = None,
         http_get_json: Optional[Callable[[str], Any]] = None,
         now_fn: Optional[Callable[[], datetime]] = None,
     ) -> None:
@@ -187,6 +191,22 @@ class NaverMarketScreener(MarketScreener):
         self.require_technical_signal = bool(require_technical_signal)
         self.technical_weight = max(0.0, min(1.0, float(technical_weight)))
         self.tech_pool_size = max(1, int(tech_pool_size))
+        self.max_rsi = float(max_rsi) if (max_rsi is not None and float(max_rsi) > 0) else None
+        self.max_prev_day_return_pct = (
+            float(max_prev_day_return_pct)
+            if (max_prev_day_return_pct is not None and float(max_prev_day_return_pct) > 0)
+            else None
+        )
+        self.max_disparity_5d_pct = (
+            float(max_disparity_5d_pct)
+            if (max_disparity_5d_pct is not None and float(max_disparity_5d_pct) > 0)
+            else None
+        )
+        self.max_bb_upper_excess_pct = (
+            float(max_bb_upper_excess_pct)
+            if (max_bb_upper_excess_pct is not None and float(max_bb_upper_excess_pct) > 0)
+            else None
+        )
         self._http_get_json = http_get_json or _default_http_get_json
         self._now_fn = now_fn or (lambda: datetime.now(_KST))
 
@@ -272,6 +292,10 @@ class NaverMarketScreener(MarketScreener):
                 today_date=now.astimezone(_KST).date(),
                 technical_weight=self.technical_weight,
                 require_technical_signal=self.require_technical_signal,
+                max_rsi=self.max_rsi,
+                max_prev_day_return_pct=self.max_prev_day_return_pct,
+                max_disparity_5d_pct=self.max_disparity_5d_pct,
+                max_bb_upper_excess_pct=self.max_bb_upper_excess_pct,
             )
 
         return ScanSnapshot(
@@ -419,6 +443,10 @@ class KISMarketScreener(MarketScreener):
         require_technical_signal: bool = False,
         technical_weight: float = 0.40,
         tech_pool_size: int = 25,
+        max_rsi: Optional[float] = None,
+        max_prev_day_return_pct: Optional[float] = None,
+        max_disparity_5d_pct: Optional[float] = None,
+        max_bb_upper_excess_pct: Optional[float] = None,
         now_fn: Optional[Callable[[], datetime]] = None,
     ) -> None:
         self._kis = kis_broker
@@ -440,6 +468,22 @@ class KISMarketScreener(MarketScreener):
         self.require_technical_signal = bool(require_technical_signal)
         self.technical_weight = max(0.0, min(1.0, float(technical_weight)))
         self.tech_pool_size = max(1, int(tech_pool_size))
+        self.max_rsi = float(max_rsi) if (max_rsi is not None and float(max_rsi) > 0) else None
+        self.max_prev_day_return_pct = (
+            float(max_prev_day_return_pct)
+            if (max_prev_day_return_pct is not None and float(max_prev_day_return_pct) > 0)
+            else None
+        )
+        self.max_disparity_5d_pct = (
+            float(max_disparity_5d_pct)
+            if (max_disparity_5d_pct is not None and float(max_disparity_5d_pct) > 0)
+            else None
+        )
+        self.max_bb_upper_excess_pct = (
+            float(max_bb_upper_excess_pct)
+            if (max_bb_upper_excess_pct is not None and float(max_bb_upper_excess_pct) > 0)
+            else None
+        )
         self._now_fn = now_fn or (lambda: datetime.now(_KST))
 
     def scan(
@@ -557,6 +601,10 @@ class KISMarketScreener(MarketScreener):
                 today_date=now.astimezone(_KST).date(),
                 technical_weight=self.technical_weight,
                 require_technical_signal=self.require_technical_signal,
+                max_rsi=self.max_rsi,
+                max_prev_day_return_pct=self.max_prev_day_return_pct,
+                max_disparity_5d_pct=self.max_disparity_5d_pct,
+                max_bb_upper_excess_pct=self.max_bb_upper_excess_pct,
             )
 
         src = f"kis:{session}+chart" if (self.enable_technical_analysis and (self.data_provider is not None or self.daily_cache is not None)) else f"kis:{session}"
@@ -881,12 +929,18 @@ def enrich_with_technical_analysis(
     daily_cache: Optional[Any] = None,
     watchlist_bonus: float = 0.15,
     today_date: Optional[date] = None,
+    max_rsi: Optional[float] = None,
+    max_prev_day_return_pct: Optional[float] = None,
+    max_disparity_5d_pct: Optional[float] = None,
+    max_bb_upper_excess_pct: Optional[float] = None,
 ) -> List[ScreenedStock]:
     """Enrich *candidates* with daily chart analysis (정배열, 신고가, 거래량 급증, RSI, MACD).
 
     Checks *daily_cache* (evening pre-cached 80d bars) first for sub-millisecond
     evaluation without live HTTP calls; falls back to *data_provider* on cache
     miss. Stocks in the evening pre-screened watchlist receive *watchlist_bonus*.
+    When *max_rsi*, *max_disparity_5d_pct*, *max_bb_upper_excess_pct*, or
+    *max_prev_day_return_pct* is set, overbought stocks are hard-excluded before ranking.
     """
     items = list(candidates)
     if not items:
@@ -896,8 +950,24 @@ def enrich_with_technical_analysis(
     w_base = 1.0 - w_tech
     bonus = max(0.0, float(watchlist_bonus))
     ref_today = today_date or datetime.now(_KST).date()
+    rsi_cap = float(max_rsi) if (max_rsi is not None and float(max_rsi) > 0) else None
+    prev_ret_cap = (
+        float(max_prev_day_return_pct)
+        if (max_prev_day_return_pct is not None and float(max_prev_day_return_pct) > 0)
+        else None
+    )
+    disp5_cap = (
+        float(max_disparity_5d_pct)
+        if (max_disparity_5d_pct is not None and float(max_disparity_5d_pct) > 0)
+        else None
+    )
+    bb_excess_cap = (
+        float(max_bb_upper_excess_pct)
+        if (max_bb_upper_excess_pct is not None and float(max_bb_upper_excess_pct) > 0)
+        else None
+    )
 
-    def _evaluate(stock: ScreenedStock) -> tuple[ScreenedStock, bool]:
+    def _evaluate(stock: ScreenedStock) -> tuple[ScreenedStock, bool, bool]:
         bars: Optional[List[Bar]] = None
         used_cache = False
         if daily_cache is not None and callable(getattr(daily_cache, "get_bars", None)):
@@ -914,9 +984,9 @@ def enrich_with_technical_analysis(
                 bars = data_provider.get_bars(stock.symbol, "1d", bars_limit)
             except Exception as exc:
                 _log.debug("Technical bars fetch failed for %s: %s", stock.symbol, exc)
-                return stock, False
+                return stock, False, False
         if not bars:
-            return stock, False
+            return stock, False, False
 
         # If cached bars end on a prior date (yesterday evening), append a live
         # intraday candle for today so today's breakout does not overwrite yesterday's close.
@@ -935,6 +1005,18 @@ def enrich_with_technical_analysis(
                 )
             ]
 
+        # Compute yesterday's completed daily return % to guard against chasing back-to-back surges
+        prev_day_ret: Optional[float] = None
+        if bars[-1].timestamp.date() == ref_today:
+            if len(bars) >= 3 and float(bars[-3].close) > 0:
+                prev_day_ret = (
+                    (float(bars[-2].close) - float(bars[-3].close)) / float(bars[-3].close) * 100.0
+                )
+        elif len(bars) >= 2 and float(bars[-2].close) > 0:
+            prev_day_ret = (
+                (float(bars[-1].close) - float(bars[-2].close)) / float(bars[-2].close) * 100.0
+            )
+
         report = analyze_bars(
             bars,
             current_price=stock.price,
@@ -943,6 +1025,54 @@ def enrich_with_technical_analysis(
         stock.tech_score = report.score
         stock.tech_signals = list(report.signals)
         stock.technical = report.to_dict()
+        cur_p = float(stock.price) if stock.price > 0 else float(bars[-1].close)
+        disp5_pct: Optional[float] = (
+            ((cur_p - report.sma5) / report.sma5 * 100.0)
+            if (report.sma5 is not None and report.sma5 > 0 and cur_p > 0)
+            else None
+        )
+        bb_excess_pct: Optional[float] = (
+            ((cur_p - report.bb_upper) / report.bb_upper * 100.0)
+            if (report.bb_upper is not None and report.bb_upper > 0 and cur_p > 0)
+            else None
+        )
+        if isinstance(stock.technical, dict):
+            if prev_day_ret is not None:
+                stock.technical["prev_day_return_pct"] = round(prev_day_ret, 2)
+            if disp5_pct is not None:
+                stock.technical["disparity_5d_pct"] = round(disp5_pct, 2)
+            if bb_excess_pct is not None:
+                stock.technical["bb_upper_excess_pct"] = round(bb_excess_pct, 2)
+
+        # Hard-exclude overbought stocks (high RSI, extreme 5d disparity, or extreme BB upper excess)
+        overheated = False
+        if rsi_cap is not None and report.rsi_14 is not None and report.rsi_14 >= rsi_cap:
+            overheated = True
+            _log.info(
+                "Excluded overbought stock %s (%s): RSI=%.1f >= %.1f",
+                stock.symbol, stock.name, report.rsi_14, rsi_cap,
+            )
+        elif disp5_cap is not None and disp5_pct is not None and disp5_pct >= disp5_cap:
+            overheated = True
+            _log.info(
+                "Excluded overbought stock %s (%s): 5d disparity=%+.1f%% >= %.1f%%",
+                stock.symbol, stock.name, disp5_pct, disp5_cap,
+            )
+        elif bb_excess_cap is not None and bb_excess_pct is not None and bb_excess_pct >= bb_excess_cap:
+            overheated = True
+            _log.info(
+                "Excluded overbought stock %s (%s): BB upper excess=%+.1f%% >= %.1f%%",
+                stock.symbol, stock.name, bb_excess_pct, bb_excess_cap,
+            )
+        elif prev_ret_cap is not None and prev_day_ret is not None and prev_day_ret >= prev_ret_cap:
+            overheated = True
+            _log.info(
+                "Excluded prior-day surge stock %s (%s): prev_day=%+.2f%% >= %.1f%%",
+                stock.symbol, stock.name, prev_day_ret, prev_ret_cap,
+            )
+        if overheated:
+            return stock, False, True
+
         blended = w_base * stock.score + w_tech * report.score
 
         in_watchlist = bool(
@@ -956,7 +1086,7 @@ def enrich_with_technical_analysis(
             if isinstance(stock.technical, dict):
                 stock.technical["in_evening_watchlist"] = True
         stock.score = round(blended, 6)
-        return stock, (report.passes_strict or in_watchlist)
+        return stock, (report.passes_strict or in_watchlist), False
 
     workers = max(1, min(int(max_workers), len(items)))
     if workers == 1:
@@ -966,9 +1096,9 @@ def enrich_with_technical_analysis(
             evaluated = list(pool.map(_evaluate, items))
 
     if require_technical_signal:
-        kept = [s for s, ok in evaluated if ok]
+        kept = [s for s, ok, overheated in evaluated if ok and not overheated]
     else:
-        kept = [s for s, _ in evaluated]
+        kept = [s for s, _, overheated in evaluated if not overheated]
 
     kept.sort(key=lambda s: (s.score, s.tech_score, s.change_pct, s.volume), reverse=True)
     return kept

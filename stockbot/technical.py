@@ -751,3 +751,153 @@ def analyze_intraday_addon_buy(
         volume_selloff=vol_selloff,
         summary=f"추가매수 조건 대기 ({ret_pct:+.2f}%)",
     )
+
+
+@dataclass
+class EntryQualityAnalysis:
+    """Intraday anti-fakeout verification evaluated right before entering a BUY."""
+
+    bars_count: int = 0
+    data_available: bool = False
+    passed: bool = True
+    above_open: bool = True
+    above_vwap: bool = True
+    not_rejected_from_high: bool = True
+    short_trend_ok: bool = True
+    pullback_from_high_pct: float = 0.0
+    vwap: Optional[float] = None
+    ma5: Optional[float] = None
+    day_open: Optional[float] = None
+    day_high: Optional[float] = None
+    reject_reasons: List[str] = field(default_factory=list)
+    summary: str = ""
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "bars_count": self.bars_count,
+            "data_available": self.data_available,
+            "passed": self.passed,
+            "above_open": self.above_open,
+            "above_vwap": self.above_vwap,
+            "not_rejected_from_high": self.not_rejected_from_high,
+            "short_trend_ok": self.short_trend_ok,
+            "pullback_from_high_pct": round(self.pullback_from_high_pct, 2),
+            "vwap": round(self.vwap, 2) if self.vwap is not None else None,
+            "ma5": round(self.ma5, 2) if self.ma5 is not None else None,
+            "day_open": round(self.day_open, 2) if self.day_open is not None else None,
+            "day_high": round(self.day_high, 2) if self.day_high is not None else None,
+            "reject_reasons": list(self.reject_reasons),
+            "summary": self.summary,
+        }
+
+
+def analyze_intraday_entry_quality(
+    bars: Sequence[Bar],
+    current_price: float,
+    day_open: Optional[float] = None,
+    day_high: Optional[float] = None,
+    max_pullback_from_high_pct: float = 2.5,
+) -> EntryQualityAnalysis:
+    """Reject morning/intraday fakeout spikes right before submitting a BUY order.
+
+    Verifies 4 anti-fakeout criteria on 1-minute intraday bars:
+      1. **시가 위 유지**: ``current_price >= day_open`` (no intraday red reversal).
+      2. **VWAP 위 유지**: ``current_price >= vwap * 0.998`` (above intraday volume-weighted avg).
+      3. **고점 대비 과도한 윗꼬리/밀림 없음**: pullback from intraday high <= ``max_pullback_from_high_pct``.
+      4. **최근 5분 단기 추세 양호**: ``current_price >= ma5 * 0.995``, no high-volume red dump candle,
+         and not 2 consecutive declining red candles immediately before entry.
+
+    If fewer than 3 intraday bars are available (``data_available=False``),
+    returns ``passed=True`` so callers without minute data still function.
+    """
+    n = len(bars)
+    if n < 3 or current_price <= 0:
+        return EntryQualityAnalysis(
+            bars_count=n,
+            data_available=False,
+            passed=True,
+            summary="분봉 부족 -> 기본 통과",
+        )
+
+    opens = [float(b.open) for b in bars]
+    highs = [float(b.high) for b in bars]
+    lows = [float(b.low) for b in bars]
+    closes = [float(b.close) for b in bars]
+    volumes = [max(0.0, float(b.volume)) for b in bars]
+
+    cur = float(current_price)
+    closes[-1] = cur
+    highs[-1] = max(highs[-1], cur)
+    lows[-1] = min(lows[-1], cur)
+
+    eff_open = float(day_open) if (day_open is not None and day_open > 0) else opens[0]
+    eff_high = max(highs + ([float(day_high)] if (day_high is not None and day_high > 0) else []))
+
+    total_vol = sum(volumes)
+    if total_vol > 0:
+        vwap = sum(((h + l + c) / 3.0) * v for h, l, c, v in zip(highs, lows, closes, volumes)) / total_vol
+    else:
+        vwap = sum(closes) / n
+
+    short_win = min(5, n)
+    ma5 = sma_series(closes, short_win)[-1]
+
+    prior_vols = volumes[:-1]
+    avg_vol = (sum(prior_vols) / len(prior_vols)) if prior_vols else 0.0
+    vol_selloff = bool(
+        closes[-1] < opens[-1] and avg_vol > 0 and (volumes[-1] / avg_vol) >= 1.5
+    )
+    two_red_falling = bool(
+        n >= 2
+        and closes[-1] < opens[-1]
+        and closes[-2] < opens[-2]
+        and closes[-1] < closes[-2]
+    )
+
+    pullback_pct = ((eff_high - cur) / eff_high * 100.0) if eff_high > 0 else 0.0
+    max_pb = max(0.5, float(max_pullback_from_high_pct))
+
+    reasons: List[str] = []
+    above_open = cur >= eff_open if eff_open > 0 else True
+    if not above_open:
+        reasons.append(f"시가({eff_open:,.0f}) 이탈")
+
+    above_vwap = cur >= vwap * 0.998 if vwap > 0 else True
+    if not above_vwap:
+        reasons.append(f"VWAP({vwap:,.0f}) 이탈")
+
+    not_rejected = pullback_pct <= max_pb
+    if not not_rejected:
+        reasons.append(f"고점대비 -{pullback_pct:.1f}% 밀림")
+
+    above_ma5 = (ma5 is None) or (cur >= ma5 * 0.995)
+    short_trend_ok = bool(above_ma5 and not vol_selloff and not two_red_falling)
+    if not above_ma5:
+        reasons.append("5분선 이탈")
+    elif vol_selloff:
+        reasons.append("매도거래량 급증")
+    elif two_red_falling:
+        reasons.append("연속 음봉 하락")
+
+    passed = len(reasons) == 0
+    summary = (
+        f"진입 통과 (VWAP {vwap:,.0f} 위, 고점대비 -{pullback_pct:.1f}%)"
+        if passed
+        else f"뻥카 필터 차단 ({', '.join(reasons)})"
+    )
+    return EntryQualityAnalysis(
+        bars_count=n,
+        data_available=True,
+        passed=passed,
+        above_open=above_open,
+        above_vwap=above_vwap,
+        not_rejected_from_high=not_rejected,
+        short_trend_ok=short_trend_ok,
+        pullback_from_high_pct=pullback_pct,
+        vwap=vwap,
+        ma5=ma5,
+        day_open=eff_open,
+        day_high=eff_high,
+        reject_reasons=reasons,
+        summary=summary,
+    )

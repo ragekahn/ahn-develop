@@ -134,6 +134,12 @@ class Config:
     require_technical_signal: bool = False  # if True, strict filter requiring 정배열/골든크로스/신고가
     technical_weight: float = 0.40  # weight of chart technical score in final ranking (0.0~1.0)
     tech_pool_size: int = 25  # top N volume/return candidates to run daily chart analysis on
+    max_rsi: Optional[float] = None  # optional RSI(14) ceiling to hard-exclude overbought stocks (e.g. 78.0)
+    max_prev_day_return_pct: Optional[float] = None  # optional prior-day return % cap (None = allow prev-day limit-up stocks)
+    max_disparity_5d_pct: Optional[float] = None  # optional 5-day SMA disparity % cap (e.g. 20.0 = block >+20% overextended)
+    max_bb_upper_excess_pct: Optional[float] = None  # optional Bollinger upper-band excess % cap (e.g. 10.0)
+    entry_filter_enabled: bool = False  # if True, verify 1m intraday anti-fakeout checks (above open/VWAP/MA5, no high rejection) before buying
+    entry_max_pullback_from_high_pct: float = 2.5  # max allowed % drop from intraday high at entry time
     monitor_interval_seconds: int = 5
     unfilled_cancel_seconds: int = 60  # auto-cancel unfilled BUY limit orders after N seconds (<=0 disables)
     daytrade_liquidate_all: bool = False  # False = only liquidate symbols bought today
@@ -252,6 +258,30 @@ class Config:
             require_technical_signal=_env_bool("REQUIRE_TECHNICAL_SIGNAL", False),
             technical_weight=_env_float("TECHNICAL_WEIGHT", 0.40),
             tech_pool_size=_env_int("TECH_POOL_SIZE", 25),
+            max_rsi=(
+                float(v)
+                if (v := os.getenv("MAX_RSI", "").strip()) and float(v) > 0
+                else None
+            ),
+            max_prev_day_return_pct=(
+                float(v)
+                if (v := os.getenv("MAX_PREV_DAY_RETURN_PCT", "").strip()) and float(v) > 0
+                else None
+            ),
+            max_disparity_5d_pct=(
+                float(v)
+                if (v := os.getenv("MAX_DISPARITY_5D_PCT", "").strip()) and float(v) > 0
+                else None
+            ),
+            max_bb_upper_excess_pct=(
+                float(v)
+                if (v := os.getenv("MAX_BB_UPPER_EXCESS_PCT", "").strip()) and float(v) > 0
+                else None
+            ),
+            entry_filter_enabled=_env_bool("ENTRY_FILTER_ENABLED", False),
+            entry_max_pullback_from_high_pct=max(
+                0.5, _env_float("ENTRY_MAX_PULLBACK_FROM_HIGH_PCT", 2.5)
+            ),
             monitor_interval_seconds=_env_int("MONITOR_INTERVAL_SECONDS", 5),
             unfilled_cancel_seconds=_env_int("UNFILLED_CANCEL_SECONDS", 60),
             daytrade_liquidate_all=_env_bool("DAYTRADE_LIQUIDATE_ALL", False),

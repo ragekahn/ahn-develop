@@ -43,8 +43,10 @@ from .screener import (
 )
 from .technical import (
     AddOnBuyAnalysis,
+    EntryQualityAnalysis,
     StopLossAnalysis,
     analyze_intraday_addon_buy,
+    analyze_intraday_entry_quality,
     analyze_intraday_stop_loss,
 )
 from .telegram_bot import TelegramNotifier
@@ -117,6 +119,10 @@ class DayTrader:
                 require_technical_signal=config.require_technical_signal,
                 technical_weight=config.technical_weight,
                 tech_pool_size=config.tech_pool_size,
+                max_rsi=getattr(config, "max_rsi", None),
+                max_prev_day_return_pct=getattr(config, "max_prev_day_return_pct", None),
+                max_disparity_5d_pct=getattr(config, "max_disparity_5d_pct", None),
+                max_bb_upper_excess_pct=getattr(config, "max_bb_upper_excess_pct", None),
                 now_fn=self._now_fn,
             )
             if callable(getattr(broker, "get_fluctuation_rank", None)) and not getattr(
@@ -138,6 +144,10 @@ class DayTrader:
                     require_technical_signal=config.require_technical_signal,
                     technical_weight=config.technical_weight,
                     tech_pool_size=config.tech_pool_size,
+                    max_rsi=getattr(config, "max_rsi", None),
+                    max_prev_day_return_pct=getattr(config, "max_prev_day_return_pct", None),
+                    max_disparity_5d_pct=getattr(config, "max_disparity_5d_pct", None),
+                    max_bb_upper_excess_pct=getattr(config, "max_bb_upper_excess_pct", None),
                     now_fn=self._now_fn,
                 )
             else:
@@ -236,11 +246,29 @@ class DayTrader:
         """Mark already-persisted scans for today as completed to avoid duplicate buys after restart."""
         try:
             day = self.today_str()
+            day_scans = self.store.get_for_date(day) if hasattr(self.store, "get_for_date") else {}
             if self.store.get(self.first_scan_label, day) is not None:
                 self._completed_scans.add((day, self.first_scan_label))
-            if self.store.get(self.second_scan_label, day) is not None:
+
+            # If ANY regular morning scan (09:00 ~ morning_exit) already ran today
+            # (e.g. 09:07 before SCAN_TIMES was updated to 09:20), do NOT duplicate morning buy!
+            morning_cutoff = (
+                _parse_hhmm(self.morning_exit_label, (10, 30))
+                if self.morning_exit_label
+                else dtime(11, 30)
+            )
+            has_morning_scan = self.store.get(self.second_scan_label, day) is not None
+            if not has_morning_scan and day_scans:
+                for lbl in day_scans:
+                    if ":" in lbl:
+                        parsed = _parse_hhmm(lbl, (0, 0))
+                        if dtime(9, 0) <= parsed < morning_cutoff:
+                            has_morning_scan = True
+                            break
+            if has_morning_scan:
                 self._completed_scans.add((day, self.second_scan_label))
                 self._buy_executed_dates.add(day)
+
             if self.afternoon_buy_label and self.store.get(self.afternoon_buy_label, day) is not None:
                 self._completed_scans.add((day, self.afternoon_buy_label))
                 self._afternoon_buy_executed_dates.add(day)
@@ -840,6 +868,29 @@ class DayTrader:
             eff_total = max(0.0, budget)
         return (eff_total, round(eff_total * ratio, 2))
 
+    def _passes_entry_filter(self, cand: ScreenedStock) -> Tuple[bool, str]:
+        """Verify intraday 1m anti-fakeout quality right before buying *cand*."""
+        if not bool(getattr(self.config, "entry_filter_enabled", False)):
+            return (True, "")
+        sym = cand.symbol.strip().upper()
+        bars = self._fetch_intraday_bars(sym, limit=30)
+        quote = self._lookup_broker_quote(sym)
+        live_price = quote.get("price") if quote.get("price") else cand.price
+        max_pb = float(getattr(self.config, "entry_max_pullback_from_high_pct", 2.5) or 2.5)
+        check: EntryQualityAnalysis = analyze_intraday_entry_quality(
+            bars=bars,
+            current_price=float(live_price),
+            day_open=quote.get("open"),
+            day_high=quote.get("high"),
+            max_pullback_from_high_pct=max_pb,
+        )
+        if not check.passed:
+            _log.info(
+                "Entry fakeout filter rejected %s (%s): %s",
+                sym, cand.name, check.summary,
+            )
+        return (check.passed, check.summary)
+
     def execute_morning_buys(
         self, candidates: Optional[Sequence[ScreenedStock]] = None
     ) -> List[DayTradeRecord]:
@@ -880,10 +931,23 @@ class DayTrader:
                 )
                 >= 1
             ]
-            to_buy = affordable[:max_slots]
+            to_buy: List[ScreenedStock] = []
+            rejected_notes: List[str] = []
+            for cand in affordable:
+                ok_entry, note = self._passes_entry_filter(cand)
+                if ok_entry:
+                    to_buy.append(cand)
+                    if len(to_buy) >= max_slots:
+                        break
+                elif note:
+                    rejected_notes.append(f"{cand.name or cand.symbol}: {note}")
 
             if not to_buy:
-                self._last_event = "추천 종목 이미 보유 중 또는 예수금/주가 상한 초과"
+                if rejected_notes:
+                    self._buy_executed_dates.add(self.today_str())
+                    self._last_event = f"오전 뻥카 필터 전체 차단 ({rejected_notes[0]})"
+                else:
+                    self._last_event = "추천 종목 이미 보유 중 또는 예수금/주가 상한 초과"
                 return []
 
             split_on = bool(getattr(self.config, "split_buy_enabled", False))
@@ -1007,12 +1071,24 @@ class DayTrader:
                 )
                 >= 1
             ]
-            to_buy = affordable[:max_count]
+            to_buy: List[ScreenedStock] = []
+            rejected_notes: List[str] = []
+            for cand in affordable:
+                ok_entry, note = self._passes_entry_filter(cand)
+                if ok_entry:
+                    to_buy.append(cand)
+                    if len(to_buy) >= max_count:
+                        break
+                elif note:
+                    rejected_notes.append(f"{cand.name or cand.symbol}: {note}")
 
             if not to_buy:
                 if mark_done_on_empty:
                     self._afternoon_buy_executed_dates.add(day)
-                self._last_event = f"오후({label}) 신규 매수 대상 종목 없음 (보유/손절/예수금 제외)"
+                if rejected_notes:
+                    self._last_event = f"오후({label}) 뻥카 필터 차단 — 재스캔 대기 ({rejected_notes[0]})"
+                else:
+                    self._last_event = f"오후({label}) 신규 매수 대상 종목 없음 (보유/손절/예수금 제외)"
                 return []
 
             split_on = bool(getattr(self.config, "split_buy_enabled", False))
@@ -1188,6 +1264,10 @@ class DayTrader:
                 watchlist_size=int(getattr(self.config, "evening_watchlist_size", 50) or 50),
                 min_price=self.config.min_price,
                 max_price=getattr(self.config, "max_price", None),
+                max_rsi=getattr(self.config, "max_rsi", None),
+                max_prev_day_return_pct=getattr(self.config, "max_prev_day_return_pct", None),
+                max_disparity_5d_pct=getattr(self.config, "max_disparity_5d_pct", None),
+                max_bb_upper_excess_pct=getattr(self.config, "max_bb_upper_excess_pct", None),
                 exclude_etf_spac=self.config.exclude_etf_spac,
                 now_fn=self._now_fn,
             )
@@ -1845,6 +1925,14 @@ class DayTrader:
                     "enable_technical_analysis": self.config.enable_technical_analysis,
                     "require_technical_signal": self.config.require_technical_signal,
                     "technical_weight": round(self.config.technical_weight * 100, 0),
+                    "max_rsi": getattr(self.config, "max_rsi", None),
+                    "max_prev_day_return_pct": getattr(self.config, "max_prev_day_return_pct", None),
+                    "max_disparity_5d_pct": getattr(self.config, "max_disparity_5d_pct", None),
+                    "max_bb_upper_excess_pct": getattr(self.config, "max_bb_upper_excess_pct", None),
+                    "entry_filter_enabled": bool(getattr(self.config, "entry_filter_enabled", False)),
+                    "entry_max_pullback_from_high_pct": float(
+                        getattr(self.config, "entry_max_pullback_from_high_pct", 2.5)
+                    ),
                 },
                 "today": {
                     "date": day,
@@ -1905,7 +1993,7 @@ class DayTrader:
                 q = get_quote(symbol)
                 if isinstance(q, dict) and q.get("price") and float(q["price"]) > 0:
                     numeric: Dict[str, float] = {}
-                    for key in ("price", "upper_limit", "lower_limit", "prev_close", "change_pct"):
+                    for key in ("price", "open", "high", "low", "upper_limit", "lower_limit", "prev_close", "change_pct"):
                         val = q.get(key)
                         if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
                             numeric[key] = float(val)

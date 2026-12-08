@@ -2113,6 +2113,175 @@ def test_config_from_env_full_cash_parsing(tmp_path, monkeypatch):
     assert cfg.cash_fee_buffer_pct == 0.002
 
 
+# ---------------------------------------------------------------------------
+# 14. Overheat Hard Filter (RSI / Prev-Day Surge) & Intraday Fakeout Entry Filter
+# ---------------------------------------------------------------------------
+def test_overheat_hard_filter_excludes_high_rsi_and_prev_day_surge():
+    from datetime import timedelta, timezone
+    from stockbot.screener import enrich_with_technical_analysis
+
+    today = datetime(2026, 12, 8, 9, 20, tzinfo=KST).date()
+    base = datetime(2026, 10, 1, tzinfo=timezone.utc)
+
+    class OverheatProvider(DataProvider):
+        def get_bars(self, symbol: str, interval: str = "1d", limit: int = 80) -> List[Bar]:
+            bars: List[Bar] = []
+            if symbol == "053300":
+                # Straight-up parabolic ramp -> RSI ~ 95 (overheated!)
+                for i in range(30):
+                    c = 8_000.0 + i * 150.0
+                    bars.append(Bar(symbol, base + timedelta(days=i), c * 0.99, c * 1.01, c * 0.98, c, 300_000))
+                bars.append(Bar(symbol, datetime(2026, 12, 8, tzinfo=timezone.utc), 12_500, 12_800, 12_400, 12_600, 500_000))
+            elif symbol == "888888":
+                # Normal oscillating bars, then +14% yesterday -> prev_day_return >= 10%
+                for i in range(28):
+                    c = 10_000.0 + (200.0 if i % 2 == 0 else -150.0)
+                    bars.append(Bar(symbol, base + timedelta(days=i), c, c * 1.01, c * 0.99, c, 200_000))
+                bars.append(Bar(symbol, datetime(2026, 12, 4, tzinfo=timezone.utc), 10_000, 10_100, 9_900, 10_000, 200_000))
+                bars.append(Bar(symbol, datetime(2026, 12, 7, tzinfo=timezone.utc), 10_100, 11_500, 10_050, 11_400, 800_000))
+                bars.append(Bar(symbol, datetime(2026, 12, 8, tzinfo=timezone.utc), 11_500, 11_900, 11_400, 11_800, 400_000))
+            else:
+                # Healthy moderate uptrend -> RSI ~ 55~65, prev_day +2%
+                for i in range(29):
+                    c = 10_000.0 + (i * 25.0) + (180.0 if i % 2 == 0 else -120.0)
+                    bars.append(Bar(symbol, base + timedelta(days=i), c, c * 1.01, c * 0.99, c, 150_000))
+                bars.append(Bar(symbol, datetime(2026, 12, 7, tzinfo=timezone.utc), 10_700, 10_950, 10_650, 10_900, 220_000))
+                bars.append(Bar(symbol, datetime(2026, 12, 8, tzinfo=timezone.utc), 11_000, 11_450, 10_950, 11_400, 450_000))
+            return bars[-limit:]
+
+    cands = [
+        ScreenedStock("053300", "과열RSI주", "KOSDAQ", 12_600.0, 5.4, 500_000, score=0.95),
+        ScreenedStock("888888", "전일상한가주", "KOSDAQ", 11_800.0, 4.0, 400_000, score=0.90),
+        ScreenedStock("328380", "건강돌파주", "KOSDAQ", 11_400.0, 4.6, 450_000, score=0.75),
+    ]
+    # When max_prev_day_return_pct is set, both high-RSI and prev-day surge are excluded
+    kept_strict = enrich_with_technical_analysis(
+        [ScreenedStock(c.symbol, c.name, c.market, c.price, c.change_pct, c.volume, score=c.score) for c in cands],
+        data_provider=OverheatProvider(),
+        today_date=today,
+        max_rsi=78.0,
+        max_prev_day_return_pct=10.0,
+    )
+    assert [s.symbol for s in kept_strict] == ["328380"]
+
+    # When max_prev_day_return_pct=None (allow prev-day limit-up) and judge by RSI + 5d disparity / BB excess:
+    # 053300 (RSI ~95) is still excluded, while non-overbought 888888 passes!
+    kept_overbought_only = enrich_with_technical_analysis(
+        [ScreenedStock(c.symbol, c.name, c.market, c.price, c.change_pct, c.volume, score=c.score) for c in cands],
+        data_provider=OverheatProvider(),
+        today_date=today,
+        max_rsi=78.0,
+        max_prev_day_return_pct=None,
+        max_disparity_5d_pct=20.0,
+        max_bb_upper_excess_pct=10.0,
+    )
+    assert "053300" not in [s.symbol for s in kept_overbought_only]
+    assert "888888" in [s.symbol for s in kept_overbought_only]
+    assert "328380" in [s.symbol for s in kept_overbought_only]
+
+
+def test_intraday_fakeout_entry_filter_skips_spike_reversal_and_picks_healthy(tmp_path):
+    from stockbot.technical import analyze_intraday_entry_quality
+
+    # 1) Fakeout spike reversal (like 053300 today: opened 11,020, spiked to 11,820, dropped to 10,980)
+    fakeout_bars = _make_minute_bars(
+        "053300",
+        [
+            (11_020, 11_500, 10_900, 11_340, 700_000),
+            (11_340, 11_820, 11_300, 11_750, 900_000),
+            (11_750, 11_780, 11_350, 11_370, 650_000),
+            (11_370, 11_400, 10_900, 10_980, 680_000),
+        ],
+    )
+    bad = analyze_intraday_entry_quality(fakeout_bars, current_price=10_980.0, day_open=11_020.0, day_high=11_820.0)
+    assert bad.passed is False
+    assert bad.above_open is False
+    assert bad.not_rejected_from_high is False
+
+    # 2) Healthy sustained breakout (above open, above VWAP, near high, above MA5)
+    healthy_bars = _make_minute_bars(
+        "328380",
+        [
+            (3_100, 3_200, 3_080, 3_180, 120_000),
+            (3_180, 3_280, 3_160, 3_260, 150_000),
+            (3_260, 3_350, 3_250, 3_330, 180_000),
+            (3_330, 3_400, 3_320, 3_380, 210_000),
+        ],
+    )
+    good = analyze_intraday_entry_quality(healthy_bars, current_price=3_380.0, day_open=3_100.0, day_high=3_400.0)
+    assert good.passed is True
+
+    # 3) Integration in DayTrader: skips fakeout #1 and buys healthy #2!
+    class EntryFilterData(FakeDataProvider):
+        def __init__(self, prices: Dict[str, float]) -> None:
+            super().__init__(prices)
+            self.minute_bars: Dict[str, List[Bar]] = {}
+
+        def get_bars(self, symbol: str, interval: str = "1d", limit: int = 60) -> List[Bar]:
+            if interval in {"1m", "minute", "intraday"}:
+                return list(self.minute_bars.get(symbol, []))[-limit:]
+            return super().get_bars(symbol, interval, limit)
+
+    data = EntryFilterData({"053300": 10_980.0, "328380": 3_380.0})
+    data.minute_bars["053300"] = fakeout_bars
+    data.minute_bars["328380"] = healthy_bars
+
+    # Also test smart hydration: 09:07 scan persisted -> restarted at 09:35 with SCAN_TIMES=08:35,09:20
+    store_path = str(tmp_path / "scans.json")
+    store = ScanHistoryStore(store_path)
+    store.save(
+        ScanSnapshot(
+            label="09:07",
+            scanned_at=datetime(2026, 12, 8, 9, 7, tzinfo=KST),
+            stocks=[ScreenedStock("053300", "뻥카주", "KOSDAQ", 11_530, 5.4, 500_000, score=0.9)],
+        ),
+        date_str="2026-12-08",
+    )
+
+    clock = [datetime(2026, 12, 8, 9, 35, tzinfo=KST)]
+    broker = PaperBroker(initial_cash=1_000_000.0, price_source=data.get_price)
+    screener = StubScreener(
+        {
+            "13:00": [
+                ScreenedStock("053300", "뻥카주", "KOSDAQ", 10_980, 3.0, 500_000, score=0.95),
+                ScreenedStock("328380", "건강주", "KOSDAQ", 3_380, 6.0, 450_000, score=0.80),
+            ],
+        }
+    )
+    cfg = Config(
+        broker="paper",
+        dry_run=False,
+        scan_times=["08:35", "09:20"],
+        morning_exit_time="10:30",
+        afternoon_buy_time="13:00",
+        afternoon_buy_end_time="14:00",
+        max_buy_count=1,
+        entry_filter_enabled=True,
+        entry_max_pullback_from_high_pct=2.5,
+        scan_store_path=store_path,
+    )
+    trader = DayTrader(
+        config=cfg,
+        broker=broker,
+        data_provider=data,
+        screener=screener,
+        now_fn=lambda: clock[0],
+    )
+
+    # At 09:35 -> 09:07 already ran today, so 09:20 morning buy must NOT duplicate!
+    r_am = trader.tick()
+    assert not any(a.startswith("morning_buy") for a in r_am["actions"])
+    assert broker.get_positions() == {}
+
+    # At 13:00 -> fakeout 053300 rejected, healthy 328380 bought!
+    clock[0] = datetime(2026, 12, 8, 13, 0, tzinfo=KST)
+    r_pm = trader.tick()
+    assert "afternoon_buy:1" in r_pm["actions"]
+    assert "053300" not in broker.get_positions()
+    assert "328380" in broker.get_positions()
+
+
+
 
 
 
