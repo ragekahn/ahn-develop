@@ -231,9 +231,10 @@ async function loadDaytradeStatus() {
       scanTimes.push(`${r.morning_exit_time}(오전종료)`);
     }
     if (r.afternoon_buy_time) {
+      const afBase = r.afternoon_prescan_time ? `${r.afternoon_prescan_time}→` : '';
       const afLabel = r.afternoon_buy_end_time
-        ? `${r.afternoon_buy_time}~${r.afternoon_buy_end_time}(오후)`
-        : `${r.afternoon_buy_time}(오후)`;
+        ? `${afBase}${r.afternoon_buy_time}~${r.afternoon_buy_end_time}(오후)`
+        : `${afBase}${r.afternoon_buy_time}(오후)`;
       scanTimes.push(afLabel);
     }
     if (r.evening_prep_time) {

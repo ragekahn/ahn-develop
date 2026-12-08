@@ -317,10 +317,12 @@ class TelegramCommandBot:
             st = self.daytrader.status_dict()
             td = st["today"]
             rules = st.get("rules") or {}
+            af_pre = rules.get("afternoon_prescan_time")
             af_time = rules.get("afternoon_buy_time")
             af_end = rules.get("afternoon_buy_end_time")
             af_rng = f"{af_time}~{af_end}" if (af_time and af_end) else af_time
-            af_str = f" 오후({af_rng}:{'✓' if td.get('afternoon_buy_done') else '·'})" if af_time else ""
+            af_pre_str = f" 점심({af_pre}:{'✓' if td.get('afternoon_prescan_done') else '·'})" if af_pre else ""
+            af_str = f"{af_pre_str} 오후({af_rng}:{'✓' if td.get('afternoon_buy_done') else '·'})" if af_time else af_pre_str
             m_exit = rules.get("morning_exit_time")
             m_str = f" 오전종료({m_exit}:{'✓' if td.get('morning_closed') else '·'})" if m_exit else ""
             cache_info = td.get("daily_cache") or {}

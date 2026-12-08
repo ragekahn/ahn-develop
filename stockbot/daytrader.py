@@ -231,6 +231,10 @@ class DayTrader:
         return (getattr(self.config, "morning_exit_time", "") or "").strip()
 
     @property
+    def afternoon_prescan_label(self) -> str:
+        return (getattr(self.config, "afternoon_prescan_time", "") or "").strip()
+
+    @property
     def afternoon_buy_label(self) -> str:
         return (getattr(self.config, "afternoon_buy_time", "") or "").strip()
 
@@ -269,6 +273,8 @@ class DayTrader:
                 self._completed_scans.add((day, self.second_scan_label))
                 self._buy_executed_dates.add(day)
 
+            if self.afternoon_prescan_label and self.store.get(self.afternoon_prescan_label, day) is not None:
+                self._completed_scans.add((day, self.afternoon_prescan_label))
             if self.afternoon_buy_label and self.store.get(self.afternoon_buy_label, day) is not None:
                 self._completed_scans.add((day, self.afternoon_buy_label))
                 self._afternoon_buy_executed_dates.add(day)
@@ -417,10 +423,12 @@ class DayTrader:
         day = self.today_str()
         first_lbl = self.first_scan_label
         second_lbl = self.second_scan_label
+        prescan_lbl = self.afternoon_prescan_label
         afternoon_lbl = self.afternoon_buy_label
         return {
             "first": self.store.get(first_lbl, day),
             "second": self.store.get(second_lbl, day),
+            "afternoon_prescan": self.store.get(prescan_lbl, day) if prescan_lbl else None,
             "afternoon": self.store.get(afternoon_lbl, day) if afternoon_lbl else None,
             "manual": self.store.get("manual", day),
             "latest": self.store.latest(),
@@ -445,17 +453,24 @@ class DayTrader:
     def get_afternoon_candidates(
         self, max_picks: Optional[int] = None
     ) -> List[ScreenedStock]:
-        """Return ranked afternoon buy candidates from the 14:00 scan (boosted if also strong at 09:00)."""
+        """Return ranked afternoon buy candidates comparing 12:30 prescan -> 13:00 scan.
+
+        Falls back to comparing against the morning 2nd scan when no midday
+        prescan snapshot exists.
+        """
         day = self.today_str()
-        afternoon_lbl = self.afternoon_buy_label or "14:00"
-        scan_morning = self.store.get(self.second_scan_label, day)
+        afternoon_lbl = self.afternoon_buy_label or "13:00"
+        prescan_lbl = self.afternoon_prescan_label
+        scan_base = self.store.get(prescan_lbl, day) if prescan_lbl else None
+        if scan_base is None:
+            scan_base = self.store.get(self.second_scan_label, day)
         scan_afternoon = self.store.get(afternoon_lbl, day)
         if scan_afternoon is None:
             scan_afternoon = self.store.get("manual", day)
         if scan_afternoon is None:
             return []
         return compare_scans(
-            scan_first=scan_morning,
+            scan_first=scan_base,
             scan_second=scan_afternoon,
             max_picks=max_picks,
             require_both_scans=False,
@@ -1097,13 +1112,18 @@ class DayTrader:
 
             records: List[DayTradeRecord] = []
             remaining_slots = len(to_buy)
+            base_lbl = (
+                self.afternoon_prescan_label
+                if (self.afternoon_prescan_label and self.store.get(self.afternoon_prescan_label, day) is not None)
+                else self.second_scan_label
+            )
             for cand in to_buy:
                 total_cap, first_cap = self._tranche_order_cap(
                     order_cap, account, remaining_slots
                 )
                 prefix = f"[1차 {first_pct}%] " if split_on else ""
                 tag = (
-                    f"{prefix}오후({label}) 연속강세 (+{cand.change_pct:.2f}%, Δ{cand.momentum_delta_pct:+.2f}%p)"
+                    f"{prefix}{base_lbl}→{label} 오후가속 (+{cand.change_pct:.2f}%, Δ{cand.momentum_delta_pct:+.2f}%p)"
                     if cand.matched_both_scans and cand.momentum_delta_pct is not None
                     else f"{prefix}오후({label}) 급등주 (+{cand.change_pct:.2f}%, 거래량 {cand.volume:,d})"
                 )
@@ -1727,8 +1747,36 @@ class DayTrader:
                 m_exits = self.liquidate_morning_positions()
                 actions.append(f"morning_exit:{len(m_exits)}")
 
-            # 2b) Optional afternoon (13:00~14:00 KST) conditional scan + split auto-buy
+            # 2b) Optional midday pre-scan (e.g. 12:30 KST) for 12:30 -> 13:00 afternoon momentum comparison
+            prescan_lbl = self.afternoon_prescan_label
             afternoon_lbl = self.afternoon_buy_label
+            if prescan_lbl:
+                t_prescan = _parse_hhmm(prescan_lbl, (12, 30))
+                t_prescan_end = (
+                    _parse_hhmm(afternoon_lbl, (13, 0)) if afternoon_lbl else t_liq
+                )
+                prescan_key = (day, prescan_lbl)
+                prescan_last = self._empty_scan_last_ts.get(prescan_key)
+                prescan_ready = (
+                    prescan_last is None or (now - prescan_last).total_seconds() >= 15
+                )
+                if (
+                    t_prescan <= t_now < t_prescan_end
+                    and prescan_key not in self._completed_scans
+                    and prescan_ready
+                ):
+                    try:
+                        self.run_scan(label=prescan_lbl, scheduled=True)
+                        actions.append(
+                            f"scan:{prescan_lbl}"
+                            if prescan_key in self._completed_scans
+                            else f"scan_retry:{prescan_lbl}"
+                        )
+                    except Exception as exc:
+                        _log.error("Scheduled %s afternoon prescan failed: %s", prescan_lbl, exc)
+                        actions.append(f"scan_error:{prescan_lbl}")
+
+            # 2c) Optional afternoon (13:00~14:00 KST) conditional scan + split auto-buy
             if afternoon_lbl:
                 t_afternoon = _parse_hhmm(afternoon_lbl, (13, 0))
                 afternoon_end_lbl = self.afternoon_buy_end_label
@@ -1879,6 +1927,7 @@ class DayTrader:
                 "rules": {
                     "scan_times": list(self.config.scan_times),
                     "morning_exit_time": self.morning_exit_label or None,
+                    "afternoon_prescan_time": self.afternoon_prescan_label or None,
                     "afternoon_buy_time": self.afternoon_buy_label or None,
                     "afternoon_buy_end_time": self.afternoon_buy_end_label or None,
                     "afternoon_max_buy_count": (
@@ -1941,6 +1990,10 @@ class DayTrader:
                     "second_scan_done": (day, self.second_scan_label) in self._completed_scans,
                     "morning_buy_done": day in self._buy_executed_dates,
                     "morning_closed": day in self._morning_closed_dates,
+                    "afternoon_prescan_done": bool(
+                        self.afternoon_prescan_label
+                        and (day, self.afternoon_prescan_label) in self._completed_scans
+                    ),
                     "afternoon_scan_done": bool(
                         self.afternoon_buy_label
                         and (day, self.afternoon_buy_label) in self._completed_scans

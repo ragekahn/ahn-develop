@@ -107,6 +107,7 @@ class Config:
     timezone: str = "Asia/Seoul"
     scan_times: List[str] = field(default_factory=lambda: ["08:35", "09:07"])
     morning_exit_time: str = ""  # optional KST HH:MM to close morning positions (e.g. "10:30", "" disables)
+    afternoon_prescan_time: str = ""  # optional KST HH:MM midday pre-scan for 12:30->13:00 afternoon momentum comparison
     afternoon_buy_time: str = ""  # optional KST HH:MM for 2nd intraday scan+buy start (e.g. "13:00", "" disables)
     afternoon_buy_end_time: str = ""  # optional KST HH:MM end of afternoon entry window (e.g. "14:00")
     afternoon_max_buy_count: int = 0  # <=0 falls back to max_buy_count
@@ -223,6 +224,7 @@ class Config:
             timezone=os.getenv("TIMEZONE", "Asia/Seoul").strip() or "Asia/Seoul",
             scan_times=scan_times,
             morning_exit_time=os.getenv("MORNING_EXIT_TIME", "").strip(),
+            afternoon_prescan_time=os.getenv("AFTERNOON_PRESCAN_TIME", "").strip(),
             afternoon_buy_time=os.getenv("AFTERNOON_BUY_TIME", "").strip(),
             afternoon_buy_end_time=os.getenv("AFTERNOON_BUY_END_TIME", "").strip(),
             afternoon_max_buy_count=_env_int("AFTERNOON_MAX_BUY_COUNT", 0),

@@ -158,6 +158,7 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                         "dry_run": cfg.dry_run,
                         "scan_times": list(cfg.scan_times),
                         "morning_exit_time": (cfg.morning_exit_time or None),
+                        "afternoon_prescan_time": (cfg.afternoon_prescan_time or None),
                         "afternoon_buy_time": (cfg.afternoon_buy_time or None),
                         "afternoon_buy_end_time": (cfg.afternoon_buy_end_time or None),
                         "afternoon_max_order_value": cfg.afternoon_max_order_value,

@@ -2281,6 +2281,59 @@ def test_intraday_fakeout_entry_filter_skips_spike_reversal_and_picks_healthy(tm
     assert "328380" in broker.get_positions()
 
 
+def test_afternoon_1230_prescan_to_1300_momentum_acceleration():
+    clock = [datetime(2026, 12, 8, 12, 30, tzinfo=KST)]
+    data = FakeDataProvider({"400001": 10_000.0, "400002": 10_000.0})
+    broker = PaperBroker(initial_cash=1_000_000.0, price_source=data.get_price)
+    screener = StubScreener(
+        {
+            "12:30": [
+                ScreenedStock("400002", "오전피크약화주", "KOSDAQ", 10_000, 7.5, 500_000, score=0.92),
+                ScreenedStock("400001", "오후가속주", "KOSDAQ", 9_500, 3.0, 200_000, score=0.78),
+            ],
+            "13:00": [
+                ScreenedStock("400002", "오전피크약화주", "KOSDAQ", 9_800, 5.5, 550_000, score=0.80),
+                ScreenedStock("400001", "오후가속주", "KOSDAQ", 10_000, 8.2, 750_000, score=0.86),
+            ],
+        }
+    )
+    cfg = Config(
+        broker="paper",
+        dry_run=False,
+        scan_times=["08:35", "09:20"],
+        morning_exit_time="10:30",
+        afternoon_prescan_time="12:30",
+        afternoon_buy_time="13:00",
+        afternoon_buy_end_time="14:00",
+        max_buy_count=1,
+    )
+    trader = DayTrader(
+        config=cfg,
+        broker=broker,
+        data_provider=data,
+        screener=screener,
+        now_fn=lambda: clock[0],
+    )
+    trader._buy_executed_dates.add("2026-12-08")
+    trader._morning_closed_dates.add("2026-12-08")
+
+    # 12:30 -> midday prescan only (no buy yet)
+    r_pre = trader.tick()
+    assert "scan:12:30" in r_pre["actions"]
+    assert not any(a.startswith("afternoon_buy") for a in r_pre["actions"])
+    assert trader.status_dict()["today"]["afternoon_prescan_done"] is True
+
+    # 13:00 -> compares 12:30 -> 13:00, buys accelerating 400001 (+5.2%p, 3.75x vol) over fading 400002!
+    clock[0] = datetime(2026, 12, 8, 13, 0, tzinfo=KST)
+    r_pm = trader.tick()
+    assert "scan:13:00" in r_pm["actions"]
+    assert "afternoon_buy:1" in r_pm["actions"]
+    assert "400001" in broker.get_positions()
+    assert "400002" not in broker.get_positions()
+    assert any("12:30→13:00 오후가속" in rec.reason for rec in trader.trade_log)
+
+
+
 
 
 
