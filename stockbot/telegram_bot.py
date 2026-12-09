@@ -332,14 +332,32 @@ class TelegramCommandBot:
                 else ""
             )
             addon_cnt = len(td.get("pending_split_addons") or [])
+            ai_on = bool(rules.get("ai_advisor_enabled"))
+            cont_on = bool(rules.get("continuous_trading_enabled"))
+            ai_line = (
+                f"\n- AI 하이브리드: ON ({rules.get('ai_advisor_backend')}/{rules.get('ai_advisor_model')})"
+                if ai_on
+                else ""
+            )
+            if cont_on:
+                progress_line = (
+                    f"- 진행: 장중상시({rules.get('continuous_start_time')}~{rules.get('continuous_end_time')}) "
+                    f"회전 {td.get('daily_trades_used', 0)}/{rules.get('max_daily_trades', 3)}회 "
+                    f"{'[일일손실중단] ' if td.get('daily_loss_halted') else ''}"
+                    f"청산({'✓' if td['liquidated'] else '·'}){cache_str}"
+                )
+            else:
+                progress_line = (
+                    f"- 진행: 8시({'✓' if td['first_scan_done'] else '·'}) 9시({'✓' if td['second_scan_done'] else '·'}) "
+                    f"매수({'✓' if td['morning_buy_done'] else '·'}){m_str}{af_str} 청산({'✓' if td['liquidated'] else '·'}){cache_str}"
+                )
             return (
                 f"📌 stockbot 상태\n"
                 f"- 브로커: {st['broker']}\n"
                 f"- 주문모드: {'DRY_RUN (모의)' if st['dry_run'] else 'LIVE (실주문)'}\n"
-                f"- 스케줄러: {'실행 중' if st['scheduler_running'] else '중지'}\n"
+                f"- 스케줄러: {'실행 중' if st['scheduler_running'] else '중지'}{ai_line}\n"
                 f"- 당일매매 종목: {len(td['day_symbols'])}개 (2차 추가매수 대기 {addon_cnt}건) | 장기보유: {td['long_term_count']}개\n"
-                f"- 진행: 8시({'✓' if td['first_scan_done'] else '·'}) 9시({'✓' if td['second_scan_done'] else '·'}) "
-                f"매수({'✓' if td['morning_buy_done'] else '·'}){m_str}{af_str} 청산({'✓' if td['liquidated'] else '·'}){cache_str}\n"
+                f"{progress_line}\n"
                 f"- 최근 이벤트: {st['last_event']}"
             )
 

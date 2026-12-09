@@ -99,7 +99,8 @@ class Config:
     stop_loss_min_signals: int = 2  # minimum intraday breakdown signals (1~4) required to execute soft stop-loss
     stop_loss_require_volume: bool = True  # require high-volume bearish selloff (투매) to trigger soft stop-loss
     order_type: str = "limit"  # "limit" (KRX marketable limit w/ slippage guard) | "market"
-    slippage_pct: float = 0.008  # +/- 0.8% marketable limit buffer to prevent bad fills & KIS upper-limit margin rejections
+    slippage_pct: float = 0.008  # +/- 0.8% marketable limit buffer (used for SELL limit or BUY if buy_limit_offset_pct is None)
+    buy_limit_offset_pct: Optional[float] = None  # optional signed BUY limit offset (e.g. -0.002 = 0.2% pullback bid; None -> +slippage_pct)
 
     dry_run: bool = True  # when True, signals are logged but no orders placed
 
@@ -141,6 +142,37 @@ class Config:
     max_bb_upper_excess_pct: Optional[float] = None  # optional Bollinger upper-band excess % cap (e.g. 10.0)
     entry_filter_enabled: bool = False  # if True, verify 1m intraday anti-fakeout checks (above open/VWAP/MA5, no high rejection) before buying
     entry_max_pullback_from_high_pct: float = 2.5  # max allowed % drop from intraday high at entry time
+    entry_min_pullback_from_high_pct: float = 0.0  # min required % pullback from intraday high (e.g. 0.5 avoids buying exact top tick)
+    entry_max_recent_spike_pct: float = 0.0  # reject if last 2m spiked >= this % (e.g. 1.5 blocks chasing big green candle; <=0 disables)
+    entry_max_vwap_stretch_pct: float = 0.0  # reject if price is > this % above intraday VWAP (e.g. 2.0 forces entry near VWAP; <=0 disables)
+    # --- Early-Breakout, Top-Down Sector-First, Continuous Intraday & Hybrid AI Advisor ---
+    sector_first_enabled: bool = False  # if True, screen today's leading sectors/themes first (top-down) before picking stocks
+    sector_strict_only: bool = False  # False (Option 1): prioritize leading sectors w/ bonus & AI context; True (Option 2): strict leading-sector only
+    sector_top_k: int = 5  # number of top leading sectors/themes to scan
+    sector_min_change_pct: float = 1.5  # minimum sector average return % to qualify as leading
+    sector_min_rise_ratio: float = 0.55  # minimum fraction of rising stocks in sector (0.55 = 55%)
+    sector_bonus: float = 0.25  # score bonus for stocks inside a leading sector (plus follower bonus when leader is strong)
+    early_breakout_mode: bool = False  # if True, prefer early breakouts (+2.5%~+8.5% w/ volume) over overheated top movers
+    early_breakout_min_pct: float = 2.5
+    early_breakout_max_pct: float = 8.5
+    continuous_trading_enabled: bool = False  # if True, continuously monitor & trade during intraday window when cash is free
+    continuous_start_time: str = "09:20"
+    continuous_end_time: str = "14:40"
+    continuous_scan_interval_seconds: int = 60
+    max_daily_trades: int = 3  # max entry rounds per day in continuous mode (<=0 disables limit)
+    reentry_cooldown_seconds: int = 300  # minimum cooldown after exit before next entry (5 min)
+    daily_loss_limit_pct: float = 0.07  # halt new entries for the day once realized loss <= -7% (<=0 disables)
+    dynamic_tp_enabled: bool = False  # if True, activate AI + trailing-stop profit management from +3% instead of rigid TP
+    dynamic_tp_activate_pct: float = 0.03  # +3.0% activates dynamic profit exit & trailing stop
+    trailing_stop_pct: float = 0.015  # -1.5% pullback from peak triggers immediate trailing profit exit
+    ai_advisor_enabled: bool = False  # if True, consult AIAdvisor on 1m bars for entry/pullback/exit decisions
+    ai_advisor_backend: str = "agy"  # agy | openai | anthropic | ollama
+    ai_advisor_model: str = "Gemini 4 Carbon (Low)"
+    ai_advisor_timeout_seconds: int = 25
+    ai_min_confidence: float = 0.60
+    ai_eval_cooldown_seconds: int = 45
+    ai_entry_fallback_buy: bool = False  # False (fail-closed): skip BUY if AI call fails/times out
+    ai_advisor_agy_bin: str = ""
     monitor_interval_seconds: int = 5
     unfilled_cancel_seconds: int = 60  # auto-cancel unfilled BUY limit orders after N seconds (<=0 disables)
     daytrade_liquidate_all: bool = False  # False = only liquidate symbols bought today
@@ -220,6 +252,11 @@ class Config:
                 else "limit"
             ),
             slippage_pct=max(0.0, _env_float("SLIPPAGE_PCT", 0.008)),
+            buy_limit_offset_pct=(
+                float(v)
+                if (v := os.getenv("BUY_LIMIT_OFFSET_PCT", "").strip())
+                else None
+            ),
             dry_run=_env_bool("DRY_RUN", True),
             timezone=os.getenv("TIMEZONE", "Asia/Seoul").strip() or "Asia/Seoul",
             scan_times=scan_times,
@@ -284,6 +321,47 @@ class Config:
             entry_max_pullback_from_high_pct=max(
                 0.5, _env_float("ENTRY_MAX_PULLBACK_FROM_HIGH_PCT", 2.5)
             ),
+            entry_min_pullback_from_high_pct=max(
+                0.0, _env_float("ENTRY_MIN_PULLBACK_FROM_HIGH_PCT", 0.0)
+            ),
+            entry_max_recent_spike_pct=max(
+                0.0, _env_float("ENTRY_MAX_RECENT_SPIKE_PCT", 0.0)
+            ),
+            entry_max_vwap_stretch_pct=max(
+                0.0, _env_float("ENTRY_MAX_VWAP_STRETCH_PCT", 0.0)
+            ),
+            sector_first_enabled=_env_bool("SECTOR_FIRST_ENABLED", False),
+            sector_strict_only=_env_bool("SECTOR_STRICT_ONLY", False),
+            sector_top_k=max(1, _env_int("SECTOR_TOP_K", 5)),
+            sector_min_change_pct=max(0.0, _env_float("SECTOR_MIN_CHANGE_PCT", 1.5)),
+            sector_min_rise_ratio=max(0.0, min(1.0, _env_float("SECTOR_MIN_RISE_RATIO", 0.55))),
+            sector_bonus=max(0.0, min(0.6, _env_float("SECTOR_BONUS", 0.25))),
+            early_breakout_mode=_env_bool("EARLY_BREAKOUT_MODE", False),
+            early_breakout_min_pct=max(0.5, _env_float("EARLY_BREAKOUT_MIN_PCT", 2.5)),
+            early_breakout_max_pct=max(2.0, _env_float("EARLY_BREAKOUT_MAX_PCT", 8.5)),
+            continuous_trading_enabled=_env_bool("CONTINUOUS_TRADING_ENABLED", False),
+            continuous_start_time=os.getenv("CONTINUOUS_START_TIME", "09:20").strip() or "09:20",
+            continuous_end_time=os.getenv("CONTINUOUS_END_TIME", "14:40").strip() or "14:40",
+            continuous_scan_interval_seconds=max(
+                10, _env_int("CONTINUOUS_SCAN_INTERVAL_SECONDS", 60)
+            ),
+            max_daily_trades=_env_int("MAX_DAILY_TRADES", 3),
+            reentry_cooldown_seconds=max(0, _env_int("REENTRY_COOLDOWN_SECONDS", 300)),
+            daily_loss_limit_pct=max(0.0, _env_float("DAILY_LOSS_LIMIT_PCT", 0.07)),
+            dynamic_tp_enabled=_env_bool("DYNAMIC_TP_ENABLED", False),
+            dynamic_tp_activate_pct=max(0.005, _env_float("DYNAMIC_TP_ACTIVATE_PCT", 0.03)),
+            trailing_stop_pct=max(0.003, _env_float("TRAILING_STOP_PCT", 0.015)),
+            ai_advisor_enabled=_env_bool("AI_ADVISOR_ENABLED", False),
+            ai_advisor_backend=os.getenv("AI_ADVISOR_BACKEND", "agy").strip().lower() or "agy",
+            ai_advisor_model=(
+                os.getenv("AI_ADVISOR_MODEL", "Gemini 4 Carbon (Low)").strip()
+                or "Gemini 4 Carbon (Low)"
+            ),
+            ai_advisor_timeout_seconds=max(5, _env_int("AI_ADVISOR_TIMEOUT_SECONDS", 25)),
+            ai_min_confidence=max(0.0, min(1.0, _env_float("AI_MIN_CONFIDENCE", 0.60))),
+            ai_eval_cooldown_seconds=max(5, _env_int("AI_EVAL_COOLDOWN_SECONDS", 45)),
+            ai_entry_fallback_buy=_env_bool("AI_ENTRY_FALLBACK_BUY", False),
+            ai_advisor_agy_bin=_expand_path(os.getenv("AI_ADVISOR_AGY_BIN", "")),
             monitor_interval_seconds=_env_int("MONITOR_INTERVAL_SECONDS", 5),
             unfilled_cancel_seconds=_env_int("UNFILLED_CANCEL_SECONDS", 60),
             daytrade_liquidate_all=_env_bool("DAYTRADE_LIQUIDATE_ALL", False),

@@ -765,6 +765,8 @@ class EntryQualityAnalysis:
     not_rejected_from_high: bool = True
     short_trend_ok: bool = True
     pullback_from_high_pct: float = 0.0
+    vwap_stretch_pct: float = 0.0
+    recent_spike_pct: float = 0.0
     vwap: Optional[float] = None
     ma5: Optional[float] = None
     day_open: Optional[float] = None
@@ -782,6 +784,8 @@ class EntryQualityAnalysis:
             "not_rejected_from_high": self.not_rejected_from_high,
             "short_trend_ok": self.short_trend_ok,
             "pullback_from_high_pct": round(self.pullback_from_high_pct, 2),
+            "vwap_stretch_pct": round(self.vwap_stretch_pct, 2),
+            "recent_spike_pct": round(self.recent_spike_pct, 2),
             "vwap": round(self.vwap, 2) if self.vwap is not None else None,
             "ma5": round(self.ma5, 2) if self.ma5 is not None else None,
             "day_open": round(self.day_open, 2) if self.day_open is not None else None,
@@ -797,6 +801,9 @@ def analyze_intraday_entry_quality(
     day_open: Optional[float] = None,
     day_high: Optional[float] = None,
     max_pullback_from_high_pct: float = 2.5,
+    min_pullback_from_high_pct: float = 0.0,
+    max_recent_spike_pct: float = 0.0,
+    max_vwap_stretch_pct: float = 0.0,
 ) -> EntryQualityAnalysis:
     """Reject morning/intraday fakeout spikes right before submitting a BUY order.
 
@@ -855,7 +862,17 @@ def analyze_intraday_entry_quality(
     )
 
     pullback_pct = ((eff_high - cur) / eff_high * 100.0) if eff_high > 0 else 0.0
+    vwap_stretch_pct = ((cur - vwap) / vwap * 100.0) if vwap > 0 else 0.0
+    # Recent 1~2 minute vertical spike % (to avoid chasing a fresh big green candle peak)
+    spike_ref_open = opens[-2] if n >= 2 and opens[-2] > 0 else opens[-1]
+    recent_2m_spike = ((cur - spike_ref_open) / spike_ref_open * 100.0) if spike_ref_open > 0 else 0.0
+    recent_1m_spike = ((cur - opens[-1]) / opens[-1] * 100.0) if opens[-1] > 0 else 0.0
+    recent_spike_pct = max(recent_1m_spike, recent_2m_spike)
+
     max_pb = max(0.5, float(max_pullback_from_high_pct))
+    min_pb = max(0.0, float(min_pullback_from_high_pct or 0.0))
+    max_spike = max(0.0, float(max_recent_spike_pct or 0.0))
+    max_vwap_ext = max(0.0, float(max_vwap_stretch_pct or 0.0))
 
     reasons: List[str] = []
     above_open = cur >= eff_open if eff_open > 0 else True
@@ -865,10 +882,17 @@ def analyze_intraday_entry_quality(
     above_vwap = cur >= vwap * 0.998 if vwap > 0 else True
     if not above_vwap:
         reasons.append(f"VWAP({vwap:,.0f}) 이탈")
+    elif max_vwap_ext > 0 and vwap_stretch_pct > max_vwap_ext:
+        reasons.append(f"VWAP 과이격(+{vwap_stretch_pct:.1f}% > +{max_vwap_ext:.1f}%)")
 
     not_rejected = pullback_pct <= max_pb
     if not not_rejected:
         reasons.append(f"고점대비 -{pullback_pct:.1f}% 밀림")
+    elif min_pb > 0 and pullback_pct < min_pb:
+        reasons.append(f"꼭지 추격 금지(고점대비 -{pullback_pct:.2f}% < -{min_pb:.1f}% 눌림 대기)")
+
+    if max_spike > 0 and recent_spike_pct >= max_spike:
+        reasons.append(f"직전 급등 양봉 추격 금지(최근 +{recent_spike_pct:.1f}% 급등)")
 
     above_ma5 = (ma5 is None) or (cur >= ma5 * 0.995)
     short_trend_ok = bool(above_ma5 and not vol_selloff and not two_red_falling)
@@ -881,9 +905,9 @@ def analyze_intraday_entry_quality(
 
     passed = len(reasons) == 0
     summary = (
-        f"진입 통과 (VWAP {vwap:,.0f} 위, 고점대비 -{pullback_pct:.1f}%)"
+        f"눌림 지지 진입 통과 (VWAP {vwap:,.0f} +{vwap_stretch_pct:.1f}%, 고점대비 -{pullback_pct:.1f}%)"
         if passed
-        else f"뻥카 필터 차단 ({', '.join(reasons)})"
+        else f"뻥카/추격 필터 차단 ({', '.join(reasons)})"
     )
     return EntryQualityAnalysis(
         bars_count=n,
@@ -894,10 +918,160 @@ def analyze_intraday_entry_quality(
         not_rejected_from_high=not_rejected,
         short_trend_ok=short_trend_ok,
         pullback_from_high_pct=pullback_pct,
+        vwap_stretch_pct=vwap_stretch_pct,
+        recent_spike_pct=recent_spike_pct,
         vwap=vwap,
         ma5=ma5,
         day_open=eff_open,
         day_high=eff_high,
         reject_reasons=reasons,
+        summary=summary,
+    )
+
+
+@dataclass
+class ProfitExitAnalysis:
+    """Intraday dynamic take-profit & trailing-stop evaluation on 1-minute bars."""
+
+    bars_count: int = 0
+    data_available: bool = False
+    activated: bool = False
+    trailing_triggered: bool = False
+    should_sell: bool = False
+    return_pct: float = 0.0
+    peak_return_pct: float = 0.0
+    drawdown_from_peak_pct: float = 0.0
+    vwap: Optional[float] = None
+    ma5: Optional[float] = None
+    upper_wick_rejection: bool = False
+    below_ma5: bool = False
+    volume_selloff: bool = False
+    exhaustion_signals: List[str] = field(default_factory=list)
+    summary: str = ""
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "bars_count": self.bars_count,
+            "data_available": self.data_available,
+            "activated": self.activated,
+            "trailing_triggered": self.trailing_triggered,
+            "should_sell": self.should_sell,
+            "return_pct": round(self.return_pct, 2),
+            "peak_return_pct": round(self.peak_return_pct, 2),
+            "drawdown_from_peak_pct": round(self.drawdown_from_peak_pct, 2),
+            "vwap": round(self.vwap, 2) if self.vwap is not None else None,
+            "ma5": round(self.ma5, 2) if self.ma5 is not None else None,
+            "upper_wick_rejection": self.upper_wick_rejection,
+            "below_ma5": self.below_ma5,
+            "volume_selloff": self.volume_selloff,
+            "exhaustion_signals": list(self.exhaustion_signals),
+            "summary": self.summary,
+        }
+
+
+def analyze_intraday_profit_exit(
+    bars: Sequence[Bar],
+    current_price: float,
+    avg_price: float,
+    peak_price: float,
+    activate_pct: float = 0.03,
+    trailing_drop_pct: float = 0.015,
+) -> ProfitExitAnalysis:
+    """Evaluate dynamic profit exit once a position reaches *activate_pct* (e.g. +3%).
+
+    - **Hard trailing stop**: once peak return >= ``activate_pct``, if price
+      drops >= ``trailing_drop_pct`` (e.g. -1.5%) from ``peak_price``,
+      ``trailing_triggered=True`` and ``should_sell=True`` unconditionally.
+    - **Exhaustion cues (for AI & quantitative fallback)**: detects long upper
+      wick rejection, 5-min MA break, VWAP loss, or heavy red volume bar at peak.
+    """
+    if avg_price <= 0 or current_price <= 0:
+        return ProfitExitAnalysis(summary="기준가 오류")
+
+    cur = float(current_price)
+    avg = float(avg_price)
+    peak = max(float(peak_price or 0.0), cur, avg)
+    ret_ratio = (cur - avg) / avg
+    peak_ratio = (peak - avg) / avg
+    dd_ratio = ((peak - cur) / peak) if peak > 0 else 0.0
+
+    act_thr = max(0.005, float(activate_pct))
+    trail_thr = max(0.003, float(trailing_drop_pct))
+    activated = peak_ratio >= act_thr
+    trailing_triggered = bool(activated and dd_ratio >= trail_thr)
+
+    n = len(bars)
+    vwap: Optional[float] = None
+    ma5: Optional[float] = None
+    upper_wick_rej = False
+    below_ma5 = False
+    vol_selloff = False
+    signals: List[str] = []
+
+    if n >= 3:
+        opens = [float(b.open) for b in bars]
+        highs = [float(b.high) for b in bars]
+        lows = [float(b.low) for b in bars]
+        closes = [float(b.close) for b in bars]
+        volumes = [max(0.0, float(b.volume)) for b in bars]
+        closes[-1] = cur
+        highs[-1] = max(highs[-1], cur)
+        lows[-1] = min(lows[-1], cur)
+
+        total_vol = sum(volumes)
+        if total_vol > 0:
+            vwap = sum(((h + l + c) / 3.0) * v for h, l, c, v in zip(highs, lows, closes, volumes)) / total_vol
+        else:
+            vwap = sum(closes) / n
+
+        ma5 = sma_series(closes, min(5, n))[-1]
+        if ma5 is not None and cur < ma5 * 0.997:
+            below_ma5 = True
+            signals.append("5분선 이탈")
+
+        bar_range = highs[-1] - lows[-1]
+        upper_wick = highs[-1] - max(opens[-1], closes[-1])
+        if bar_range > 0 and (upper_wick / bar_range) >= 0.55 and (upper_wick / highs[-1]) >= 0.008:
+            upper_wick_rej = True
+            signals.append("고점 윗꼬리 저항")
+
+        prior_vols = volumes[:-1]
+        avg_vol = (sum(prior_vols) / len(prior_vols)) if prior_vols else 0.0
+        if closes[-1] < opens[-1] and avg_vol > 0 and (volumes[-1] / avg_vol) >= 1.5:
+            vol_selloff = True
+            signals.append(f"고점 매도거래량 급증({volumes[-1] / avg_vol:.1f}배)")
+
+        if vwap is not None and cur < vwap:
+            signals.append("VWAP 이탈")
+
+    # Quantitative fallback sell trigger: trailing stop OR 2+ exhaustion signals while in profit
+    should_sell = bool(trailing_triggered or (activated and ret_ratio > 0 and len(signals) >= 2))
+    if trailing_triggered:
+        summary = (
+            f"트레일링 익절 도달 (고점 {peak_ratio * 100:+.2f}% → 현재 {ret_ratio * 100:+.2f}%, "
+            f"고점대비 -{dd_ratio * 100:.2f}%)"
+        )
+    elif activated and signals:
+        summary = f"수익 구간 모멘텀 둔화 주의 ({ret_ratio * 100:+.2f}% | {', '.join(signals)})"
+    elif activated:
+        summary = f"수익 구간 강세 유지 ({ret_ratio * 100:+.2f}%, 고점대비 -{dd_ratio * 100:.2f}%)"
+    else:
+        summary = f"동적 익절 대기 ({ret_ratio * 100:+.2f}% < +{act_thr * 100:.1f}%)"
+
+    return ProfitExitAnalysis(
+        bars_count=n,
+        data_available=n >= 3,
+        activated=activated,
+        trailing_triggered=trailing_triggered,
+        should_sell=should_sell,
+        return_pct=ret_ratio * 100.0,
+        peak_return_pct=peak_ratio * 100.0,
+        drawdown_from_peak_pct=dd_ratio * 100.0,
+        vwap=vwap,
+        ma5=ma5,
+        upper_wick_rejection=upper_wick_rej,
+        below_ma5=below_ma5,
+        volume_selloff=vol_selloff,
+        exhaustion_signals=signals,
         summary=summary,
     )

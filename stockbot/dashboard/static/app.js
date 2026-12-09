@@ -226,38 +226,55 @@ async function loadDaytradeStatus() {
     }
 
     const r = st.rules || {};
-    const scanTimes = [...(r.scan_times || ['08:00', '09:00'])];
-    if (r.morning_exit_time) {
-      scanTimes.push(`${r.morning_exit_time}(오전종료)`);
-    }
-    if (r.afternoon_buy_time) {
-      const afBase = r.afternoon_prescan_time ? `${r.afternoon_prescan_time}→` : '';
-      const afLabel = r.afternoon_buy_end_time
-        ? `${afBase}${r.afternoon_buy_time}~${r.afternoon_buy_end_time}(오후)`
-        : `${afBase}${r.afternoon_buy_time}(오후)`;
-      scanTimes.push(afLabel);
+    const scanTimes = [];
+    if (r.continuous_trading_enabled) {
+      const firstScan = (r.scan_times && r.scan_times[0]) ? `${r.scan_times[0]}(장전)` : '';
+      if (firstScan) scanTimes.push(firstScan);
+      scanTimes.push(`${r.continuous_start_time || '09:05'}~${r.continuous_end_time || '14:40'}(상시${r.ai_advisor_enabled ? '·AI' : ''})`);
+    } else {
+      scanTimes.push(...(r.scan_times || ['08:00', '09:00']));
+      if (r.morning_exit_time) {
+        scanTimes.push(`${r.morning_exit_time}(오전종료)`);
+      }
+      if (r.afternoon_buy_time) {
+        const afBase = r.afternoon_prescan_time ? `${r.afternoon_prescan_time}→` : '';
+        const afLabel = r.afternoon_buy_end_time
+          ? `${afBase}${r.afternoon_buy_time}~${r.afternoon_buy_end_time}(오후)`
+          : `${afBase}${r.afternoon_buy_time}(오후)`;
+        scanTimes.push(afLabel);
+      }
     }
     if (r.evening_prep_time) {
       scanTimes.push(`${r.evening_prep_time}(사전분석)`);
     }
     $('rule-scans').textContent = scanTimes.join(' · ');
+    const tpText = r.dynamic_tp_enabled
+      ? `+${r.dynamic_tp_activate_pct ?? 3}%(AI·트레일-${r.trailing_stop_pct ?? 1.5}%)`
+      : `+${r.take_profit_pct ?? 5}%`;
     const slText = (r.stop_loss_analysis_enabled && r.hard_stop_loss_pct > (r.stop_loss_pct ?? 3))
       ? `-${r.stop_loss_pct ?? 3}%(분석) · -${r.hard_stop_loss_pct}%(강제)`
       : `-${r.stop_loss_pct ?? 3}%`;
-    $('rule-tpsl').textContent = `+${r.take_profit_pct ?? 5}% / ${slText}`;
+    $('rule-tpsl').textContent = `${tpText} / ${slText}`;
     $('rule-liq').textContent = `${r.liquidation_time || '15:15'} KST`;
 
     const td = st.today || {};
-    const marks = [
-      `8시${td.first_scan_done ? '✓' : '·'}`,
-      `9시${td.second_scan_done ? '✓' : '·'}`,
-      `매수${td.morning_buy_done ? '✓' : '·'}`,
-    ];
-    if (r.morning_exit_time) {
-      marks.push(`오전종료${td.morning_closed ? '✓' : '·'}`);
-    }
-    if (r.afternoon_buy_time) {
-      marks.push(`오후${td.afternoon_buy_done ? '✓' : '·'}`);
+    const marks = [];
+    if (r.continuous_trading_enabled) {
+      marks.push(`8시${td.first_scan_done ? '✓' : '·'}`);
+      marks.push(`회전 ${td.daily_trades_used ?? 0}/${r.max_daily_trades || '∞'}`);
+      if (td.daily_loss_halted) marks.push('손실중단!');
+    } else {
+      marks.push(
+        `8시${td.first_scan_done ? '✓' : '·'}`,
+        `9시${td.second_scan_done ? '✓' : '·'}`,
+        `매수${td.morning_buy_done ? '✓' : '·'}`,
+      );
+      if (r.morning_exit_time) {
+        marks.push(`오전종료${td.morning_closed ? '✓' : '·'}`);
+      }
+      if (r.afternoon_buy_time) {
+        marks.push(`오후${td.afternoon_buy_done ? '✓' : '·'}`);
+      }
     }
     marks.push(`청산${td.liquidated ? '✓' : '·'}`);
     if (r.evening_prep_time) {

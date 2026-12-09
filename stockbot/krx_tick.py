@@ -113,3 +113,47 @@ def compute_marketable_limit_price(
 
     # Non-KRX (e.g. USD stocks): round to 2 decimal places
     return round(max(0.01, raw), 2)
+
+
+def compute_buy_limit_price(
+    symbol: str,
+    ref_price: float,
+    offset_pct: float = 0.0,
+    upper_limit: Optional[float] = None,
+    lower_limit: Optional[float] = None,
+) -> float:
+    """Compute a BUY limit price using a signed *offset_pct* (negative = pullback bid).
+
+    * ``offset_pct = -0.002`` -> ``ref_price * 0.998`` (bids 0.2% below spot to catch pullbacks
+      instead of chasing upward asks; unfilled orders auto-cancel after ``UNFILLED_CANCEL_SECONDS``).
+    * ``offset_pct >= 0`` -> delegates to :func:`compute_marketable_limit_price`.
+    """
+    off = float(offset_pct)
+    if off >= 0.0:
+        return compute_marketable_limit_price(
+            symbol=symbol,
+            ref_price=ref_price,
+            side=Side.BUY,
+            slippage_pct=off,
+            upper_limit=upper_limit,
+            lower_limit=lower_limit,
+        )
+
+    base = float(ref_price)
+    raw = base * max(0.01, 1.0 + off)
+    if upper_limit is not None and upper_limit > 0:
+        raw = min(raw, float(upper_limit))
+    if lower_limit is not None and lower_limit > 0:
+        raw = max(raw, float(lower_limit))
+
+    if is_korean_symbol(symbol):
+        price = float(round_to_krx_tick(raw, direction="down"))
+        if lower_limit is not None and lower_limit > 0:
+            floor_valid = float(round_to_krx_tick(lower_limit, direction="up"))
+            price = max(price, floor_valid)
+        if upper_limit is not None and upper_limit > 0:
+            cap_valid = float(round_to_krx_tick(upper_limit, direction="down"))
+            price = min(price, cap_valid)
+        return max(1.0, price)
+
+    return round(max(0.01, raw), 2)

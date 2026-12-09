@@ -86,9 +86,15 @@ def score_candidates(
     candidates: Sequence[ScreenedStock],
     return_weight: float = 0.55,
     volume_weight: float = 0.45,
+    early_breakout_mode: bool = False,
+    early_min_pct: float = 2.5,
+    early_max_pct: float = 8.5,
 ) -> List[ScreenedStock]:
     """Compute a normalized composite surge score (return + volume/liquidity).
 
+    When ``early_breakout_mode=True``, prefers early-stage breakouts inside
+    ``[early_min_pct, early_max_pct]`` (e.g. +2.5% ~ +8.5%) with strong volume
+    instead of chasing already-overheated +12~15% spikes.
     Mutates ``score`` on each item (or copies) and returns them sorted best-first.
     """
     items = list(candidates)
@@ -111,12 +117,32 @@ def score_candidates(
             return 1.0 if val > 0 else 0.0
         return (val - lo) / (hi - lo)
 
-    for s, r, lv, ltv in zip(items, returns, log_vols, log_vals):
-        r_norm = _norm(r, min_r, max_r)
-        v_norm = 0.6 * _norm(lv, min_v, max_v) + 0.4 * _norm(ltv, min_tv, max_tv)
-        s.score = round(return_weight * r_norm + volume_weight * v_norm, 6)
+    lo_sweet = max(0.5, float(early_min_pct))
+    hi_sweet = max(lo_sweet + 0.5, float(early_max_pct))
+    mid_sweet = (lo_sweet + hi_sweet) / 2.0
 
-    items.sort(key=lambda s: (s.score, s.change_pct, s.volume), reverse=True)
+    def _early_return_score(r: float) -> float:
+        if r <= 0:
+            return 0.0
+        if r < lo_sweet:
+            return max(0.0, min(0.85, (r / lo_sweet) * 0.85))
+        if r <= hi_sweet:
+            # Peak 1.0 near middle of sweet spot, >=0.90 across entire early-breakout band
+            half = max(0.5, (hi_sweet - lo_sweet) / 2.0)
+            dist = abs(r - mid_sweet) / half
+            return max(0.90, 1.0 - 0.10 * dist)
+        # Smooth penalty for chasing overextended +10%~+15% movers
+        return max(0.10, 0.90 - ((r - hi_sweet) / 8.0) * 0.80)
+
+    eff_r_w = 0.45 if early_breakout_mode else return_weight
+    eff_v_w = 0.55 if early_breakout_mode else volume_weight
+
+    for s, r, lv, ltv in zip(items, returns, log_vols, log_vals):
+        r_norm = _early_return_score(r) if early_breakout_mode else _norm(r, min_r, max_r)
+        v_norm = 0.6 * _norm(lv, min_v, max_v) + 0.4 * _norm(ltv, min_tv, max_tv)
+        s.score = round(eff_r_w * r_norm + eff_v_w * v_norm, 6)
+
+    items.sort(key=lambda s: (s.score, s.volume, s.change_pct) if early_breakout_mode else (s.score, s.change_pct, s.volume), reverse=True)
     return items
 
 
@@ -170,6 +196,9 @@ class NaverMarketScreener(MarketScreener):
         max_prev_day_return_pct: Optional[float] = None,
         max_disparity_5d_pct: Optional[float] = None,
         max_bb_upper_excess_pct: Optional[float] = None,
+        early_breakout_mode: bool = False,
+        early_breakout_min_pct: float = 2.5,
+        early_breakout_max_pct: float = 8.5,
         http_get_json: Optional[Callable[[str], Any]] = None,
         now_fn: Optional[Callable[[], datetime]] = None,
     ) -> None:
@@ -207,6 +236,9 @@ class NaverMarketScreener(MarketScreener):
             if (max_bb_upper_excess_pct is not None and float(max_bb_upper_excess_pct) > 0)
             else None
         )
+        self.early_breakout_mode = bool(early_breakout_mode)
+        self.early_breakout_min_pct = float(early_breakout_min_pct)
+        self.early_breakout_max_pct = float(early_breakout_max_pct)
         self._http_get_json = http_get_json or _default_http_get_json
         self._now_fn = now_fn or (lambda: datetime.now(_KST))
 
@@ -276,11 +308,26 @@ class NaverMarketScreener(MarketScreener):
                 and _within_return_cap(s)
                 and s.volume > 0
             ]
-            strict_ranked = score_candidates(strict)
-            relaxed_ranked = score_candidates(relaxed)
+            strict_ranked = score_candidates(
+                strict,
+                early_breakout_mode=self.early_breakout_mode,
+                early_min_pct=self.early_breakout_min_pct,
+                early_max_pct=self.early_breakout_max_pct,
+            )
+            relaxed_ranked = score_candidates(
+                relaxed,
+                early_breakout_mode=self.early_breakout_mode,
+                early_min_pct=self.early_breakout_min_pct,
+                early_max_pct=self.early_breakout_max_pct,
+            )
             combined = strict_ranked + relaxed_ranked
         else:
-            combined = score_candidates(strict)
+            combined = score_candidates(
+                strict,
+                early_breakout_mode=self.early_breakout_mode,
+                early_min_pct=self.early_breakout_min_pct,
+                early_max_pct=self.early_breakout_max_pct,
+            )
 
         if self.enable_technical_analysis and (self.data_provider is not None or self.daily_cache is not None) and combined:
             pool_limit = max(int(top_n), self.tech_pool_size)
@@ -447,6 +494,9 @@ class KISMarketScreener(MarketScreener):
         max_prev_day_return_pct: Optional[float] = None,
         max_disparity_5d_pct: Optional[float] = None,
         max_bb_upper_excess_pct: Optional[float] = None,
+        early_breakout_mode: bool = False,
+        early_breakout_min_pct: float = 2.5,
+        early_breakout_max_pct: float = 8.5,
         now_fn: Optional[Callable[[], datetime]] = None,
     ) -> None:
         self._kis = kis_broker
@@ -484,6 +534,9 @@ class KISMarketScreener(MarketScreener):
             if (max_bb_upper_excess_pct is not None and float(max_bb_upper_excess_pct) > 0)
             else None
         )
+        self.early_breakout_mode = bool(early_breakout_mode)
+        self.early_breakout_min_pct = float(early_breakout_min_pct)
+        self.early_breakout_max_pct = float(early_breakout_max_pct)
         self._now_fn = now_fn or (lambda: datetime.now(_KST))
 
     def scan(
@@ -587,9 +640,24 @@ class KISMarketScreener(MarketScreener):
                 for s in merged.values()
                 if s.symbol not in strict_syms and s.change_pct > 0 and _within_return_cap(s)
             ]
-            combined = score_candidates(strict) + score_candidates(relaxed)
+            combined = score_candidates(
+                strict,
+                early_breakout_mode=self.early_breakout_mode,
+                early_min_pct=self.early_breakout_min_pct,
+                early_max_pct=self.early_breakout_max_pct,
+            ) + score_candidates(
+                relaxed,
+                early_breakout_mode=self.early_breakout_mode,
+                early_min_pct=self.early_breakout_min_pct,
+                early_max_pct=self.early_breakout_max_pct,
+            )
         else:
-            combined = score_candidates(strict)
+            combined = score_candidates(
+                strict,
+                early_breakout_mode=self.early_breakout_mode,
+                early_min_pct=self.early_breakout_min_pct,
+                early_max_pct=self.early_breakout_max_pct,
+            )
 
         if self.enable_technical_analysis and (self.data_provider is not None or self.daily_cache is not None) and combined:
             pool_limit = max(int(top_n), self.tech_pool_size)
@@ -928,6 +996,7 @@ def enrich_with_technical_analysis(
     max_workers: int = 6,
     daily_cache: Optional[Any] = None,
     watchlist_bonus: float = 0.15,
+    sector_bonus: float = 0.0,
     today_date: Optional[date] = None,
     max_rsi: Optional[float] = None,
     max_prev_day_return_pct: Optional[float] = None,
@@ -938,7 +1007,9 @@ def enrich_with_technical_analysis(
 
     Checks *daily_cache* (evening pre-cached 80d bars) first for sub-millisecond
     evaluation without live HTTP calls; falls back to *data_provider* on cache
-    miss. Stocks in the evening pre-screened watchlist receive *watchlist_bonus*.
+    miss. Stocks in the evening pre-screened watchlist receive *watchlist_bonus*,
+    and stocks belonging to a leading sector receive *sector_bonus* while
+    preserving any ``sector_*`` metadata attached to ``stock.technical``.
     When *max_rsi*, *max_disparity_5d_pct*, *max_bb_upper_excess_pct*, or
     *max_prev_day_return_pct* is set, overbought stocks are hard-excluded before ranking.
     """
@@ -949,6 +1020,7 @@ def enrich_with_technical_analysis(
     w_tech = max(0.0, min(1.0, float(technical_weight)))
     w_base = 1.0 - w_tech
     bonus = max(0.0, float(watchlist_bonus))
+    sec_bonus = max(0.0, float(sector_bonus))
     ref_today = today_date or datetime.now(_KST).date()
     rsi_cap = float(max_rsi) if (max_rsi is not None and float(max_rsi) > 0) else None
     prev_ret_cap = (
@@ -967,7 +1039,31 @@ def enrich_with_technical_analysis(
         else None
     )
 
+    def _apply_sector_bonus(stock: ScreenedStock, sector_meta: Dict[str, Any], base_score: float) -> float:
+        if not sector_meta or not sector_meta.get("sector_name"):
+            return base_score
+        sec_name = str(sector_meta["sector_name"])
+        sec_chg = float(sector_meta.get("sector_change_pct") or 0.0)
+        sec_rank = int(sector_meta.get("sector_rank") or 0)
+        leader_chg = float(sector_meta.get("sector_leader_change_pct") or 0.0)
+        badge = f"🔥{sec_name}({sec_chg:+.1f}%)"
+        if badge not in stock.tech_signals:
+            stock.tech_signals.insert(0, badge)
+        if sec_bonus > 0:
+            base_score += sec_bonus
+            # Extra boost for early-breakout 2nd~5th followers behind a strong leader
+            if leader_chg >= 7.0 and 2 <= sec_rank <= 5 and 1.5 <= stock.change_pct <= 6.0:
+                base_score += 0.08
+                if "⚡주도섹터후속" not in stock.tech_signals:
+                    stock.tech_signals.insert(1, "⚡주도섹터후속")
+        return base_score
+
     def _evaluate(stock: ScreenedStock) -> tuple[ScreenedStock, bool, bool]:
+        prev_sector_meta = (
+            {k: v for k, v in stock.technical.items() if str(k).startswith("sector_")}
+            if isinstance(stock.technical, dict)
+            else {}
+        )
         bars: Optional[List[Bar]] = None
         used_cache = False
         if daily_cache is not None and callable(getattr(daily_cache, "get_bars", None)):
@@ -984,8 +1080,10 @@ def enrich_with_technical_analysis(
                 bars = data_provider.get_bars(stock.symbol, "1d", bars_limit)
             except Exception as exc:
                 _log.debug("Technical bars fetch failed for %s: %s", stock.symbol, exc)
+                stock.score = round(_apply_sector_bonus(stock, prev_sector_meta, stock.score), 6)
                 return stock, False, False
         if not bars:
+            stock.score = round(_apply_sector_bonus(stock, prev_sector_meta, stock.score), 6)
             return stock, False, False
 
         # If cached bars end on a prior date (yesterday evening), append a live
@@ -1024,7 +1122,10 @@ def enrich_with_technical_analysis(
         )
         stock.tech_score = report.score
         stock.tech_signals = list(report.signals)
-        stock.technical = report.to_dict()
+        merged_tech = report.to_dict()
+        if prev_sector_meta:
+            merged_tech.update(prev_sector_meta)
+        stock.technical = merged_tech
         cur_p = float(stock.price) if stock.price > 0 else float(bars[-1].close)
         disp5_pct: Optional[float] = (
             ((cur_p - report.sma5) / report.sma5 * 100.0)
@@ -1085,6 +1186,9 @@ def enrich_with_technical_analysis(
             stock.tech_signals.insert(0, "★사전후보")
             if isinstance(stock.technical, dict):
                 stock.technical["in_evening_watchlist"] = True
+
+        blended = _apply_sector_bonus(stock, prev_sector_meta, blended)
+
         stock.score = round(blended, 6)
         return stock, (report.passes_strict or in_watchlist), False
 

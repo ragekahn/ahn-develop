@@ -9,14 +9,15 @@ Orchestrates the full KRX day-trading lifecycle:
 from __future__ import annotations
 
 import threading
-from datetime import datetime, time as dtime
+from datetime import datetime, time as dtime, timedelta
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 from zoneinfo import ZoneInfo
 
+from .ai_advisor import AIAdvisor, AIDecision
 from .broker.base import Broker
 from .config import Config
 from .data.base import DataProvider
-from .krx_tick import compute_marketable_limit_price
+from .krx_tick import compute_buy_limit_price, compute_marketable_limit_price
 from .logger import get_logger
 from .models import (
     AccountState,
@@ -40,13 +41,18 @@ from .screener import (
     ScanHistoryStore,
     compare_scans,
     detect_krx_session,
+    enrich_with_technical_analysis,
+    score_candidates,
 )
+from .sector import SectorGroup, SectorLeaderScanner
 from .technical import (
     AddOnBuyAnalysis,
     EntryQualityAnalysis,
+    ProfitExitAnalysis,
     StopLossAnalysis,
     analyze_intraday_addon_buy,
     analyze_intraday_entry_quality,
+    analyze_intraday_profit_exit,
     analyze_intraday_stop_loss,
 )
 from .telegram_bot import TelegramNotifier
@@ -76,6 +82,8 @@ class DayTrader:
         store: Optional[ScanHistoryStore] = None,
         daily_cache: Optional[DailyBarCache] = None,
         notifier: Optional[TelegramNotifier] = None,
+        ai_advisor: Optional[AIAdvisor] = None,
+        sector_scanner: Optional[SectorLeaderScanner] = None,
         now_fn: Optional[Callable[[], datetime]] = None,
     ) -> None:
         self.config = config
@@ -94,6 +102,15 @@ class DayTrader:
             self.tz = ZoneInfo("Asia/Seoul")
 
         self._now_fn = now_fn or (lambda: datetime.now(self.tz))
+        self.ai_advisor = ai_advisor or AIAdvisor(
+            enabled=bool(getattr(config, "ai_advisor_enabled", False)),
+            backend=str(getattr(config, "ai_advisor_backend", "agy") or "agy"),
+            model=str(getattr(config, "ai_advisor_model", "Gemini 4 Carbon (Low)") or "Gemini 4 Carbon (Low)"),
+            timeout_seconds=int(getattr(config, "ai_advisor_timeout_seconds", 25) or 25),
+            min_confidence=float(getattr(config, "ai_min_confidence", 0.60) or 0.60),
+            agy_bin=str(getattr(config, "ai_advisor_agy_bin", "") or ""),
+            now_fn=self._now_fn,
+        )
         cache_path = getattr(config, "daily_cache_path", "") or ""
         if daily_cache is not None:
             self.daily_cache: Optional[DailyBarCache] = daily_cache
@@ -123,6 +140,9 @@ class DayTrader:
                 max_prev_day_return_pct=getattr(config, "max_prev_day_return_pct", None),
                 max_disparity_5d_pct=getattr(config, "max_disparity_5d_pct", None),
                 max_bb_upper_excess_pct=getattr(config, "max_bb_upper_excess_pct", None),
+                early_breakout_mode=bool(getattr(config, "early_breakout_mode", False)),
+                early_breakout_min_pct=float(getattr(config, "early_breakout_min_pct", 2.5)),
+                early_breakout_max_pct=float(getattr(config, "early_breakout_max_pct", 8.5)),
                 now_fn=self._now_fn,
             )
             if callable(getattr(broker, "get_fluctuation_rank", None)) and not getattr(
@@ -148,12 +168,31 @@ class DayTrader:
                     max_prev_day_return_pct=getattr(config, "max_prev_day_return_pct", None),
                     max_disparity_5d_pct=getattr(config, "max_disparity_5d_pct", None),
                     max_bb_upper_excess_pct=getattr(config, "max_bb_upper_excess_pct", None),
+                    early_breakout_mode=bool(getattr(config, "early_breakout_mode", False)),
+                    early_breakout_min_pct=float(getattr(config, "early_breakout_min_pct", 2.5)),
+                    early_breakout_max_pct=float(getattr(config, "early_breakout_max_pct", 8.5)),
                     now_fn=self._now_fn,
                 )
             else:
                 self.screener = naver_screener
 
+        if sector_scanner is not None:
+            self.sector_scanner: Optional[SectorLeaderScanner] = sector_scanner
+        elif bool(getattr(config, "sector_first_enabled", False)):
+            self.sector_scanner = SectorLeaderScanner(
+                top_k=int(getattr(config, "sector_top_k", 5) or 5),
+                min_change_pct=float(getattr(config, "sector_min_change_pct", 1.5)),
+                min_rise_ratio=float(getattr(config, "sector_min_rise_ratio", 0.55)),
+                exclude_etf_spac=config.exclude_etf_spac,
+                min_price=config.min_price,
+                max_price=getattr(config, "max_price", None),
+                now_fn=self._now_fn,
+            )
+        else:
+            self.sector_scanner = None
+
         self._lock = threading.RLock()
+        self._last_leading_sectors: List[Dict[str, Any]] = []
         self.day_symbols: Dict[str, str] = {}  # symbols bought today: code -> name
         self.long_term_symbols: Set[str] = set()  # pre-existing holdings excluded from day-trading
         self.trade_log: List[DayTradeRecord] = []
@@ -175,6 +214,16 @@ class DayTrader:
         self._stopped_out_by_date: Dict[str, Set[str]] = {}
         self._liquidated_dates: Set[str] = set()
         self._summary_sent_dates: Set[str] = set()
+        self._position_peak_prices: Dict[str, float] = {}
+        self._ai_recent_decisions: List[Dict[str, Any]] = []
+        self._ai_last_eval_at: Dict[Tuple[str, str], datetime] = {}
+        self._ai_entry_cooldown_until: Dict[str, datetime] = {}
+        self._continuous_last_scan_at: Optional[datetime] = None
+        self._daily_entry_count_by_date: Dict[str, int] = {}
+        self._daily_realized_pnl_by_date: Dict[str, float] = {}
+        self._daily_base_capital_by_date: Dict[str, float] = {}
+        self._daily_loss_halted_dates: Set[str] = set()
+        self._last_exit_at: Optional[datetime] = None
         self._last_tick_at: Optional[datetime] = None
         self._last_event: str = "대기 중"
         self._long_term_synced: bool = False
@@ -373,22 +422,205 @@ class DayTrader:
             "fetched_at": now.isoformat(),
         }
 
-    # -- 2. TOP 10 Surge Screener ----------------------------------------
+    # -- 2. TOP 10 Surge Screener & Top-Down Sector-First Scan -----------
+    def _scan_sector_first_snapshot(
+        self,
+        *,
+        label: str,
+        top_n: int,
+        min_volume: Optional[int] = None,
+        min_return_pct: Optional[float] = None,
+    ) -> Tuple[List[SectorGroup], ScanSnapshot]:
+        """Run a top-down leading-sector scan and rank constituent early-breakout stocks."""
+        assert self.sector_scanner is not None
+        now = self.now()
+        sectors, raw_stocks = self.sector_scanner.scan(label=label)
+        self._last_leading_sectors = [g.to_dict() for g in sectors]
+
+        if not sectors or not raw_stocks:
+            return (
+                sectors,
+                ScanSnapshot(label=label, scanned_at=now, stocks=[], source="sector"),
+            )
+
+        vol_floor = self.config.min_volume if min_volume is None else int(min_volume)
+        early_mode = bool(getattr(self.config, "early_breakout_mode", False))
+        early_min = float(getattr(self.config, "early_breakout_min_pct", 2.5))
+        early_max = float(getattr(self.config, "early_breakout_max_pct", 8.5))
+        ret_floor = (
+            min(self.config.min_return_pct, early_min)
+            if (min_return_pct is None and early_mode)
+            else (self.config.min_return_pct if min_return_pct is None else float(min_return_pct))
+        )
+        raw_max_ret = getattr(self.config, "max_return_pct", None)
+        max_ret = float(raw_max_ret) if (raw_max_ret is not None and float(raw_max_ret) > 0) else None
+
+        def _within_cap(s: ScreenedStock) -> bool:
+            return max_ret is None or s.change_pct <= max_ret
+
+        strict = [
+            s
+            for s in raw_stocks
+            if s.change_pct >= ret_floor and _within_cap(s) and s.volume >= vol_floor
+        ]
+
+        if not strict:
+            return (
+                sectors,
+                ScanSnapshot(label=label, scanned_at=now, stocks=[], source="sector"),
+            )
+
+        combined = score_candidates(
+            strict,
+            early_breakout_mode=early_mode,
+            early_min_pct=early_min,
+            early_max_pct=early_max,
+        )
+
+        use_tech = (
+            self.config.enable_technical_analysis
+            and (self.data_provider is not None or self.daily_cache is not None)
+            and bool(combined)
+        )
+        sec_bonus = float(getattr(self.config, "sector_bonus", 0.25) or 0.0)
+        if use_tech:
+            pool_limit = max(int(top_n), int(self.config.tech_pool_size))
+            combined = enrich_with_technical_analysis(
+                combined[:pool_limit],
+                data_provider=self.data_provider,
+                daily_cache=self.daily_cache,
+                watchlist_bonus=float(getattr(self.config, "watchlist_bonus", 0.15)),
+                sector_bonus=sec_bonus,
+                today_date=now.date(),
+                technical_weight=self.config.technical_weight,
+                require_technical_signal=self.config.require_technical_signal,
+                max_rsi=getattr(self.config, "max_rsi", None),
+                max_prev_day_return_pct=getattr(self.config, "max_prev_day_return_pct", None),
+                max_disparity_5d_pct=getattr(self.config, "max_disparity_5d_pct", None),
+                max_bb_upper_excess_pct=getattr(self.config, "max_bb_upper_excess_pct", None),
+            )
+        elif sec_bonus > 0:
+            for s in combined:
+                meta = s.technical if isinstance(s.technical, dict) else {}
+                if meta.get("sector_name"):
+                    sec_name = str(meta["sector_name"])
+                    sec_chg = float(meta.get("sector_change_pct") or 0.0)
+                    badge = f"🔥{sec_name}({sec_chg:+.1f}%)"
+                    if badge not in s.tech_signals:
+                        s.tech_signals.insert(0, badge)
+                    s.score = round(s.score + sec_bonus, 6)
+
+        # Sequential leading-sector cascade ordering:
+        # Sector #1 (best stocks) -> Sector #2 (best stocks) -> ... -> Sector #K,
+        # capped per sector so #1 cannot starve #2..#K when #1 has no clean pullback.
+        combined.sort(
+            key=lambda s: (
+                int(s.technical.get("sector_order", 999)) if isinstance(s.technical, dict) else 999,
+                -float(s.score),
+                -float(s.tech_score),
+                -float(s.change_pct),
+                -int(s.volume),
+            )
+        )
+        cascaded: List[ScreenedStock] = []
+        per_sector_counts: Dict[int, int] = {}
+        max_per_sector = 3
+        for s in combined:
+            sec_ord = int(s.technical.get("sector_order", 999)) if isinstance(s.technical, dict) else 999
+            cnt = per_sector_counts.get(sec_ord, 0)
+            if cnt >= max_per_sector:
+                continue
+            per_sector_counts[sec_ord] = cnt + 1
+            cascaded.append(s)
+
+        src = "sector+chart" if use_tech else "sector"
+        return (
+            sectors,
+            ScanSnapshot(
+                label=label,
+                scanned_at=now,
+                stocks=cascaded[: max(1, int(top_n))],
+                source=src,
+            ),
+        )
+
     def run_scan(
         self,
         label: str = "manual",
         min_volume: Optional[int] = None,
         min_return_pct: Optional[float] = None,
         scheduled: bool = False,
+        top_n: Optional[int] = None,
     ) -> ScanSnapshot:
-        """Execute a TOP-N market scan and store the snapshot."""
+        """Execute a TOP-N market scan (sector-first when enabled) and store the snapshot."""
         with self._lock:
-            snap = self.screener.scan(
-                top_n=self.config.top_n,
-                label=label,
-                min_volume=min_volume,
-                min_return_pct=min_return_pct,
+            target_top_n = (
+                int(top_n) if (top_n is not None and int(top_n) > 0) else self.config.top_n
             )
+            now = self.now()
+            is_pre_market = dtime(8, 0) <= now.time() < dtime(9, 0)
+            use_sector_first = (
+                bool(getattr(self.config, "sector_first_enabled", False))
+                and self.sector_scanner is not None
+                and not is_pre_market
+            )
+
+            if use_sector_first:
+                sectors, sec_snap = self._scan_sector_first_snapshot(
+                    label=label,
+                    top_n=target_top_n,
+                    min_volume=min_volume,
+                    min_return_pct=min_return_pct,
+                )
+                if bool(getattr(self.config, "sector_strict_only", False)):
+                    snap = sec_snap
+                    if not sectors:
+                        _log.info(
+                            "Top-down sector scan (%s): no leading sectors met criteria -> 0 candidates",
+                            label,
+                        )
+                else:
+                    base_snap = self.screener.scan(
+                        top_n=target_top_n,
+                        label=label,
+                        min_volume=min_volume,
+                        min_return_pct=min_return_pct,
+                    )
+                    merged: Dict[str, ScreenedStock] = {s.symbol: s for s in sec_snap.stocks}
+                    lead_names = ", ".join(g.name for g in sectors[:5])
+                    for s in base_snap.stocks:
+                        if s.symbol not in merged:
+                            if not isinstance(s.technical, dict):
+                                s.technical = {}
+                            s.technical["sector_checked"] = True
+                            if lead_names:
+                                s.technical["leading_sectors_today"] = lead_names
+                            merged[s.symbol] = s
+                    ordered = sorted(
+                        merged.values(),
+                        key=lambda s: (
+                            int(s.technical.get("sector_order", 999))
+                            if (isinstance(s.technical, dict) and s.technical.get("sector_name"))
+                            else 999,
+                            -float(s.score),
+                            -float(s.tech_score),
+                            -float(s.change_pct),
+                            -int(s.volume),
+                        ),
+                    )
+                    snap = ScanSnapshot(
+                        label=label,
+                        scanned_at=now,
+                        stocks=ordered[: max(1, target_top_n)],
+                        source=f"sector+{base_snap.source}",
+                    )
+            else:
+                snap = self.screener.scan(
+                    top_n=target_top_n,
+                    label=label,
+                    min_volume=min_volume,
+                    min_return_pct=min_return_pct,
+                )
             day = self.today_str()
             key = (day, label)
 
@@ -528,17 +760,27 @@ class DayTrader:
 
             use_limit = (getattr(self.config, "order_type", "limit") or "limit").lower() == "limit"
             slippage_pct = max(0.0, float(getattr(self.config, "slippage_pct", 0.008)))
+            buy_offset = getattr(self.config, "buy_limit_offset_pct", None)
             limit_price: Optional[float] = None
             sizing_price = float(ref_price)
             if use_limit:
-                limit_price = compute_marketable_limit_price(
-                    symbol=sym,
-                    ref_price=ref_price,
-                    side=Side.BUY,
-                    slippage_pct=slippage_pct,
-                    upper_limit=live_quote.get("upper_limit"),
-                    lower_limit=live_quote.get("lower_limit"),
-                )
+                if buy_offset is not None:
+                    limit_price = compute_buy_limit_price(
+                        symbol=sym,
+                        ref_price=ref_price,
+                        offset_pct=float(buy_offset),
+                        upper_limit=live_quote.get("upper_limit"),
+                        lower_limit=live_quote.get("lower_limit"),
+                    )
+                else:
+                    limit_price = compute_marketable_limit_price(
+                        symbol=sym,
+                        ref_price=ref_price,
+                        side=Side.BUY,
+                        slippage_pct=slippage_pct,
+                        upper_limit=live_quote.get("upper_limit"),
+                        lower_limit=live_quote.get("lower_limit"),
+                    )
                 sizing_price = limit_price
 
             effective_order_cap = (
@@ -796,6 +1038,21 @@ class DayTrader:
                 self._split_addon_plans.pop(sym, None)
                 self._soft_sl_holds.pop(sym, None)
                 self._soft_sl_notified_at.pop(sym, None)
+                self._position_peak_prices.pop(sym, None)
+
+            if filled.status in (OrderStatus.FILLED, OrderStatus.PENDING) and not allow_long_term:
+                day = self.today_str()
+                self._last_exit_at = self.now()
+                self._daily_realized_pnl_by_date[day] = (
+                    self._daily_realized_pnl_by_date.get(day, 0.0) + realized_pnl
+                )
+                halted, cum_pnl, cum_pct = self._check_daily_loss_limit(day)
+                if halted and self.notifier and self.notifier.enabled:
+                    self.notifier.send(
+                        f"🛑 [일일 손실 한도 도달 — 당일 신규 매매 중단]\n"
+                        f"- 누적 실현손익: {cum_pnl:+,.0f}원 ({cum_pct:+.2f}%)\n"
+                        f"- 오늘 추가 진입을 중단합니다."
+                    )
 
             rec = DayTradeRecord(
                 timestamp=self.now(),
@@ -851,12 +1108,19 @@ class DayTrader:
         }
 
     def _candidate_est_sizing_price(self, symbol: str, price: float) -> float:
-        """Estimate BUY order sizing price (including marketable limit slippage if enabled)."""
+        """Estimate BUY order sizing price (respecting pullback buy offset or marketable limit)."""
         if price <= 0:
             return 0.0
         use_limit = (getattr(self.config, "order_type", "limit") or "limit").lower() == "limit"
         if not use_limit:
             return float(price)
+        buy_offset = getattr(self.config, "buy_limit_offset_pct", None)
+        if buy_offset is not None:
+            return compute_buy_limit_price(
+                symbol=symbol,
+                ref_price=float(price),
+                offset_pct=float(buy_offset),
+            )
         slippage_pct = max(0.0, float(getattr(self.config, "slippage_pct", 0.008)))
         return compute_marketable_limit_price(
             symbol=symbol,
@@ -892,12 +1156,18 @@ class DayTrader:
         quote = self._lookup_broker_quote(sym)
         live_price = quote.get("price") if quote.get("price") else cand.price
         max_pb = float(getattr(self.config, "entry_max_pullback_from_high_pct", 2.5) or 2.5)
+        min_pb = float(getattr(self.config, "entry_min_pullback_from_high_pct", 0.0) or 0.0)
+        max_spike = float(getattr(self.config, "entry_max_recent_spike_pct", 0.0) or 0.0)
+        max_vwap_ext = float(getattr(self.config, "entry_max_vwap_stretch_pct", 0.0) or 0.0)
         check: EntryQualityAnalysis = analyze_intraday_entry_quality(
             bars=bars,
             current_price=float(live_price),
             day_open=quote.get("open"),
             day_high=quote.get("high"),
             max_pullback_from_high_pct=max_pb,
+            min_pullback_from_high_pct=min_pb,
+            max_recent_spike_pct=max_spike,
+            max_vwap_stretch_pct=max_vwap_ext,
         )
         if not check.passed:
             _log.info(
@@ -1154,6 +1424,294 @@ class DayTrader:
                 self.notifier.notify_trades(title, records)
             return records
 
+    # -- Hybrid AI & Continuous Intraday Helpers -------------------------
+    def _record_ai_decision(self, dec: AIDecision) -> None:
+        self._ai_recent_decisions.append(dec.to_dict())
+        if len(self._ai_recent_decisions) > 30:
+            self._ai_recent_decisions = self._ai_recent_decisions[-30:]
+
+    def _ai_can_eval(
+        self, stage: str, symbol: str, cooldown_override: Optional[float] = None
+    ) -> bool:
+        key = (stage, symbol.strip().upper())
+        last_ts = self._ai_last_eval_at.get(key)
+        cooldown = (
+            float(cooldown_override)
+            if cooldown_override is not None
+            else float(getattr(self.config, "ai_eval_cooldown_seconds", 45) or 45)
+        )
+        now = self.now()
+        if last_ts is not None and (now - last_ts).total_seconds() < cooldown:
+            return False
+        self._ai_last_eval_at[key] = now
+        return True
+
+    def _check_daily_loss_limit(self, day: Optional[str] = None) -> Tuple[bool, float, float]:
+        """Return ``(newly_halted, cumulative_pnl, cumulative_pct)``."""
+        d = day or self.today_str()
+        cum_pnl = float(self._daily_realized_pnl_by_date.get(d, 0.0))
+        base = float(self._daily_base_capital_by_date.get(d, 0.0))
+        limit_pct = max(0.0, float(getattr(self.config, "daily_loss_limit_pct", 0.07) or 0.0))
+        if base <= 0 or limit_pct <= 0:
+            return (False, cum_pnl, 0.0)
+        cum_pct = (cum_pnl / base) * 100.0
+        if cum_pnl <= -(base * limit_pct):
+            newly = d not in self._daily_loss_halted_dates
+            self._daily_loss_halted_dates.add(d)
+            return (newly, cum_pnl, cum_pct)
+        return (False, cum_pnl, cum_pct)
+
+    def _can_run_continuous_entry(self) -> Tuple[bool, str]:
+        """Verify preconditions for a continuous intraday entry scan/buy."""
+        day = self.today_str()
+        now = self.now()
+        if day in self._daily_loss_halted_dates:
+            return (False, "일일 누적 손실 한도 도달 — 당일 신규 진입 중단")
+
+        max_trades = int(getattr(self.config, "max_daily_trades", 3) or 0)
+        used_trades = int(self._daily_entry_count_by_date.get(day, 0))
+        if max_trades > 0 and used_trades >= max_trades:
+            return (False, f"일일 최대 회전 횟수 도달 ({used_trades}/{max_trades}회)")
+
+        cooldown_sec = max(0, int(getattr(self.config, "reentry_cooldown_seconds", 300) or 0))
+        if self._last_exit_at is not None and cooldown_sec > 0:
+            elapsed = (now - self._last_exit_at).total_seconds()
+            if elapsed < cooldown_sec:
+                remain = int(cooldown_sec - elapsed)
+                return (False, f"재진입 쿨다운 대기 ({remain}초 남음)")
+
+        positions = self._safe_positions()
+        self.sync_long_term_holdings(positions)
+        open_day = self._daytrade_positions(positions)
+        max_slots = max(1, int(self.config.max_buy_count))
+        if len(open_day) >= max_slots:
+            return (False, f"당일매매 종목 보유 중 ({','.join(open_day.keys())})")
+
+        account = self._safe_account()
+        min_cash = max(1.0, float(getattr(self.config, "min_price", 1_000.0) or 1_000.0))
+        if self.risk._usable_cash(account.cash) < min_cash:
+            return (False, f"예수금 부족 ({account.cash:,.0f}원)")
+        return (True, "OK")
+
+    def execute_continuous_entry(
+        self, candidates: Optional[Sequence[ScreenedStock]] = None
+    ) -> List[DayTradeRecord]:
+        """Scan for early-breakout surge candidates and consult AIAdvisor on 1m bars."""
+        with self._lock:
+            day = self.today_str()
+            now = self.now()
+            allowed, gate_reason = self._can_run_continuous_entry()
+            if not allowed:
+                self._last_event = gate_reason
+                return []
+
+            self._continuous_last_scan_at = now
+            if candidates is not None:
+                picks = list(candidates)
+            else:
+                scan_top = max(int(self.config.top_n), 20)
+                snap = self.run_scan(label="intraday", top_n=scan_top, scheduled=False)
+                picks = list(snap.stocks)
+
+            if not picks:
+                self._last_event = "장중 상시 스캔: 조건 충족 후보 없음"
+                return []
+
+            positions = self._safe_positions()
+            self.sync_long_term_holdings(positions)
+            account = self._safe_account()
+            stopped_today = self._stopped_out_by_date.get(day, set())
+            max_price = getattr(self.config, "max_price", None)
+            open_day = self._daytrade_positions(positions)
+            open_slots = max(1, int(self.config.max_buy_count) - len(open_day))
+            session_order_cap = self.config.max_order_value
+            _, est_first_cap = self._tranche_order_cap(session_order_cap, account, open_slots)
+
+            eligible: List[Tuple[int, ScreenedStock]] = []
+            for rank_idx, c in enumerate(picks, start=1):
+                code = c.symbol.strip().upper()
+                if code in self.long_term_symbols or code in stopped_today:
+                    continue
+                if c.symbol in positions and positions[c.symbol].quantity > 0:
+                    continue
+                if max_price is not None and max_price > 0 and c.price > max_price:
+                    continue
+                cd_until = self._ai_entry_cooldown_until.get(code)
+                if cd_until is not None and now < cd_until:
+                    continue
+                if (
+                    self.risk.calculate_buy_quantity(
+                        self._candidate_est_sizing_price(c.symbol, c.price),
+                        account,
+                        slots=open_slots,
+                        max_order_value=est_first_cap,
+                    )
+                    < 1
+                ):
+                    continue
+                eligible.append((rank_idx, c))
+
+            if not eligible:
+                self._last_event = "장중 상시 감시: 진입 가능한 신규 후보 없음"
+                return []
+
+            split_on = bool(getattr(self.config, "split_buy_enabled", False))
+            first_pct = int(round(float(getattr(self.config, "split_first_ratio", 0.50)) * 100))
+            use_full_cash = session_order_cap is None or session_order_cap <= 0
+            min_conf = float(getattr(self.config, "ai_min_confidence", 0.60) or 0.60)
+            entry_filter_on = bool(getattr(self.config, "entry_filter_enabled", False))
+            max_pb = float(getattr(self.config, "entry_max_pullback_from_high_pct", 2.5) or 2.5)
+            min_pb = float(getattr(self.config, "entry_min_pullback_from_high_pct", 0.0) or 0.0)
+            max_spike = float(getattr(self.config, "entry_max_recent_spike_pct", 0.0) or 0.0)
+            max_vwap_ext = float(getattr(self.config, "entry_max_vwap_stretch_pct", 0.0) or 0.0)
+
+            selected: List[Tuple[ScreenedStock, str]] = []
+            sector_cascade_on = bool(getattr(self.config, "sector_first_enabled", False))
+            ai_checks = 0
+            max_total_ai_checks = 5 if sector_cascade_on else 3
+            max_sector_ai_checks = 2
+            sector_ai_checks: Dict[int, int] = {}
+            for rank_idx, cand in eligible:
+                if len(selected) >= open_slots:
+                    break
+                code = cand.symbol.strip().upper()
+                sec_ord = (
+                    int(cand.technical.get("sector_order", 999))
+                    if (isinstance(cand.technical, dict) and cand.technical.get("sector_name"))
+                    else 999
+                )
+                if sector_cascade_on and self.ai_advisor.enabled:
+                    if sector_ai_checks.get(sec_ord, 0) >= max_sector_ai_checks:
+                        # Already checked top candidates in this sector -> cascade to next sector
+                        continue
+                bars = self._fetch_intraday_bars(cand.symbol, limit=25)
+                live_q = self._lookup_broker_quote(cand.symbol)
+                cur_p = float(live_q.get("price") or cand.price)
+                eq = analyze_intraday_entry_quality(
+                    bars,
+                    current_price=cur_p,
+                    day_open=live_q.get("open"),
+                    day_high=live_q.get("high"),
+                    max_pullback_from_high_pct=max_pb,
+                    min_pullback_from_high_pct=min_pb,
+                    max_recent_spike_pct=max_spike,
+                    max_vwap_stretch_pct=max_vwap_ext,
+                )
+                if entry_filter_on and eq.data_available and not eq.passed:
+                    _log.info("Continuous entry pre-filter skipped %s: %s", cand.symbol, eq.summary)
+                    continue
+
+                if self.ai_advisor.enabled:
+                    if ai_checks >= max_total_ai_checks:
+                        break
+                    ai_checks += 1
+                    sector_ai_checks[sec_ord] = sector_ai_checks.get(sec_ord, 0) + 1
+                    dec = self.ai_advisor.evaluate_entry(
+                        symbol=cand.symbol,
+                        name=cand.name,
+                        current_price=cur_p,
+                        change_pct=cand.change_pct,
+                        volume=cand.volume,
+                        bars=bars,
+                        entry_quality_summary=eq.summary,
+                        tech_signals=cand.tech_signals,
+                        daily_meta=cand.technical if isinstance(cand.technical, dict) else None,
+                        rank_index=rank_idx,
+                    )
+                    self._record_ai_decision(dec)
+                    if dec.used_ai:
+                        if dec.action == "BUY" and dec.confidence >= min_conf:
+                            selected.append((cand, f"AI진입({dec.confidence:.0%}): {dec.reason}"))
+                            continue
+                        if dec.action == "WAIT":
+                            self._ai_entry_cooldown_until[code] = now + timedelta(seconds=90)
+                            self._last_event = f"AI 진입 대기: {cand.name}({code}) — {dec.reason}"
+                            continue
+                        # SKIP or low-confidence BUY
+                        self._ai_entry_cooldown_until[code] = now + timedelta(seconds=300)
+                        self._last_event = f"AI 진입 패스: {cand.name}({code}) — {dec.reason}"
+                        continue
+                    # FALLBACK (timeout/API error): fail-closed by default so we never
+                    # buy on stale prices without AI approval.
+                    if bool(getattr(self.config, "ai_entry_fallback_buy", False)):
+                        selected.append((cand, f"정량 초입 돌파({eq.summary})"))
+                    else:
+                        self._ai_entry_cooldown_until[code] = now + timedelta(seconds=90)
+                        self._last_event = f"AI 응답 실패/타임아웃 보류: {cand.name}({code}) — 매수 생략"
+                        _log.warning(
+                            "Skipped entry for %s (%s): AI advisor failed/timed out (%s)",
+                            code, cand.name, dec.reason,
+                        )
+                        continue
+                else:
+                    selected.append((cand, f"정량 초입 돌파({eq.summary})"))
+
+            if not selected:
+                if sector_cascade_on and self._last_leading_sectors:
+                    sec_chain = "→".join(
+                        str(g.get("name") or "")
+                        for g in self._last_leading_sectors[:5]
+                        if g.get("name")
+                    )
+                    self._last_event = (
+                        f"주도 섹터 순차 탐색 완료 ({sec_chain}): 적격 진입 종목 없음 → 매수 보류(관망)"
+                    )
+                return []
+
+            if day not in self._daily_base_capital_by_date:
+                base_cap = self.risk._usable_cash(account.cash)
+                if base_cap > 0:
+                    self._daily_base_capital_by_date[day] = base_cap
+
+            records: List[DayTradeRecord] = []
+            remaining_slots = len(selected)
+            for cand, rationale in selected:
+                total_cap, first_cap = self._tranche_order_cap(
+                    session_order_cap, account, remaining_slots
+                )
+                prefix = f"[1차 {first_pct}%] " if split_on else ""
+                sec_name = (
+                    str(cand.technical.get("sector_name") or "").strip()
+                    if isinstance(cand.technical, dict)
+                    else ""
+                )
+                sec_tag = f"[섹터:{sec_name}] " if sec_name else ""
+                tag = f"{prefix}{sec_tag}장중 과열초입 (+{cand.change_pct:.2f}%) | {rationale}"
+                rec = self.buy_symbol(
+                    symbol=cand.symbol,
+                    price=cand.price,
+                    name=cand.name,
+                    reason=tag,
+                    slots=remaining_slots,
+                    max_order_value=first_cap,
+                )
+                records.append(rec)
+                if rec.status in (OrderStatus.FILLED, OrderStatus.PENDING) and rec.quantity > 0:
+                    sym = cand.symbol.strip().upper()
+                    self._daily_entry_count_by_date[day] = (
+                        self._daily_entry_count_by_date.get(day, 0) + 1
+                    )
+                    self._position_peak_prices[sym] = float(rec.price)
+                    self._register_split_addon(
+                        symbol=sym,
+                        name=cand.name,
+                        rec=rec,
+                        total_cap=total_cap,
+                        session="continuous",
+                        deadline_hhmm="14:55",
+                        use_full_cash=use_full_cash,
+                    )
+                remaining_slots = max(1, remaining_slots - 1)
+
+            if records and self.notifier and self.notifier.enabled:
+                title = (
+                    "🤖 AI 장중 과열초입 1차 분할매수(50%)"
+                    if (self.ai_advisor.enabled and split_on)
+                    else ("🤖 AI 장중 과열초입 매수" if self.ai_advisor.enabled else "장중 조건 포착 자동매수")
+                )
+                self.notifier.notify_trades(title, records)
+            return records
+
     def monitor_split_addons(self) -> List[DayTradeRecord]:
         """Check active 1st-tranche positions for 2nd-tranche 50% add-on confirmation."""
         with self._lock:
@@ -1198,19 +1756,56 @@ class DayTrader:
                     addon_cap = rem_budget
 
                 bars = self._fetch_intraday_bars(sym, limit=30)
+                entry_p = float(plan.get("entry_price") or pos.avg_price)
                 addon: AddOnBuyAnalysis = analyze_intraday_addon_buy(
                     bars,
                     current_price=cur_price,
-                    entry_price=float(plan.get("entry_price") or pos.avg_price),
+                    entry_price=entry_p,
                 )
-                if not addon.should_add:
+                ret_ratio = ((cur_price - entry_p) / entry_p) if entry_p > 0 else 0.0
+                in_pullback_zone = -0.029 <= ret_ratio <= -0.012
+                if not addon.should_add and not (self.ai_advisor.enabled and in_pullback_zone):
                     continue
+
+                addon_reason = f"[2차 추가매수] {addon.summary}"
+                if self.ai_advisor.enabled:
+                    if not self._ai_can_eval("addon", sym):
+                        continue
+                    min_conf = float(getattr(self.config, "ai_min_confidence", 0.60) or 0.60)
+                    dec = self.ai_advisor.evaluate_pullback_addon(
+                        symbol=sym,
+                        name=str(plan.get("name") or pos.name or sym),
+                        entry_price=entry_p,
+                        current_price=cur_price,
+                        bars=bars,
+                        addon_summary=addon.summary,
+                        trigger_type=addon.trigger_type or "PULLBACK_CHECK",
+                    )
+                    self._record_ai_decision(dec)
+                    if dec.used_ai:
+                        if dec.action == "SELL" and dec.confidence >= min_conf:
+                            self._split_addon_plans.pop(sym, None)
+                            self._stopped_out_by_date.setdefault(self.today_str(), set()).add(sym)
+                            exit_rec = self.sell_symbol(
+                                sym,
+                                price=cur_price,
+                                reason=f"AI_PULLBACK_EXIT ({ret_ratio * 100:+.2f}% | {dec.reason})",
+                                force_market=True,
+                            )
+                            records.append(exit_rec)
+                            continue
+                        if dec.action != "ADD" or dec.confidence < min_conf:
+                            self._last_event = f"AI 눌림목 관망: {plan.get('name') or sym} ({ret_ratio * 100:+.2f}%) — {dec.reason}"
+                            continue
+                        addon_reason = f"[AI 2차 추가매수] {dec.reason} ({addon.summary})"
+                    elif not addon.should_add:
+                        continue
 
                 rec = self.buy_symbol(
                     symbol=sym,
                     price=cur_price,
                     name=str(plan.get("name") or pos.name or sym),
-                    reason=f"[2차 추가매수] {addon.summary}",
+                    reason=addon_reason,
                     slots=1,
                     max_order_value=addon_cap,
                 )
@@ -1218,7 +1813,9 @@ class DayTrader:
                 records.append(rec)
 
             if records and self.notifier and self.notifier.enabled:
-                self.notifier.notify_trades("2차 분할 추가매수", records)
+                has_sell = any(r.side == Side.SELL for r in records)
+                title = "🤖 AI 눌림목 개입 (추가매수/청산)" if has_sell else "2차 분할 추가매수"
+                self.notifier.notify_trades(title, records)
             return records
 
     def liquidate_morning_positions(self) -> List[DayTradeRecord]:
@@ -1410,16 +2007,18 @@ class DayTrader:
                 if cur_price <= 0:
                     continue
                 ret_ratio = (cur_price - pos.avg_price) / pos.avg_price
+                peak_price = max(
+                    self._position_peak_prices.get(code, 0.0), pos.avg_price, cur_price
+                )
+                self._position_peak_prices[code] = peak_price
 
-                if self.config.take_profit_pct > 0 and ret_ratio >= self.config.take_profit_pct:
-                    reason = (
-                        f"TAKE_PROFIT ({ret_ratio * 100:+.2f}% >= "
-                        f"+{self.config.take_profit_pct * 100:.1f}%)"
-                    )
-                    self._soft_sl_holds.pop(code, None)
-                    self._soft_sl_notified_at.pop(code, None)
-                    records.append(self.sell_symbol(sym, price=cur_price, reason=reason))
-                elif hard_sl > 0 and ret_ratio <= -hard_sl:
+                dyn_tp = bool(getattr(self.config, "dynamic_tp_enabled", False))
+                tp_act = max(0.005, float(getattr(self.config, "dynamic_tp_activate_pct", 0.03) or 0.03))
+                trail_pct = max(0.003, float(getattr(self.config, "trailing_stop_pct", 0.015) or 0.015))
+                peak_ratio = (peak_price - pos.avg_price) / pos.avg_price
+
+                # 1) Hard stop-loss (-5%) ALWAYS enforced immediately by engine
+                if hard_sl > 0 and ret_ratio <= -hard_sl:
                     if two_tier_active:
                         reason = (
                             f"HARD_STOP_LOSS ({ret_ratio * 100:+.2f}% <= "
@@ -1433,10 +2032,77 @@ class DayTrader:
                     self._soft_sl_holds.pop(code, None)
                     self._soft_sl_notified_at.pop(code, None)
                     self._stopped_out_by_date.setdefault(self.today_str(), set()).add(code)
-                    # Emergency stop-loss always uses MARKET order for guaranteed exit
                     records.append(
                         self.sell_symbol(sym, price=cur_price, reason=reason, force_market=True)
                     )
+                # 2a) Dynamic profit exit (+3% AI + -1.5% trailing stop)
+                elif dyn_tp and peak_ratio >= tp_act:
+                    bars = self._fetch_intraday_bars(sym, limit=30)
+                    p_eval: ProfitExitAnalysis = analyze_intraday_profit_exit(
+                        bars,
+                        current_price=cur_price,
+                        avg_price=pos.avg_price,
+                        peak_price=peak_price,
+                        activate_pct=tp_act,
+                        trailing_drop_pct=trail_pct,
+                    )
+                    if p_eval.trailing_triggered:
+                        reason = f"TRAILING_TP ({p_eval.summary})"
+                        self._soft_sl_holds.pop(code, None)
+                        self._soft_sl_notified_at.pop(code, None)
+                        records.append(self.sell_symbol(sym, price=cur_price, reason=reason))
+                    elif ret_ratio >= tp_act:
+                        sell_now = False
+                        sell_reason = ""
+                        if self.ai_advisor.enabled:
+                            if self._ai_can_eval("profit_exit", code):
+                                min_conf = float(getattr(self.config, "ai_min_confidence", 0.60) or 0.60)
+                                dec = self.ai_advisor.evaluate_profit_exit(
+                                    symbol=code,
+                                    name=pos.name or self.day_symbols.get(code, ""),
+                                    avg_price=pos.avg_price,
+                                    current_price=cur_price,
+                                    peak_price=peak_price,
+                                    bars=bars,
+                                    profit_summary=p_eval.summary,
+                                )
+                                self._record_ai_decision(dec)
+                                if dec.used_ai:
+                                    if dec.action == "SELL" and dec.confidence >= min_conf:
+                                        sell_now = True
+                                        sell_reason = (
+                                            f"AI_TAKE_PROFIT ({ret_ratio * 100:+.2f}% | {dec.reason})"
+                                        )
+                                    else:
+                                        self._last_event = (
+                                            f"AI 수익 홀딩: {pos.name or code} ({ret_ratio * 100:+.2f}%, "
+                                            f"고점 {peak_ratio * 100:+.2f}%) — {dec.reason}"
+                                        )
+                                else:
+                                    # AI fallback: quantitative exhaustion or legacy TP cap
+                                    if p_eval.should_sell or (
+                                        self.config.take_profit_pct > 0
+                                        and ret_ratio >= self.config.take_profit_pct
+                                    ):
+                                        sell_now = True
+                                        sell_reason = f"DYNAMIC_TP_FALLBACK ({p_eval.summary})"
+                        elif p_eval.should_sell:
+                            sell_now = True
+                            sell_reason = f"DYNAMIC_TP ({p_eval.summary})"
+
+                        if sell_now:
+                            self._soft_sl_holds.pop(code, None)
+                            self._soft_sl_notified_at.pop(code, None)
+                            records.append(self.sell_symbol(sym, price=cur_price, reason=sell_reason))
+                # 2b) Legacy fixed take-profit (+5%) when dynamic_tp_enabled=False
+                elif not dyn_tp and self.config.take_profit_pct > 0 and ret_ratio >= self.config.take_profit_pct:
+                    reason = (
+                        f"TAKE_PROFIT ({ret_ratio * 100:+.2f}% >= "
+                        f"+{self.config.take_profit_pct * 100:.1f}%)"
+                    )
+                    self._soft_sl_holds.pop(code, None)
+                    self._soft_sl_notified_at.pop(code, None)
+                    records.append(self.sell_symbol(sym, price=cur_price, reason=reason))
                 elif two_tier_active and soft_sl > 0 and ret_ratio <= -soft_sl:
                     bars = self._fetch_intraday_bars(sym, limit=30)
                     analysis: StopLossAnalysis = analyze_intraday_stop_loss(
@@ -1445,11 +2111,34 @@ class DayTrader:
                         min_signals=min_signals,
                         require_volume_selloff=require_volume,
                     )
-                    if analysis.should_sell:
-                        prefix = "SOFT_STOP_LOSS" if analysis.data_available else "STOP_LOSS"
+                    should_sell_soft = analysis.should_sell
+                    soft_prefix = "SOFT_STOP_LOSS" if analysis.data_available else "STOP_LOSS"
+                    soft_detail = analysis.summary
+
+                    if self.ai_advisor.enabled and self._ai_can_eval("soft_sl", code):
+                        min_conf = float(getattr(self.config, "ai_min_confidence", 0.60) or 0.60)
+                        dec = self.ai_advisor.evaluate_soft_stoploss(
+                            symbol=code,
+                            name=pos.name or self.day_symbols.get(code, ""),
+                            avg_price=pos.avg_price,
+                            current_price=cur_price,
+                            bars=bars,
+                            sl_summary=analysis.summary,
+                        )
+                        self._record_ai_decision(dec)
+                        if dec.used_ai and dec.confidence >= min_conf:
+                            if dec.action == "SELL":
+                                should_sell_soft = True
+                                soft_prefix = "AI_SOFT_STOP_LOSS"
+                                soft_detail = f"{dec.reason} | {analysis.summary}"
+                            elif dec.action == "HOLD":
+                                should_sell_soft = False
+                                soft_detail = f"AI 눌림 보류: {dec.reason} | {analysis.summary}"
+
+                    if should_sell_soft:
                         reason = (
-                            f"{prefix} ({ret_ratio * 100:+.2f}% <= "
-                            f"-{soft_sl * 100:.1f}% | {analysis.summary})"
+                            f"{soft_prefix} ({ret_ratio * 100:+.2f}% <= "
+                            f"-{soft_sl * 100:.1f}% | {soft_detail})"
                         )
                         self._soft_sl_holds.pop(code, None)
                         self._soft_sl_notified_at.pop(code, None)
@@ -1471,7 +2160,7 @@ class DayTrader:
                             "updated_at": now.isoformat(),
                         }
                         self._last_event = (
-                            f"소프트 손절 보류: {name or code} ({ret_ratio * 100:+.2f}%) — {analysis.summary}"
+                            f"소프트 손절 보류: {name or code} ({ret_ratio * 100:+.2f}%) — {soft_detail}"
                         )
                         last_notified = self._soft_sl_notified_at.get(code)
                         if last_notified is None or (now - last_notified).total_seconds() >= 300.0:
@@ -1481,14 +2170,14 @@ class DayTrader:
                                 code,
                                 name,
                                 ret_ratio * 100.0,
-                                analysis.summary,
+                                soft_detail,
                                 hard_sl * 100.0,
                             )
                             if self.notifier and self.notifier.enabled:
                                 self.notifier.send(
                                     f"⚠️ [소프트 손절 보류] {name or code}({code})\n"
                                     f"- 현재가: {cur_price:,.0f}원 ({ret_ratio * 100:+.2f}% | 매입가 {pos.avg_price:,.0f}원)\n"
-                                    f"- 분석 결과: {analysis.summary}\n"
+                                    f"- 분석 결과: {soft_detail}\n"
                                     f"- 하드 손절선: -{hard_sl * 100:.1f}% 도달 시 무조건 시장가 청산"
                                 )
                 else:
@@ -1699,10 +2388,23 @@ class DayTrader:
             t_summary = _parse_hhmm(getattr(self.config, "summary_time", "15:35"), (15, 35))
 
             # 1) 08:35 1st scan (pre-market NXT / expected-match)
+            continuous_on = bool(getattr(self.config, "continuous_trading_enabled", False))
+            t_cont_start = _parse_hhmm(
+                str(getattr(self.config, "continuous_start_time", "09:20") or "09:20"),
+                (9, 20),
+            )
+            t_cont_end = min(
+                _parse_hhmm(
+                    str(getattr(self.config, "continuous_end_time", "14:40") or "14:40"),
+                    (14, 40),
+                ),
+                t_liq,
+            )
+            first_end = t_cont_start if continuous_on else t_second
             first_key = (day, self.first_scan_label)
             first_last = self._empty_scan_last_ts.get(first_key)
             first_ready = first_last is None or (now - first_last).total_seconds() >= 15
-            if t_first <= t_now < t_second and first_key not in self._completed_scans and first_ready:
+            if t_first <= t_now < first_end and first_key not in self._completed_scans and first_ready:
                 try:
                     self.run_scan(label=self.first_scan_label, scheduled=True)
                     actions.append(
@@ -1714,132 +2416,167 @@ class DayTrader:
                     _log.error("Scheduled %s scan failed: %s", self.first_scan_label, exc)
                     actions.append(f"scan_error:{self.first_scan_label}")
 
-            # 2) 09:07 2nd scan (regular KRX) + morning auto-buy (before morning cutoff)
-            second_key = (day, self.second_scan_label)
-            second_last = self._empty_scan_last_ts.get(second_key)
-            second_ready = second_last is None or (now - second_last).total_seconds() >= 15
-            if t_second <= t_now < t_morning_cutoff and second_key not in self._completed_scans and second_ready:
-                try:
-                    self.run_scan(label=self.second_scan_label, scheduled=True)
-                    actions.append(
-                        f"scan:{self.second_scan_label}"
-                        if second_key in self._completed_scans
-                        else f"scan_retry:{self.second_scan_label}"
-                    )
-                except Exception as exc:
-                    _log.error("Scheduled %s scan failed: %s", self.second_scan_label, exc)
-                    actions.append(f"scan_error:{self.second_scan_label}")
+            if continuous_on:
+                # Continuous intraday monitoring & hybrid AI entry/exit (09:05 ~ 15:15)
+                if t_cont_start <= t_now < t_liq:
+                    cancelled = self.cancel_stale_buy_orders()
+                    if cancelled:
+                        actions.append(f"cancel_unfilled:{len(cancelled)}")
+                    exits = self.monitor_positions()
+                    if exits:
+                        actions.append(f"monitor_exit:{len(exits)}")
+                    addons = self.monitor_split_addons()
+                    if addons:
+                        actions.append(f"split_addon:{len(addons)}")
 
-            if (
-                t_second <= t_now < t_morning_cutoff
-                and (day, self.second_scan_label) in self._completed_scans
-                and day not in self._buy_executed_dates
-            ):
-                buys = self.execute_morning_buys()
-                actions.append(f"morning_buy:{len(buys)}")
-
-            # 2a) Optional 10:30 morning trading cutoff liquidation
-            if (
-                t_morning_exit is not None
-                and t_now >= t_morning_exit
-                and day not in self._morning_closed_dates
-            ):
-                m_exits = self.liquidate_morning_positions()
-                actions.append(f"morning_exit:{len(m_exits)}")
-
-            # 2b) Optional midday pre-scan (e.g. 12:30 KST) for 12:30 -> 13:00 afternoon momentum comparison
-            prescan_lbl = self.afternoon_prescan_label
-            afternoon_lbl = self.afternoon_buy_label
-            if prescan_lbl:
-                t_prescan = _parse_hhmm(prescan_lbl, (12, 30))
-                t_prescan_end = (
-                    _parse_hhmm(afternoon_lbl, (13, 0)) if afternoon_lbl else t_liq
-                )
-                prescan_key = (day, prescan_lbl)
-                prescan_last = self._empty_scan_last_ts.get(prescan_key)
-                prescan_ready = (
-                    prescan_last is None or (now - prescan_last).total_seconds() >= 15
-                )
-                if (
-                    t_prescan <= t_now < t_prescan_end
-                    and prescan_key not in self._completed_scans
-                    and prescan_ready
-                ):
+                    if t_cont_start <= t_now < t_cont_end:
+                        scan_interval = max(
+                            10, int(getattr(self.config, "continuous_scan_interval_seconds", 60) or 60)
+                        )
+                        due = (
+                            self._continuous_last_scan_at is None
+                            or (now - self._continuous_last_scan_at).total_seconds() >= scan_interval
+                        )
+                        if due:
+                            allowed, _ = self._can_run_continuous_entry()
+                            if allowed:
+                                try:
+                                    c_buys = self.execute_continuous_entry()
+                                    actions.append(
+                                        f"continuous_buy:{len(c_buys)}"
+                                        if c_buys
+                                        else "continuous_scan"
+                                    )
+                                except Exception as exc:
+                                    _log.error("Continuous entry cycle failed: %s", exc)
+                                    actions.append("continuous_error")
+            else:
+                # 2) Legacy scheduled 2nd scan + morning auto-buy (before morning cutoff)
+                second_key = (day, self.second_scan_label)
+                second_last = self._empty_scan_last_ts.get(second_key)
+                second_ready = second_last is None or (now - second_last).total_seconds() >= 15
+                if t_second <= t_now < t_morning_cutoff and second_key not in self._completed_scans and second_ready:
                     try:
-                        self.run_scan(label=prescan_lbl, scheduled=True)
+                        self.run_scan(label=self.second_scan_label, scheduled=True)
                         actions.append(
-                            f"scan:{prescan_lbl}"
-                            if prescan_key in self._completed_scans
-                            else f"scan_retry:{prescan_lbl}"
+                            f"scan:{self.second_scan_label}"
+                            if second_key in self._completed_scans
+                            else f"scan_retry:{self.second_scan_label}"
                         )
                     except Exception as exc:
-                        _log.error("Scheduled %s afternoon prescan failed: %s", prescan_lbl, exc)
-                        actions.append(f"scan_error:{prescan_lbl}")
+                        _log.error("Scheduled %s scan failed: %s", self.second_scan_label, exc)
+                        actions.append(f"scan_error:{self.second_scan_label}")
 
-            # 2c) Optional afternoon (13:00~14:00 KST) conditional scan + split auto-buy
-            if afternoon_lbl:
-                t_afternoon = _parse_hhmm(afternoon_lbl, (13, 0))
-                afternoon_end_lbl = self.afternoon_buy_end_label
-                t_afternoon_end = (
-                    min(_parse_hhmm(afternoon_end_lbl, (14, 0)), t_liq)
-                    if afternoon_end_lbl
-                    else t_liq
-                )
-                afternoon_key = (day, afternoon_lbl)
                 if (
-                    t_afternoon <= t_now < t_afternoon_end
-                    and day not in self._afternoon_buy_executed_dates
+                    t_second <= t_now < t_morning_cutoff
+                    and (day, self.second_scan_label) in self._completed_scans
+                    and day not in self._buy_executed_dates
                 ):
-                    allowed, gate_reason = self._can_run_afternoon_buy()
-                    if not allowed:
-                        self._last_event = gate_reason
-                        actions.append("afternoon_skip")
-                    else:
-                        last_af_scan = self._afternoon_last_scan_at.get(day)
-                        need_scan = (
-                            afternoon_key not in self._completed_scans
-                            and (
-                                self._empty_scan_last_ts.get(afternoon_key) is None
-                                or (now - self._empty_scan_last_ts[afternoon_key]).total_seconds() >= 15
+                    buys = self.execute_morning_buys()
+                    actions.append(f"morning_buy:{len(buys)}")
+
+                # 2a) Optional 10:30 morning trading cutoff liquidation
+                if (
+                    t_morning_exit is not None
+                    and t_now >= t_morning_exit
+                    and day not in self._morning_closed_dates
+                ):
+                    m_exits = self.liquidate_morning_positions()
+                    actions.append(f"morning_exit:{len(m_exits)}")
+
+                # 2b) Optional midday pre-scan (e.g. 12:30 KST) for 12:30 -> 13:00 afternoon momentum comparison
+                prescan_lbl = self.afternoon_prescan_label
+                afternoon_lbl = self.afternoon_buy_label
+                if prescan_lbl:
+                    t_prescan = _parse_hhmm(prescan_lbl, (12, 30))
+                    t_prescan_end = (
+                        _parse_hhmm(afternoon_lbl, (13, 0)) if afternoon_lbl else t_liq
+                    )
+                    prescan_key = (day, prescan_lbl)
+                    prescan_last = self._empty_scan_last_ts.get(prescan_key)
+                    prescan_ready = (
+                        prescan_last is None or (now - prescan_last).total_seconds() >= 15
+                    )
+                    if (
+                        t_prescan <= t_now < t_prescan_end
+                        and prescan_key not in self._completed_scans
+                        and prescan_ready
+                    ):
+                        try:
+                            self.run_scan(label=prescan_lbl, scheduled=True)
+                            actions.append(
+                                f"scan:{prescan_lbl}"
+                                if prescan_key in self._completed_scans
+                                else f"scan_retry:{prescan_lbl}"
                             )
-                        ) or (
-                            bool(afternoon_end_lbl)
-                            and last_af_scan is not None
-                            and (now - last_af_scan).total_seconds() >= 300
-                        )
-                        if need_scan:
-                            try:
-                                self.run_scan(label=afternoon_lbl, scheduled=True)
-                                self._afternoon_last_scan_at[day] = now
-                                actions.append(
-                                    f"scan:{afternoon_lbl}"
-                                    if afternoon_key in self._completed_scans
-                                    else f"scan_retry:{afternoon_lbl}"
+                        except Exception as exc:
+                            _log.error("Scheduled %s afternoon prescan failed: %s", prescan_lbl, exc)
+                            actions.append(f"scan_error:{prescan_lbl}")
+
+                # 2c) Optional afternoon (13:00~14:00 KST) conditional scan + split auto-buy
+                if afternoon_lbl:
+                    t_afternoon = _parse_hhmm(afternoon_lbl, (13, 0))
+                    afternoon_end_lbl = self.afternoon_buy_end_label
+                    t_afternoon_end = (
+                        min(_parse_hhmm(afternoon_end_lbl, (14, 0)), t_liq)
+                        if afternoon_end_lbl
+                        else t_liq
+                    )
+                    afternoon_key = (day, afternoon_lbl)
+                    if (
+                        t_afternoon <= t_now < t_afternoon_end
+                        and day not in self._afternoon_buy_executed_dates
+                    ):
+                        allowed, gate_reason = self._can_run_afternoon_buy()
+                        if not allowed:
+                            self._last_event = gate_reason
+                            actions.append("afternoon_skip")
+                        else:
+                            last_af_scan = self._afternoon_last_scan_at.get(day)
+                            need_scan = (
+                                afternoon_key not in self._completed_scans
+                                and (
+                                    self._empty_scan_last_ts.get(afternoon_key) is None
+                                    or (now - self._empty_scan_last_ts[afternoon_key]).total_seconds() >= 15
                                 )
-                            except Exception as exc:
-                                _log.error("Scheduled %s afternoon scan failed: %s", afternoon_lbl, exc)
-                                actions.append(f"scan_error:{afternoon_lbl}")
-
-                        if afternoon_key in self._completed_scans:
-                            af_buys = self.execute_afternoon_buys(
-                                mark_done_on_empty=(not bool(afternoon_end_lbl))
+                            ) or (
+                                bool(afternoon_end_lbl)
+                                and last_af_scan is not None
+                                and (now - last_af_scan).total_seconds() >= 300
                             )
-                            if af_buys or not afternoon_end_lbl:
-                                actions.append(f"afternoon_buy:{len(af_buys)}")
-                            else:
-                                self._afternoon_last_scan_at.setdefault(day, now)
+                            if need_scan:
+                                try:
+                                    self.run_scan(label=afternoon_lbl, scheduled=True)
+                                    self._afternoon_last_scan_at[day] = now
+                                    actions.append(
+                                        f"scan:{afternoon_lbl}"
+                                        if afternoon_key in self._completed_scans
+                                        else f"scan_retry:{afternoon_lbl}"
+                                    )
+                                except Exception as exc:
+                                    _log.error("Scheduled %s afternoon scan failed: %s", afternoon_lbl, exc)
+                                    actions.append(f"scan_error:{afternoon_lbl}")
 
-            # 3) Intraday unfilled-buy auto-cancel + TP/SL monitor + 2nd-tranche split add-on
-            if t_second <= t_now < t_liq:
-                cancelled = self.cancel_stale_buy_orders()
-                if cancelled:
-                    actions.append(f"cancel_unfilled:{len(cancelled)}")
-                exits = self.monitor_positions()
-                if exits:
-                    actions.append(f"monitor_exit:{len(exits)}")
-                addons = self.monitor_split_addons()
-                if addons:
-                    actions.append(f"split_addon:{len(addons)}")
+                            if afternoon_key in self._completed_scans:
+                                af_buys = self.execute_afternoon_buys(
+                                    mark_done_on_empty=(not bool(afternoon_end_lbl))
+                                )
+                                if af_buys or not afternoon_end_lbl:
+                                    actions.append(f"afternoon_buy:{len(af_buys)}")
+                                else:
+                                    self._afternoon_last_scan_at.setdefault(day, now)
+
+                # 3) Intraday unfilled-buy auto-cancel + TP/SL monitor + 2nd-tranche split add-on
+                if t_second <= t_now < t_liq:
+                    cancelled = self.cancel_stale_buy_orders()
+                    if cancelled:
+                        actions.append(f"cancel_unfilled:{len(cancelled)}")
+                    exits = self.monitor_positions()
+                    if exits:
+                        actions.append(f"monitor_exit:{len(exits)}")
+                    addons = self.monitor_split_addons()
+                    if addons:
+                        actions.append(f"split_addon:{len(addons)}")
 
             # 4) 15:15 EOD liquidation
             if t_now >= t_liq and day not in self._liquidated_dates:
@@ -1963,6 +2700,11 @@ class DayTrader:
                     "stop_loss_require_volume": bool(getattr(self.config, "stop_loss_require_volume", True)),
                     "order_type": getattr(self.config, "order_type", "limit"),
                     "slippage_pct": round(float(getattr(self.config, "slippage_pct", 0.008)) * 100, 2),
+                    "buy_limit_offset_pct": (
+                        round(float(getattr(self.config, "buy_limit_offset_pct")) * 100, 2)
+                        if getattr(self.config, "buy_limit_offset_pct", None) is not None
+                        else None
+                    ),
                     "max_return_pct": getattr(self.config, "max_return_pct", 15.0),
                     "unfilled_cancel_seconds": getattr(self.config, "unfilled_cancel_seconds", 60),
                     "monitor_interval_seconds": self.config.monitor_interval_seconds,
@@ -1982,10 +2724,57 @@ class DayTrader:
                     "entry_max_pullback_from_high_pct": float(
                         getattr(self.config, "entry_max_pullback_from_high_pct", 2.5)
                     ),
+                    "sector_first_enabled": bool(getattr(self.config, "sector_first_enabled", False)),
+                    "sector_strict_only": bool(getattr(self.config, "sector_strict_only", False)),
+                    "sector_top_k": int(getattr(self.config, "sector_top_k", 5)),
+                    "sector_min_change_pct": float(getattr(self.config, "sector_min_change_pct", 1.5)),
+                    "sector_min_rise_ratio": round(
+                        float(getattr(self.config, "sector_min_rise_ratio", 0.55)) * 100, 1
+                    ),
+                    "sector_bonus": float(getattr(self.config, "sector_bonus", 0.25)),
+                    "early_breakout_mode": bool(getattr(self.config, "early_breakout_mode", False)),
+                    "early_breakout_min_pct": float(getattr(self.config, "early_breakout_min_pct", 2.5)),
+                    "early_breakout_max_pct": float(getattr(self.config, "early_breakout_max_pct", 8.5)),
+                    "continuous_trading_enabled": bool(
+                        getattr(self.config, "continuous_trading_enabled", False)
+                    ),
+                    "continuous_start_time": str(
+                        getattr(self.config, "continuous_start_time", "09:05") or "09:05"
+                    ),
+                    "continuous_end_time": str(
+                        getattr(self.config, "continuous_end_time", "14:40") or "14:40"
+                    ),
+                    "continuous_scan_interval_seconds": int(
+                        getattr(self.config, "continuous_scan_interval_seconds", 60) or 60
+                    ),
+                    "max_daily_trades": int(getattr(self.config, "max_daily_trades", 3) or 0),
+                    "reentry_cooldown_seconds": int(
+                        getattr(self.config, "reentry_cooldown_seconds", 300) or 0
+                    ),
+                    "daily_loss_limit_pct": round(
+                        float(getattr(self.config, "daily_loss_limit_pct", 0.07) or 0.0) * 100, 1
+                    ),
+                    "dynamic_tp_enabled": bool(getattr(self.config, "dynamic_tp_enabled", False)),
+                    "dynamic_tp_activate_pct": round(
+                        float(getattr(self.config, "dynamic_tp_activate_pct", 0.03) or 0.03) * 100, 2
+                    ),
+                    "trailing_stop_pct": round(
+                        float(getattr(self.config, "trailing_stop_pct", 0.015) or 0.015) * 100, 2
+                    ),
+                    "ai_advisor_enabled": bool(self.ai_advisor.enabled),
+                    "ai_advisor_backend": self.ai_advisor.backend,
+                    "ai_advisor_model": self.ai_advisor.model,
+                    "ai_min_confidence": round(self.ai_advisor.min_confidence * 100, 0),
+                    "ai_entry_fallback_buy": bool(getattr(self.config, "ai_entry_fallback_buy", False)),
                 },
                 "today": {
                     "date": day,
                     "is_trading_day": self.is_trading_day(self.now()),
+                    "daily_trades_used": int(self._daily_entry_count_by_date.get(day, 0)),
+                    "daily_realized_pnl": round(float(self._daily_realized_pnl_by_date.get(day, 0.0)), 2),
+                    "daily_loss_halted": day in self._daily_loss_halted_dates,
+                    "leading_sectors": list(self._last_leading_sectors),
+                    "recent_ai_decisions": list(reversed(self._ai_recent_decisions[-10:])),
                     "first_scan_done": (day, self.first_scan_label) in self._completed_scans,
                     "second_scan_done": (day, self.second_scan_label) in self._completed_scans,
                     "morning_buy_done": day in self._buy_executed_dates,
