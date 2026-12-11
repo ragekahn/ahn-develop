@@ -770,6 +770,7 @@ def test_telegram_notifier_and_command_bot():
         data_provider=data,
         screener=screener,
         notifier=notifier,
+        now_fn=lambda: datetime(2026, 12, 8, 9, 5, 0, tzinfo=KST),
     )
 
     # Scan + auto-buy automatically push Telegram alerts

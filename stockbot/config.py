@@ -165,6 +165,9 @@ class Config:
     dynamic_tp_enabled: bool = False  # if True, activate AI + trailing-stop profit management from +3% instead of rigid TP
     dynamic_tp_activate_pct: float = 0.03  # +3.0% activates dynamic profit exit & trailing stop
     trailing_stop_pct: float = 0.015  # -1.5% pullback from peak triggers immediate trailing profit exit
+    time_stop_minutes: int = 0  # optional stagnation time-stop in minutes (e.g. 75; <=0 disables)
+    time_stop_min_peak_pct: float = 0.015  # disable time-stop if peak gain reached >= +1.5%
+    time_stop_max_return_pct: float = 0.010  # trigger time-stop only if current return <= +1.0%
     ai_advisor_enabled: bool = False  # if True, consult AIAdvisor on 1m bars for entry/pullback/exit decisions
     ai_advisor_backend: str = "agy"  # agy | openai | anthropic | ollama
     ai_advisor_model: str = "Gemini 4 Carbon (Low)"
@@ -351,6 +354,9 @@ class Config:
             dynamic_tp_enabled=_env_bool("DYNAMIC_TP_ENABLED", False),
             dynamic_tp_activate_pct=max(0.005, _env_float("DYNAMIC_TP_ACTIVATE_PCT", 0.03)),
             trailing_stop_pct=max(0.003, _env_float("TRAILING_STOP_PCT", 0.015)),
+            time_stop_minutes=max(0, _env_int("TIME_STOP_MINUTES", 0)),
+            time_stop_min_peak_pct=max(0.0, _env_float("TIME_STOP_MIN_PEAK_PCT", 0.015)),
+            time_stop_max_return_pct=_env_float("TIME_STOP_MAX_RETURN_PCT", 0.010),
             ai_advisor_enabled=_env_bool("AI_ADVISOR_ENABLED", False),
             ai_advisor_backend=os.getenv("AI_ADVISOR_BACKEND", "agy").strip().lower() or "agy",
             ai_advisor_model=(

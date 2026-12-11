@@ -8,6 +8,8 @@ Orchestrates the full KRX day-trading lifecycle:
 """
 from __future__ import annotations
 
+import json
+import os
 import threading
 from datetime import datetime, time as dtime, timedelta
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
@@ -214,7 +216,9 @@ class DayTrader:
         self._stopped_out_by_date: Dict[str, Set[str]] = {}
         self._liquidated_dates: Set[str] = set()
         self._summary_sent_dates: Set[str] = set()
+        self._scan_notified_dates: Set[str] = set()
         self._position_peak_prices: Dict[str, float] = {}
+        self._position_entry_times: Dict[str, datetime] = {}
         self._ai_recent_decisions: List[Dict[str, Any]] = []
         self._ai_last_eval_at: Dict[Tuple[str, str], datetime] = {}
         self._ai_entry_cooldown_until: Dict[str, datetime] = {}
@@ -295,8 +299,103 @@ class DayTrader:
     def evening_prep_label(self) -> str:
         return (getattr(self.config, "evening_prep_time", "") or "").strip()
 
+    def _daystate_path(self) -> str:
+        base = (getattr(self.config, "scan_store_path", "") or "").strip()
+        if not base:
+            return ""
+        parent = os.path.dirname(base)
+        return os.path.join(parent, ".stockbot_daystate.json") if parent else ".stockbot_daystate.json"
+
+    def _persist_daystate(self) -> None:
+        path = self._daystate_path()
+        if not path:
+            return
+        try:
+            day = self.today_str()
+            payload = {
+                "date": day,
+                "day_symbols": dict(self.day_symbols),
+                "position_entry_times": {
+                    sym: ts.isoformat() for sym, ts in self._position_entry_times.items()
+                },
+                "position_peak_prices": {
+                    sym: float(p) for sym, p in self._position_peak_prices.items()
+                },
+                "daily_entry_count": int(self._daily_entry_count_by_date.get(day, 0)),
+                "daily_realized_pnl": float(self._daily_realized_pnl_by_date.get(day, 0.0)),
+                "daily_base_capital": float(self._daily_base_capital_by_date.get(day, 0.0)),
+                "stopped_out": sorted(self._stopped_out_by_date.get(day, set())),
+                "daily_loss_halted": day in self._daily_loss_halted_dates,
+                "scan_notified": day in self._scan_notified_dates,
+            }
+            parent = os.path.dirname(path)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=False, indent=2)
+        except Exception as exc:
+            _log.debug("Could not persist daystate to %s: %s", path, exc)
+
+    def _restore_daystate(self) -> None:
+        path = self._daystate_path()
+        if not path or not os.path.isfile(path):
+            return
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+            if not isinstance(raw, dict):
+                return
+            day = self.today_str()
+            if str(raw.get("date") or "") != day:
+                return
+            for sym, name in (raw.get("day_symbols") or {}).items():
+                code = str(sym).strip().upper()
+                if code:
+                    self.day_symbols[code] = str(name or code)
+            for sym, iso in (raw.get("position_entry_times") or {}).items():
+                code = str(sym).strip().upper()
+                if code and iso:
+                    try:
+                        dt = datetime.fromisoformat(str(iso))
+                        self._position_entry_times[code] = (
+                            dt.replace(tzinfo=self.tz) if dt.tzinfo is None else dt.astimezone(self.tz)
+                        )
+                    except Exception:
+                        pass
+            for sym, peak in (raw.get("position_peak_prices") or {}).items():
+                code = str(sym).strip().upper()
+                try:
+                    val = float(peak)
+                    if code and val > 0:
+                        self._position_peak_prices[code] = val
+                except (TypeError, ValueError):
+                    pass
+            cnt = int(raw.get("daily_entry_count") or 0)
+            if cnt > 0:
+                self._daily_entry_count_by_date[day] = cnt
+            pnl = float(raw.get("daily_realized_pnl") or 0.0)
+            if pnl != 0.0:
+                self._daily_realized_pnl_by_date[day] = pnl
+            base_cap = float(raw.get("daily_base_capital") or 0.0)
+            if base_cap > 0:
+                self._daily_base_capital_by_date[day] = base_cap
+            stopped = {str(s).strip().upper() for s in (raw.get("stopped_out") or []) if str(s).strip()}
+            if stopped:
+                self._stopped_out_by_date[day] = stopped
+            if bool(raw.get("daily_loss_halted", False)):
+                self._daily_loss_halted_dates.add(day)
+            if bool(raw.get("scan_notified", False)):
+                self._scan_notified_dates.add(day)
+            _log.info(
+                "Restored today's daystate (%s): day_symbols=%s, trades=%d, pnl=%.0f",
+                day, list(self.day_symbols.keys()), cnt, pnl,
+            )
+        except Exception as exc:
+            _log.debug("Could not restore daystate from %s: %s", path, exc)
+
     def _hydrate_today_state_from_store(self) -> None:
         """Mark already-persisted scans for today as completed to avoid duplicate buys after restart."""
+        self._restore_daystate()
         try:
             day = self.today_str()
             day_scans = self.store.get_for_date(day) if hasattr(self.store, "get_for_date") else {}
@@ -551,6 +650,7 @@ class DayTrader:
         min_return_pct: Optional[float] = None,
         scheduled: bool = False,
         top_n: Optional[int] = None,
+        notify: Optional[bool] = None,
     ) -> ScanSnapshot:
         """Execute a TOP-N market scan (sector-first when enabled) and store the snapshot."""
         with self._lock:
@@ -648,7 +748,23 @@ class DayTrader:
                 label, snap.source, len(snap.stocks),
             )
             if self.notifier and self.notifier.enabled:
-                self.notifier.notify_scan(snap)
+                if notify is False:
+                    should_notify = False
+                elif notify is True or label == "manual":
+                    should_notify = True
+                else:
+                    # Send automatic surge-list Telegram alert ONLY ONCE per day
+                    # at regular trading start (never spam every 60s during intraday).
+                    should_notify = (
+                        not is_pre_market
+                        and day not in self._scan_notified_dates
+                        and bool(snap.stocks)
+                    )
+                if should_notify:
+                    self.notifier.notify_scan(snap)
+                    if label != "manual":
+                        self._scan_notified_dates.add(day)
+                        self._persist_daystate()
             return snap
 
     def get_today_scans(self) -> Dict[str, Optional[ScanSnapshot]]:
@@ -869,6 +985,7 @@ class DayTrader:
             fill_price = filled.filled_price or ref_price
             if filled.status in (OrderStatus.FILLED, OrderStatus.PENDING):
                 self.day_symbols[sym] = name or sym
+                self._position_entry_times.setdefault(sym, self.now())
                 set_name = getattr(self.broker, "set_symbol_name", None)
                 if callable(set_name) and name:
                     set_name(sym, name)
@@ -885,6 +1002,7 @@ class DayTrader:
                         "limit_price": limit_price or fill_price,
                         "submitted_at": self.now(),
                     }
+                self._persist_daystate()
 
             rec = DayTradeRecord(
                 timestamp=self.now(),
@@ -1039,6 +1157,7 @@ class DayTrader:
                 self._soft_sl_holds.pop(sym, None)
                 self._soft_sl_notified_at.pop(sym, None)
                 self._position_peak_prices.pop(sym, None)
+                self._position_entry_times.pop(sym, None)
 
             if filled.status in (OrderStatus.FILLED, OrderStatus.PENDING) and not allow_long_term:
                 day = self.today_str()
@@ -1053,6 +1172,7 @@ class DayTrader:
                         f"- 누적 실현손익: {cum_pnl:+,.0f}원 ({cum_pct:+.2f}%)\n"
                         f"- 오늘 추가 진입을 중단합니다."
                     )
+                self._persist_daystate()
 
             rec = DayTradeRecord(
                 timestamp=self.now(),
@@ -1483,9 +1603,15 @@ class DayTrader:
         positions = self._safe_positions()
         self.sync_long_term_holdings(positions)
         open_day = self._daytrade_positions(positions)
+        pending_buy_syms = {
+            str(info.get("symbol") or "").strip().upper()
+            for info in self._pending_buy_orders.values()
+            if info.get("symbol")
+        }
+        active_day_syms = {s.strip().upper() for s in open_day.keys()} | pending_buy_syms
         max_slots = max(1, int(self.config.max_buy_count))
-        if len(open_day) >= max_slots:
-            return (False, f"당일매매 종목 보유 중 ({','.join(open_day.keys())})")
+        if len(active_day_syms) >= max_slots:
+            return (False, f"당일매매 종목 보유/미체결 대기 중 ({','.join(sorted(active_day_syms))})")
 
         account = self._safe_account()
         min_cash = max(1.0, float(getattr(self.config, "min_price", 1_000.0) or 1_000.0))
@@ -1523,14 +1649,23 @@ class DayTrader:
             stopped_today = self._stopped_out_by_date.get(day, set())
             max_price = getattr(self.config, "max_price", None)
             open_day = self._daytrade_positions(positions)
-            open_slots = max(1, int(self.config.max_buy_count) - len(open_day))
+            pending_buy_syms = {
+                str(info.get("symbol") or "").strip().upper()
+                for info in self._pending_buy_orders.values()
+                if info.get("symbol")
+            }
+            active_day_syms = {s.strip().upper() for s in open_day.keys()} | pending_buy_syms
+            open_slots = max(0, int(self.config.max_buy_count) - len(active_day_syms))
+            if open_slots <= 0:
+                self._last_event = f"당일매매 슬롯 사용 중 ({','.join(sorted(active_day_syms))})"
+                return []
             session_order_cap = self.config.max_order_value
             _, est_first_cap = self._tranche_order_cap(session_order_cap, account, open_slots)
 
             eligible: List[Tuple[int, ScreenedStock]] = []
             for rank_idx, c in enumerate(picks, start=1):
                 code = c.symbol.strip().upper()
-                if code in self.long_term_symbols or code in stopped_today:
+                if code in self.long_term_symbols or code in stopped_today or code in pending_buy_syms:
                     continue
                 if c.symbol in positions and positions[c.symbol].quantity > 0:
                     continue
@@ -1692,6 +1827,7 @@ class DayTrader:
                         self._daily_entry_count_by_date.get(day, 0) + 1
                     )
                     self._position_peak_prices[sym] = float(rec.price)
+                    self._position_entry_times.setdefault(sym, self.now())
                     self._register_split_addon(
                         symbol=sym,
                         name=cand.name,
@@ -1701,6 +1837,7 @@ class DayTrader:
                         deadline_hhmm="14:55",
                         use_full_cash=use_full_cash,
                     )
+                    self._persist_daystate()
                 remaining_slots = max(1, remaining_slots - 1)
 
             if records and self.notifier and self.notifier.enabled:
@@ -1726,14 +1863,28 @@ class DayTrader:
 
             for sym, plan in list(self._split_addon_plans.items()):
                 pos = positions.get(sym)
-                if sym not in self.day_symbols or pos is None or pos.quantity <= 0:
+                has_pending_buy = any(
+                    str(info.get("symbol") or "").strip().upper() == sym
+                    for info in self._pending_buy_orders.values()
+                )
+                created_at = plan.get("created_at")
+                within_fill_grace = (
+                    isinstance(created_at, datetime)
+                    and (now - created_at).total_seconds() < 15.0
+                )
+                if sym not in self.day_symbols:
+                    self._split_addon_plans.pop(sym, None)
+                    continue
+                if pos is None or pos.quantity <= 0:
+                    # Retain 2nd-tranche plan while 1st-tranche pullback limit order is still waiting to fill
+                    if has_pending_buy or within_fill_grace:
+                        continue
                     self._split_addon_plans.pop(sym, None)
                     continue
                 deadline = _parse_hhmm(str(plan.get("deadline_hhmm") or "15:15"), (15, 15))
                 if t_now >= deadline:
                     self._split_addon_plans.pop(sym, None)
                     continue
-                created_at = plan.get("created_at")
                 if isinstance(created_at, datetime) and (now - created_at).total_seconds() < min_delay:
                     continue
 
@@ -2184,6 +2335,22 @@ class DayTrader:
                     if code in self._soft_sl_holds:
                         self._soft_sl_holds.pop(code, None)
                         self._soft_sl_notified_at.pop(code, None)
+                    # 4) Stagnation time-stop: free capital from dead sideways holdings
+                    ts_mins = int(getattr(self.config, "time_stop_minutes", 0) or 0)
+                    entry_ts = self._position_entry_times.get(code)
+                    if ts_mins > 0 and entry_ts is not None:
+                        held_secs = (now - entry_ts).total_seconds()
+                        min_peak = float(getattr(self.config, "time_stop_min_peak_pct", 0.015) or 0.015)
+                        max_ret = float(getattr(self.config, "time_stop_max_return_pct", 0.010))
+                        if held_secs >= ts_mins * 60.0 and peak_ratio < min_peak and ret_ratio <= max_ret:
+                            held_min = int(held_secs // 60)
+                            reason = (
+                                f"TIME_STOP (횡보 {held_min}분 >= {ts_mins}분 | "
+                                f"현재 {ret_ratio * 100:+.2f}%, 최고 {peak_ratio * 100:+.2f}% < +{min_peak * 100:.1f}%)"
+                            )
+                            self._soft_sl_holds.pop(code, None)
+                            self._soft_sl_notified_at.pop(code, None)
+                            records.append(self.sell_symbol(sym, price=cur_price, reason=reason))
 
             if records and self.notifier and self.notifier.enabled:
                 self.notifier.notify_trades("장중 익절/손절 매도", records)
@@ -2301,11 +2468,23 @@ class DayTrader:
 
             if cancelled:
                 # If full quantity went unfilled (0 shares held), clean up day_symbols
+                # and refund the unused daily entry slot so an unfilled pullback order
+                # does not silently exhaust MAX_DAILY_TRADES.
+                day = self.today_str()
                 positions = self._safe_positions()
                 for rec in cancelled:
-                    pos = positions.get(rec.symbol)
+                    code = rec.symbol.strip().upper()
+                    pos = positions.get(rec.symbol) or positions.get(code)
                     if pos is None or pos.quantity <= 0:
-                        self.day_symbols.pop(rec.symbol, None)
+                        self.day_symbols.pop(code, None)
+                        self._split_addon_plans.pop(code, None)
+                        self._position_entry_times.pop(code, None)
+                        self._position_peak_prices.pop(code, None)
+                        cur_cnt = int(self._daily_entry_count_by_date.get(day, 0))
+                        if cur_cnt > 0:
+                            self._daily_entry_count_by_date[day] = cur_cnt - 1
+                        self._ai_entry_cooldown_until[code] = now + timedelta(seconds=120)
+                self._persist_daystate()
                 self._last_event = f"매수 미체결 자동 취소 ({len(cancelled)}건)"
                 if self.notifier and self.notifier.enabled:
                     self.notifier.notify_trades("매수 미체결 자동 취소", cancelled)
@@ -2761,6 +2940,7 @@ class DayTrader:
                     "trailing_stop_pct": round(
                         float(getattr(self.config, "trailing_stop_pct", 0.015) or 0.015) * 100, 2
                     ),
+                    "time_stop_minutes": int(getattr(self.config, "time_stop_minutes", 0) or 0),
                     "ai_advisor_enabled": bool(self.ai_advisor.enabled),
                     "ai_advisor_backend": self.ai_advisor.backend,
                     "ai_advisor_model": self.ai_advisor.model,

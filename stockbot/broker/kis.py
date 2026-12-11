@@ -118,10 +118,13 @@ class KISBroker(Broker):
         # KIS TPS limits: mock = 1 req/s, live = ~18-20 req/s
         self._min_interval = 1.05 if self._is_mock else 0.08
         self._lock = threading.RLock()
+        self._balance_fetch_lock = threading.Lock()
         self._last_request_ts = 0.0
         self._balance_cache: Optional[Dict[str, Any]] = None
         self._balance_cache_ts: float = 0.0
-        self._balance_cache_ttl: float = 2.0
+        self._balance_cache_ttl: float = 4.5
+        self._balance_min_interval: float = 1.15
+        self._last_balance_fetch_ts: float = 0.0
         self._open_day_cache: Dict[str, bool] = {}
         self._order_orgno: Dict[str, str] = {}
 
@@ -605,38 +608,46 @@ class KISBroker(Broker):
             self._balance_cache_ts = 0.0
 
     def _inquire_balance(self, force_refresh: bool = False) -> Dict[str, Any]:
-        with self._lock:
-            now = time.monotonic()
-            if (
-                not force_refresh
-                and self._balance_cache is not None
-                and (now - self._balance_cache_ts) < self._balance_cache_ttl
-            ):
-                return self._balance_cache
+        with self._balance_fetch_lock:
+            with self._lock:
+                now = time.monotonic()
+                if (
+                    not force_refresh
+                    and self._balance_cache is not None
+                    and (now - self._balance_cache_ts) < self._balance_cache_ttl
+                ):
+                    return self._balance_cache
 
-        params = {
-            "CANO": self._cano,
-            "ACNT_PRDT_CD": self._prdt_cd,
-            "AFHR_FLPR_YN": "N",
-            "OFL_YN": "",
-            "INQR_DVSN": "02",
-            "UNPR_DVSN": "01",
-            "FUND_STTL_ICLD_YN": "N",
-            "FNCG_AMT_AUTO_RDPT_YN": "N",
-            "PRCS_DVSN": "00",
-            "CTX_AREA_FK100": "",
-            "CTX_AREA_NK100": "",
-        }
-        res = self._api_call(
-            "GET",
-            "/uapi/domestic-stock/v1/trading/inquire-balance",
-            tr_id=self._tr("TTTC8434R", "VTTC8434R"),
-            params=params,
-        )
-        with self._lock:
-            self._balance_cache = res
-            self._balance_cache_ts = time.monotonic()
-        return res
+            # KIS TTTC8434R enforces a strict per-account TPS ceiling (~1 req/s).
+            # Serialize and space real balance fetches to prevent EGW00215 bursts.
+            wait_sec = self._balance_min_interval - (time.monotonic() - self._last_balance_fetch_ts)
+            if wait_sec > 0 and self._last_balance_fetch_ts > 0:
+                self._sleep_fn(wait_sec)
+
+            params = {
+                "CANO": self._cano,
+                "ACNT_PRDT_CD": self._prdt_cd,
+                "AFHR_FLPR_YN": "N",
+                "OFL_YN": "",
+                "INQR_DVSN": "02",
+                "UNPR_DVSN": "01",
+                "FUND_STTL_ICLD_YN": "N",
+                "FNCG_AMT_AUTO_RDPT_YN": "N",
+                "PRCS_DVSN": "00",
+                "CTX_AREA_FK100": "",
+                "CTX_AREA_NK100": "",
+            }
+            self._last_balance_fetch_ts = time.monotonic()
+            res = self._api_call(
+                "GET",
+                "/uapi/domestic-stock/v1/trading/inquire-balance",
+                tr_id=self._tr("TTTC8434R", "VTTC8434R"),
+                params=params,
+            )
+            with self._lock:
+                self._balance_cache = res
+                self._balance_cache_ts = time.monotonic()
+            return res
 
     # -- Broker API ------------------------------------------------------
     def get_account(self) -> AccountState:

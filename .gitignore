@@ -18,6 +18,7 @@ env/
 .kis_token_cache.json
 .stockbot_scans.json
 .stockbot_daily_cache.json
+.stockbot_daystate.json
 
 # ---- IDE / OS ----
 .idea/

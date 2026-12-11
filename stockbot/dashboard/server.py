@@ -196,6 +196,7 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                         "dynamic_tp_enabled": bool(getattr(cfg, "dynamic_tp_enabled", False)),
                         "dynamic_tp_activate_pct": round(float(getattr(cfg, "dynamic_tp_activate_pct", 0.03) or 0.03) * 100, 2),
                         "trailing_stop_pct": round(float(getattr(cfg, "trailing_stop_pct", 0.015) or 0.015) * 100, 2),
+                        "time_stop_minutes": int(getattr(cfg, "time_stop_minutes", 0) or 0),
                         "ai_advisor_enabled": bool(getattr(cfg, "ai_advisor_enabled", False)),
                         "ai_advisor_backend": getattr(cfg, "ai_advisor_backend", "agy"),
                         "ai_advisor_model": getattr(cfg, "ai_advisor_model", "Gemini 4 Carbon (Low)"),

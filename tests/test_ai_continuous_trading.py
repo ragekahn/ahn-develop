@@ -464,3 +464,246 @@ def test_pullback_entry_blocks_peak_chase_and_uses_pullback_limit_bid():
     assert res_ok.vwap_stretch_pct <= 2.0
 
 
+def test_pending_buy_blocks_duplicate_entry_and_retains_split_addon():
+    """Unfilled pullback BUY limit orders must occupy MAX_BUY_COUNT slot AND keep 2nd split plan alive."""
+    clock = [datetime(2026, 12, 10, 9, 25, 0, tzinfo=KST)]
+    data = _FakeData({"092870": 61_400.0, "066570": 157_000.0})
+    broker = PaperBroker(initial_cash=860_000.0, price_source=data.get_price)
+    screener = _StubScreener(
+        [ScreenedStock("066570", "LG전자", "KOSPI", 157_000.0, 5.2, 800_000, score=0.90)]
+    )
+    cfg = Config(
+        broker="paper",
+        dry_run=False,
+        max_buy_count=1,
+        split_buy_enabled=True,
+        continuous_trading_enabled=True,
+        continuous_start_time="09:25",
+        ai_advisor_enabled=False,
+    )
+    trader = DayTrader(
+        config=cfg,
+        broker=broker,
+        data_provider=data,
+        screener=screener,
+        now_fn=lambda: clock[0],
+    )
+
+    # Simulate KIS pending pullback BUY limit order (not yet in broker.get_positions())
+    trader.day_symbols["092870"] = "엑시콘"
+    trader._pending_buy_orders["0005938300"] = {
+        "order_id": "0005938300",
+        "symbol": "092870",
+        "name": "엑시콘",
+        "quantity": 7,
+        "limit_price": 61_400.0,
+        "submitted_at": clock[0],
+    }
+    trader._split_addon_plans["092870"] = {
+        "symbol": "092870",
+        "name": "엑시콘",
+        "entry_price": 61_400.0,
+        "first_qty": 7,
+        "remaining_budget": 430_000.0,
+        "use_full_cash": True,
+        "session": "continuous",
+        "deadline_hhmm": "14:55",
+        "created_at": clock[0],
+    }
+
+    # 1) 25 seconds later, position still hasn't settled -> MUST block duplicate buy of LG전자!
+    clock[0] = datetime(2026, 12, 10, 9, 25, 25, tzinfo=KST)
+    ok, reason = trader._can_run_continuous_entry()
+    assert ok is False
+    assert "092870" in reason
+    assert trader.execute_continuous_entry() == []
+
+    # 2) monitor_split_addons() MUST retain the 2nd-tranche plan while 1st-tranche BUY is pending!
+    trader.monitor_split_addons()
+    assert "092870" in trader._split_addon_plans
+
+    # 3) If order is cancelled and >15s elapsed with no position -> plan is cleaned up
+    trader._pending_buy_orders.clear()
+    trader.monitor_split_addons()
+    assert "092870" not in trader._split_addon_plans
+
+
+def test_daystate_persists_across_restart_and_time_stop_exits_sideways(tmp_path):
+    """Mid-day restart must restore day_symbols (not misclassify as long-term) and honor TIME_STOP."""
+    clock = [datetime(2026, 12, 10, 9, 25, 0, tzinfo=KST)]
+    data = _FakeData({"066570": 157_000.0})
+    broker = PaperBroker(initial_cash=860_000.0, price_source=data.get_price)
+    scan_path = str(tmp_path / ".stockbot_scans.json")
+    cfg = Config(
+        broker="paper",
+        dry_run=False,
+        max_buy_count=1,
+        max_position_pct=0.0,
+        scan_store_path=scan_path,
+        time_stop_minutes=75,
+        time_stop_min_peak_pct=0.015,
+        time_stop_max_return_pct=0.010,
+        ai_advisor_enabled=False,
+    )
+    trader1 = DayTrader(config=cfg, broker=broker, data_provider=data, now_fn=lambda: clock[0])
+    rec = trader1.buy_symbol("066570", price=157_000.0, name="LG전자", quantity=2, reason="ENTRY")
+    assert rec.status.value == "filled"
+    assert (tmp_path / ".stockbot_daystate.json").is_file()
+
+    # Simulate mid-day process restart with the same broker holding 066570
+    clock[0] = datetime(2026, 12, 10, 10, 45, 0, tzinfo=KST)  # 80 min later
+    data.prices["066570"] = 156_000.0  # stagnant -0.64%, never hit +1.5%
+    trader2 = DayTrader(config=cfg, broker=broker, data_provider=data, now_fn=lambda: clock[0])
+
+    # 066570 restored as day_symbol, NOT misclassified as long-term!
+    assert "066570" in trader2.day_symbols
+    trader2.sync_long_term_holdings()
+    assert "066570" not in trader2.long_term_symbols
+
+    # monitor_positions triggers TIME_STOP after 80m >= 75m stagnation
+    exits = trader2.monitor_positions()
+    assert len(exits) == 1
+    assert "TIME_STOP" in exits[0].reason
+    assert "066570" not in broker.get_positions()
+
+
+def test_kis_inquire_balance_serializes_concurrent_calls():
+    """Concurrent get_account/get_positions calls must share 1 serialized TTTC8434R HTTP call."""
+    import threading
+    import time as _time
+    from stockbot.broker.kis import KISBroker
+
+    call_count = {"n": 0}
+
+    def _fake_http(method, url, headers=None, body=None, timeout=15.0):
+        if "/oauth2/tokenP" in url:
+            return {"access_token": "tok", "expires_in": 86400}
+        if "/inquire-balance" in url:
+            call_count["n"] += 1
+            _time.sleep(0.05)
+            return {
+                "rt_cd": "0",
+                "output1": [],
+                "output2": [{"dnca_tot_amt": "864825", "tot_evlu_amt": "864825"}],
+            }
+        raise AssertionError(url)
+
+    broker = KISBroker(
+        app_key="k",
+        app_secret="s",
+        account_no="12345678-01",
+        is_mock=False,
+        token_cache_path="",
+        http_request_fn=_fake_http,
+        sleep_fn=lambda _s: None,
+    )
+
+    threads = [
+        threading.Thread(target=broker.get_account if i % 2 == 0 else broker.get_positions)
+        for i in range(6)
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert call_count["n"] == 1
+
+
+def test_unfilled_cancel_refunds_daily_entry_count():
+    """A 100% unfilled BUY cancel (0 shares held) must refund daily_entry_count and clean up state."""
+    clock = [datetime(2026, 12, 10, 12, 37, 0, tzinfo=KST)]
+    data = _FakeData({"458870": 19_880.0})
+    broker = PaperBroker(initial_cash=848_000.0, price_source=data.get_price)
+    cancelled_ids: List[str] = []
+    broker.get_open_orders = lambda: [
+        {"order_id": "0023705300", "symbol": "458870", "open_qty": 21, "order_price": 19_840.0, "orgno": "91252"}
+    ]
+    broker.cancel_order = lambda oid, orgno="": cancelled_ids.append(oid)
+
+    cfg = Config(
+        broker="paper",
+        dry_run=False,
+        max_buy_count=1,
+        max_daily_trades=3,
+        unfilled_cancel_seconds=60,
+        continuous_trading_enabled=True,
+        ai_advisor_enabled=False,
+    )
+    trader = DayTrader(config=cfg, broker=broker, data_provider=data, now_fn=lambda: clock[0])
+    day = "2026-12-10"
+    trader.day_symbols["458870"] = "씨어스"
+    trader._daily_entry_count_by_date[day] = 3
+    trader._pending_buy_orders["0023705300"] = {
+        "order_id": "0023705300",
+        "symbol": "458870",
+        "name": "씨어스",
+        "quantity": 21,
+        "limit_price": 19_840.0,
+        "submitted_at": clock[0],
+    }
+
+    clock[0] = datetime(2026, 12, 10, 12, 38, 5, tzinfo=KST)
+    cancelled = trader.cancel_stale_buy_orders()
+    assert len(cancelled) == 1
+    assert cancelled_ids == ["0023705300"]
+    assert "458870" not in trader.day_symbols
+    assert trader._daily_entry_count_by_date[day] == 2
+    ok, _ = trader._can_run_continuous_entry()
+    assert ok is True
+
+
+def test_scan_telegram_alert_sent_only_once_at_trading_start():
+    """Automatic surge-list alerts must fire only once per day at trading start (not every 60s)."""
+    clock = [datetime(2026, 12, 10, 8, 35, 0, tzinfo=KST)]
+    data = _FakeData({"111111": 10_000.0})
+    broker = PaperBroker(initial_cash=500_000.0, price_source=data.get_price)
+    screener = _StubScreener(
+        [ScreenedStock("111111", "테스트종목", "KOSDAQ", 10_000.0, 3.5, 500_000, score=0.9)]
+    )
+
+    class _FakeNotifier:
+        enabled = True
+
+        def __init__(self) -> None:
+            self.scans: List[str] = []
+
+        def notify_scan(self, snap) -> bool:
+            self.scans.append(snap.label)
+            return True
+
+    notifier = _FakeNotifier()
+    cfg = Config(broker="paper", dry_run=True, ai_advisor_enabled=False)
+    trader = DayTrader(
+        config=cfg,
+        broker=broker,
+        data_provider=data,
+        screener=screener,
+        notifier=notifier,
+        now_fn=lambda: clock[0],
+    )
+
+    # 1) 08:35 pre-market scan -> no surge-list spam before trading opens
+    trader.run_scan(label="08:35", scheduled=True)
+    assert notifier.scans == []
+
+    # 2) 09:25 trading start -> sends ONCE!
+    clock[0] = datetime(2026, 12, 10, 9, 25, 0, tzinfo=KST)
+    trader.run_scan(label="intraday", scheduled=False)
+    assert notifier.scans == ["intraday"]
+
+    # 3) 09:26, 09:27, 13:00 repeated intraday scans -> silent!
+    clock[0] = datetime(2026, 12, 10, 9, 26, 0, tzinfo=KST)
+    trader.run_scan(label="intraday", scheduled=False)
+    clock[0] = datetime(2026, 12, 10, 13, 0, 0, tzinfo=KST)
+    trader.run_scan(label="intraday", scheduled=False)
+    assert notifier.scans == ["intraday"]
+
+    # 4) Explicit manual /scan still notifies when user asks
+    trader.run_scan(label="manual", scheduled=False)
+    assert notifier.scans == ["intraday", "manual"]
+
+
+
+
+
