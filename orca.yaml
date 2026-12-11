@@ -1,0 +1,10 @@
+# Orca workspace lifecycle scripts for ahn-develop
+# Runs automatically when Orca creates a new worktree for this repository.
+scripts:
+  setup: |
+    set -euo pipefail
+    if [ -n "${ORCA_ROOT_PATH:-}" ] && [ -f "$ORCA_ROOT_PATH/.env" ] && [ ! -f ".env" ]; then
+      cp "$ORCA_ROOT_PATH/.env" .env
+      chmod 600 .env
+    fi
+    ./scripts/setup_macos.sh --skip-tests
