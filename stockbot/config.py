@@ -114,6 +114,8 @@ class Config:
     afternoon_max_buy_count: int = 0  # <=0 falls back to max_buy_count
     afternoon_max_order_value: Optional[float] = None  # optional notional cap for afternoon buy (None -> max_order_value)
     liquidation_time: str = "15:15"  # liquidate day-traded positions before 15:20 close
+    nxt_aftermarket_enabled: bool = False  # if True, carry NXT-tradable positions past KRX close and liquidate on NXT (15:40~20:00)
+    nxt_liquidation_time: str = "19:50"  # NXT after-market limit liquidation time (KST, before 20:00 close)
     summary_time: str = "15:35"  # post-market daily investment summary notification (KST)
     evening_prep_time: str = ""  # optional KST HH:MM for evening daily-bar cache & watchlist prep (e.g. "18:00")
     daily_cache_path: str = ""  # optional JSON path for pre-cached 80d daily bars & watchlist
@@ -123,6 +125,7 @@ class Config:
     top_n: int = 10
     max_buy_count: int = 3  # max surging stocks to auto-buy after 2nd morning scan
     min_volume: int = 100_000  # minimum daily volume filter
+    min_trading_value: float = 0.0  # minimum daily KRW trading value filter (e.g. 3_000_000_000 = 30억; <=0 disables)
     min_return_pct: float = 2.0  # minimum intraday return % filter
     max_return_pct: float = 15.0  # upper intraday return % cap to avoid chasing near limit-up (<=0 disables)
     min_price: float = 1_000.0  # exclude sub-1,000 KRW penny stocks
@@ -145,10 +148,16 @@ class Config:
     entry_min_pullback_from_high_pct: float = 0.0  # min required % pullback from intraday high (e.g. 0.5 avoids buying exact top tick)
     entry_max_recent_spike_pct: float = 0.0  # reject if last 2m spiked >= this % (e.g. 1.5 blocks chasing big green candle; <=0 disables)
     entry_max_vwap_stretch_pct: float = 0.0  # reject if price is > this % above intraday VWAP (e.g. 2.0 forces entry near VWAP; <=0 disables)
+    entry_max_zero_vol_ratio: float = 0.0  # reject if fraction of recent 1m bars with 0 volume >= this ratio (e.g. 0.5; <=0 disables)
+    entry_gap_exhaustion_min_gap_pct: float = 0.0  # reject gap-exhausted stocks if open gap >= this % AND intraday gain <= max_intraday_pct (<=0 disables)
+    entry_gap_exhaustion_max_intraday_pct: float = 2.0  # max intraday % gain from open considered exhausted when gap >= min_gap_pct
+    entry_stale_high_window_minutes: int = 0  # reject if day_high was not formed/retested within the last N 1m bars (e.g. 30; <=0 disables)
     # --- Early-Breakout, Top-Down Sector-First, Continuous Intraday & Hybrid AI Advisor ---
     sector_first_enabled: bool = False  # if True, screen today's leading sectors/themes first (top-down) before picking stocks
     sector_strict_only: bool = False  # False (Option 1): prioritize leading sectors w/ bonus & AI context; True (Option 2): strict leading-sector only
     sector_top_k: int = 5  # number of top leading sectors/themes to scan
+    sector_max_rank: int = 0  # max rank inside a leading sector (e.g. 8 excludes #9+ laggards; <=0 disables)
+    sector_max_20d_return_pct: float = 0.0  # exclude overheated sectors whose 20d avg cumulative return >= this % (e.g. 60.0; <=0 disables)
     sector_min_change_pct: float = 1.5  # minimum sector average return % to qualify as leading
     sector_min_rise_ratio: float = 0.55  # minimum fraction of rising stocks in sector (0.55 = 55%)
     sector_bonus: float = 0.25  # score bonus for stocks inside a leading sector (plus follower bonus when leader is strong)
@@ -169,12 +178,16 @@ class Config:
     time_stop_min_peak_pct: float = 0.015  # disable time-stop if peak gain reached >= +1.5%
     time_stop_max_return_pct: float = 0.010  # trigger time-stop only if current return <= +1.0%
     ai_advisor_enabled: bool = False  # if True, consult AIAdvisor on 1m bars for entry/pullback/exit decisions
+    ai_intervention_mode: str = "full"  # entry_only (lightweight: entry gate only) | entry_and_sl | full
     ai_advisor_backend: str = "agy"  # agy | openai | anthropic | ollama
     ai_advisor_model: str = "Gemini 4 Carbon (Low)"
     ai_advisor_timeout_seconds: int = 25
     ai_min_confidence: float = 0.60
     ai_eval_cooldown_seconds: int = 45
     ai_entry_fallback_buy: bool = False  # False (fail-closed): skip BUY if AI call fails/times out
+    ai_entry_max_slippage_pct: float = 0.0  # skip BUY if live price jumped >= this % above AI-evaluated price (<=0 disables)
+    ai_exit_override_enabled: bool = False  # if True, let AI judge HOLD/SELL even above +5% / trailing and at/below -5% SL
+    emergency_stop_loss_pct: float = 0.0  # optional hard disaster stop-loss ceiling when ai_exit_override_enabled=True (<=0 disables)
     ai_advisor_agy_bin: str = ""
     monitor_interval_seconds: int = 5
     unfilled_cancel_seconds: int = 60  # auto-cancel unfilled BUY limit orders after N seconds (<=0 disables)
@@ -274,6 +287,8 @@ class Config:
                 else None
             ),
             liquidation_time=os.getenv("LIQUIDATION_TIME", "15:15").strip() or "15:15",
+            nxt_aftermarket_enabled=_env_bool("NXT_AFTERMARKET_ENABLED", False),
+            nxt_liquidation_time=os.getenv("NXT_LIQUIDATION_TIME", "19:50").strip() or "19:50",
             summary_time=os.getenv("SUMMARY_TIME", "15:35").strip() or "15:35",
             evening_prep_time=os.getenv("EVENING_PREP_TIME", "").strip(),
             daily_cache_path=_expand_path(os.getenv("DAILY_CACHE_PATH", "")),
@@ -283,6 +298,7 @@ class Config:
             top_n=_env_int("TOP_N", 10),
             max_buy_count=_env_int("MAX_BUY_COUNT", 3),
             min_volume=_env_int("MIN_VOLUME", 100_000),
+            min_trading_value=max(0.0, _env_float("MIN_TRADING_VALUE", 0.0)),
             min_return_pct=_env_float("MIN_RETURN_PCT", 2.0),
             max_return_pct=_env_float("MAX_RETURN_PCT", 15.0),
             min_price=_env_float("MIN_PRICE", 1_000.0),
@@ -333,9 +349,25 @@ class Config:
             entry_max_vwap_stretch_pct=max(
                 0.0, _env_float("ENTRY_MAX_VWAP_STRETCH_PCT", 0.0)
             ),
+            entry_max_zero_vol_ratio=max(
+                0.0, min(1.0, _env_float("ENTRY_MAX_ZERO_VOL_RATIO", 0.0))
+            ),
+            entry_gap_exhaustion_min_gap_pct=max(
+                0.0, _env_float("ENTRY_GAP_EXHAUSTION_MIN_GAP_PCT", 0.0)
+            ),
+            entry_gap_exhaustion_max_intraday_pct=max(
+                0.0, _env_float("ENTRY_GAP_EXHAUSTION_MAX_INTRADAY_PCT", 2.0)
+            ),
+            entry_stale_high_window_minutes=max(
+                0, _env_int("ENTRY_STALE_HIGH_WINDOW_MINUTES", 0)
+            ),
             sector_first_enabled=_env_bool("SECTOR_FIRST_ENABLED", False),
             sector_strict_only=_env_bool("SECTOR_STRICT_ONLY", False),
             sector_top_k=max(1, _env_int("SECTOR_TOP_K", 5)),
+            sector_max_rank=max(0, _env_int("SECTOR_MAX_RANK", 0)),
+            sector_max_20d_return_pct=max(
+                0.0, _env_float("SECTOR_MAX_20D_RETURN_PCT", 0.0)
+            ),
             sector_min_change_pct=max(0.0, _env_float("SECTOR_MIN_CHANGE_PCT", 1.5)),
             sector_min_rise_ratio=max(0.0, min(1.0, _env_float("SECTOR_MIN_RISE_RATIO", 0.55))),
             sector_bonus=max(0.0, min(0.6, _env_float("SECTOR_BONUS", 0.25))),
@@ -358,6 +390,9 @@ class Config:
             time_stop_min_peak_pct=max(0.0, _env_float("TIME_STOP_MIN_PEAK_PCT", 0.015)),
             time_stop_max_return_pct=_env_float("TIME_STOP_MAX_RETURN_PCT", 0.010),
             ai_advisor_enabled=_env_bool("AI_ADVISOR_ENABLED", False),
+            ai_intervention_mode=(
+                os.getenv("AI_INTERVENTION_MODE", "full").strip().lower() or "full"
+            ),
             ai_advisor_backend=os.getenv("AI_ADVISOR_BACKEND", "agy").strip().lower() or "agy",
             ai_advisor_model=(
                 os.getenv("AI_ADVISOR_MODEL", "Gemini 4 Carbon (Low)").strip()
@@ -367,6 +402,11 @@ class Config:
             ai_min_confidence=max(0.0, min(1.0, _env_float("AI_MIN_CONFIDENCE", 0.60))),
             ai_eval_cooldown_seconds=max(5, _env_int("AI_EVAL_COOLDOWN_SECONDS", 45)),
             ai_entry_fallback_buy=_env_bool("AI_ENTRY_FALLBACK_BUY", False),
+            ai_entry_max_slippage_pct=max(
+                0.0, _env_float("AI_ENTRY_MAX_SLIPPAGE_PCT", 0.0)
+            ),
+            ai_exit_override_enabled=_env_bool("AI_EXIT_OVERRIDE_ENABLED", False),
+            emergency_stop_loss_pct=max(0.0, _env_float("EMERGENCY_STOP_LOSS_PCT", 0.0)),
             ai_advisor_agy_bin=_expand_path(os.getenv("AI_ADVISOR_AGY_BIN", "")),
             monitor_interval_seconds=_env_int("MONITOR_INTERVAL_SECONDS", 5),
             unfilled_cancel_seconds=_env_int("UNFILLED_CANCEL_SECONDS", 60),

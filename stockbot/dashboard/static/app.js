@@ -248,12 +248,21 @@ async function loadDaytradeStatus() {
       scanTimes.push(`${r.evening_prep_time}(사전분석)`);
     }
     $('rule-scans').textContent = scanTimes.join(' · ');
-    const tpText = r.dynamic_tp_enabled
-      ? `+${r.dynamic_tp_activate_pct ?? 3}%(AI·트레일-${r.trailing_stop_pct ?? 1.5}%)`
-      : `+${r.take_profit_pct ?? 5}%`;
-    const slText = (r.stop_loss_analysis_enabled && r.hard_stop_loss_pct > (r.stop_loss_pct ?? 3))
-      ? `-${r.stop_loss_pct ?? 3}%(분석) · -${r.hard_stop_loss_pct}%(강제)`
-      : `-${r.stop_loss_pct ?? 3}%`;
+    const tpText = (r.ai_exit_override_enabled && r.ai_advisor_enabled)
+      ? (r.dynamic_tp_enabled
+          ? `+${r.dynamic_tp_activate_pct ?? 3}%(AI판단·5%+유지)`
+          : `+${r.take_profit_pct ?? 5}%(AI판단)`)
+      : (r.dynamic_tp_enabled
+          ? `+${r.dynamic_tp_activate_pct ?? 3}%(AI·트레일-${r.trailing_stop_pct ?? 1.5}%)`
+          : `+${r.take_profit_pct ?? 5}%`);
+    const emergencyText = (r.emergency_stop_loss_pct > 0)
+      ? `·-${r.emergency_stop_loss_pct}%(비상)`
+      : '';
+    const slText = (r.ai_exit_override_enabled && r.ai_advisor_enabled)
+      ? `-${r.stop_loss_pct ?? 3}%·-${r.hard_stop_loss_pct ?? 5}%(AI판단)${emergencyText}`
+      : ((r.stop_loss_analysis_enabled && r.hard_stop_loss_pct > (r.stop_loss_pct ?? 3))
+          ? `-${r.stop_loss_pct ?? 3}%(분석) · -${r.hard_stop_loss_pct}%(강제)`
+          : `-${r.stop_loss_pct ?? 3}%`);
     $('rule-tpsl').textContent = `${tpText} / ${slText}`;
     $('rule-liq').textContent = `${r.liquidation_time || '15:15'} KST`;
 

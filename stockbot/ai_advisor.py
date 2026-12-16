@@ -39,8 +39,9 @@ _DEFAULT_AGY_MODEL = "Gemini 4 Carbon (Low)"
 _SYSTEM_PROMPT = (
     "당신은 한국 주식(KRX 코스피/코스닥) 당일매매(데이 트레이딩) 급등주 전담 AI 트레이더입니다.\n"
     "핵심 원칙:\n"
-    "1. 이미 +12% 이상 과열 급등해 윗꼬리가 길거나 거래량이 꺾인 고점 추격(설거지)은 피하고, "
-    "과열 초입(거래량 점증 + VWAP/5분선 지지 + 깔끔한 돌파)을 선호합니다.\n"
+    "1. 장전 갭상승(+4% 이상)으로 이미 대부분 오른 뒤 장중(시가 대비) 추가 탄력 없이 횡보·소진된 종목이나, "
+    "당일 과열 상한(예: +7% 전후)에 육박해 윗꼬리가 길거나 거래량이 꺾인 고점 추격(설거지)은 피하고, "
+    "장중 실제 수급으로 시가 대비 상승 탄력이 붙은 돌파 초입(거래량 점증 + VWAP/5분선 지지)을 선호합니다.\n"
     "2. 중간 눌림목에서는 거래량이 마른 건전한 눌림+지지 반등인지(ADD/HOLD), "
     "거래량이 터지는 투매 이탈인지(SELL)를 1분봉으로 구분합니다.\n"
     "3. 수익 구간에서는 거래량 실린 강한 돌파면 홀딩(HOLD)해 수익을 키우고, "
@@ -353,6 +354,11 @@ class AIAdvisor:
         tech_signals: Sequence[str] = (),
         daily_meta: Optional[Dict[str, Any]] = None,
         rank_index: int = 1,
+        day_open: Optional[float] = None,
+        day_high: Optional[float] = None,
+        day_low: Optional[float] = None,
+        prev_close: Optional[float] = None,
+        max_return_pct: Optional[float] = None,
     ) -> AIDecision:
         """Judge whether *symbol* is an attractive early-breakout BUY, WAIT, or SKIP."""
         meta = daily_meta or {}
@@ -384,19 +390,59 @@ class AIAdvisor:
         sigs = ", ".join(list(tech_signals)[:5]) or "없음"
         bar_table = summarize_intraday_bars(bars, max_bars=18)
 
+        eff_open = float(day_open) if (day_open is not None and float(day_open) > 0) else None
+        eff_high = float(day_high) if (day_high is not None and float(day_high) > 0) else None
+        eff_low = float(day_low) if (day_low is not None and float(day_low) > 0) else None
+        eff_prev = float(prev_close) if (prev_close is not None and float(prev_close) > 0) else None
+        gap_pct = ((eff_open - eff_prev) / eff_prev * 100.0) if (eff_open and eff_prev) else None
+        intraday_from_open_pct = (
+            ((float(current_price) - eff_open) / eff_open * 100.0)
+            if (eff_open and current_price > 0)
+            else None
+        )
+        from_high_pct = (
+            ((eff_high - float(current_price)) / eff_high * 100.0)
+            if (eff_high and current_price > 0)
+            else None
+        )
+        pos_parts: List[str] = []
+        if gap_pct is not None:
+            pos_parts.append(f"장전 갭 {gap_pct:+.2f}%")
+        if intraday_from_open_pct is not None:
+            pos_parts.append(f"시가 대비 {intraday_from_open_pct:+.2f}%")
+        ohlc_parts: List[str] = []
+        if eff_open is not None:
+            ohlc_parts.append(f"시가 {eff_open:,.0f}")
+        if eff_low is not None:
+            ohlc_parts.append(f"저가 {eff_low:,.0f}")
+        if eff_high is not None:
+            hi_txt = f"고가 {eff_high:,.0f}"
+            if from_high_pct is not None:
+                hi_txt += f" (고점대비 -{from_high_pct:.2f}%)"
+            ohlc_parts.append(hi_txt)
+        if ohlc_parts:
+            pos_parts.append(" / ".join(ohlc_parts))
+        intraday_pos_line = f"- 장중 위치: {' | '.join(pos_parts)}\n" if pos_parts else ""
+        cap_part = (
+            f" (설정 상한 +{float(max_return_pct):.1f}%)"
+            if (max_return_pct is not None and float(max_return_pct) > 0)
+            else ""
+        )
+
         prompt = (
             f"[신규 1차 분할매수 진입 판단]\n"
             f"- 원칙: 꼭지 돌파 추격 금지, 눌림목 저점 지지 반등 초입만 진입 (적당한 자리가 없으면 억지 매수 없이 SKIP/WAIT → 다음 섹터 탐색 또는 관망)\n"
             f"- 종목: {name}({symbol}) | 스캔 순위: #{rank_index} | 사전관심후보: {'예' if in_wl else '아니오'}\n"
             f"{sector_line}"
-            f"- 현재가: {current_price:,.0f}원 | 당일 등락률: {change_pct:+.2f}% | 누적거래량: {volume:,d}주\n"
+            f"- 현재가: {current_price:,.0f}원 | 당일 등락률: {change_pct:+.2f}%{cap_part} | 누적거래량: {volume:,d}주\n"
+            f"{intraday_pos_line}"
             f"- 일봉 차트 신호: {sigs} (RSI14={rsi}, 5일이격도={disp5}%)\n"
             f"- 정량 1분봉 필터: {entry_quality_summary or '통과'}\n"
             f"- 최근 1분봉:\n{bar_table}\n\n"
             f"판단 기준 (꼭지 돌파 추격 절대 금지!):\n"
             f"- BUY: 1차 상승 후 거래량이 줄며 고점 대비 -0.5%~-2.5% 눌린 뒤 VWAP·5분선 부근(VWAP +2% 이내)에서 지지가 확인되고 다시 반등하기 시작하는 초입 저점 자리 (당일 강세 주도 섹터의 대장주 급등 + 2~3등주 초입 눌림목이면 수급 지속성 가점)\n"
             f"- WAIT: 방금 장대양봉으로 고점을 뚫었거나(추격 위험), VWAP에서 크게 벌어져 있어 눌림목이 올 때까지 기다려야 하는 자리\n"
-            f"- SKIP: 꼭지 윗꼬리 설거지, 거래량 급감 이탈, 시가/VWAP 하향 이탈, 이미 한 파동 끝난 단기 고점 피로 종목\n\n"
+            f"- SKIP: 꼭지 윗꼬리 설거지, 거래량 급감 이탈, 시가/VWAP 하향 이탈, 장전 갭으로 이미 대부분 오른 뒤 장중(시가 대비) 탄력 없이 횡보하는 소진 종목, 이미 한 파동 끝난 단기 고점 피로 종목\n\n"
             f'반드시 JSON만 반환: {{"action":"BUY"|"WAIT"|"SKIP","confidence":0.0~1.0,"reason":"한국어 한 줄 사유"}}'
         )
         return self._ask_structured(
@@ -449,22 +495,37 @@ class AIAdvisor:
         peak_price: float,
         bars: Sequence[Bar],
         profit_summary: str = "",
+        ai_exit_override: bool = False,
+        take_profit_pct: Optional[float] = None,
     ) -> AIDecision:
         """Judge dynamic profit exit above +3% (HOLD to ride momentum vs SELL to lock profit)."""
         ret_pct = ((current_price - avg_price) / avg_price * 100.0) if avg_price > 0 else 0.0
         peak_pct = ((peak_price - avg_price) / avg_price * 100.0) if avg_price > 0 else 0.0
         dd_pct = ((peak_price - current_price) / peak_price * 100.0) if peak_price > 0 else 0.0
         bar_table = summarize_intraday_bars(bars, max_bars=18)
+        tp_ref = float(take_profit_pct) if (take_profit_pct is not None and float(take_profit_pct) > 0) else 5.0
+        if ai_exit_override:
+            override_line = (
+                f"- 운용 모드: 목표가(+{tp_ref:.1f}%) 초과나 고점 대비 일부 눌림이 나와도 무조건 기계적 익절하지 않고, "
+                f"1분봉 추세·거래량 기준으로 보유(HOLD)/익절(SELL)을 직접 결정합니다.\n"
+            )
+            hold_rule = "- HOLD: 매수 거래량 유지·고점 갱신 흐름·5분선/VWAP 위 지지 또는 무거래량 건전한 눌림 → +5% 이상이어도 보유해 추가 상승 극대화"
+            sell_rule = "- SELL: 고점 윗꼬리 저항·거래량 터지는 매도 음봉·5분선/VWAP 이탈 등 추세 꺾임 확인 → 지금 수익 실현 익절"
+        else:
+            override_line = ""
+            hold_rule = "- HOLD: 매수 거래량 유지·고점 갱신 흐름·5분선/VWAP 위 강세 → 추가 상승 추종 (트레일링 -1.5% 보호 중)"
+            sell_rule = "- SELL: 고점 윗꼬리 출현·거래량 급감/매도 음봉·5분선 이탈 등 모멘텀 둔화 → 지금 수익 실현 익절"
         prompt = (
             f"[수익 구간 동적 익절(탈출 시점) 판단]\n"
             f"- 종목: {name}({symbol})\n"
             f"- 매입평단: {avg_price:,.0f}원 | 현재가: {current_price:,.0f}원 ({ret_pct:+.2f}%)\n"
             f"- 진입 후 최고가: {peak_price:,.0f}원 ({peak_pct:+.2f}%) | 고점 대비 밀림: -{dd_pct:.2f}%\n"
+            f"{override_line}"
             f"- 정량 1분봉 요약: {profit_summary}\n"
             f"- 최근 1분봉:\n{bar_table}\n\n"
             f"판단 기준:\n"
-            f"- HOLD: 매수 거래량 유지·고점 갱신 흐름·5분선/VWAP 위 강세 → 추가 상승 추종 (트레일링 -1.5% 보호 중)\n"
-            f"- SELL: 고점 윗꼬리 출현·거래량 급감/매도 음봉·5분선 이탈 등 모멘텀 둔화 → 지금 수익 실현 익절\n\n"
+            f"{hold_rule}\n"
+            f"{sell_rule}\n\n"
             f'반드시 JSON만 반환: {{"action":"HOLD"|"SELL","confidence":0.0~1.0,"reason":"한국어 한 줄 사유"}}'
         )
         return self._ask_structured(
@@ -483,19 +544,43 @@ class AIAdvisor:
         current_price: float,
         bars: Sequence[Bar],
         sl_summary: str = "",
+        breached_hard_sl: bool = False,
+        hard_stop_loss_pct: Optional[float] = None,
+        ai_exit_override: bool = False,
     ) -> AIDecision:
-        """Judge soft stop-loss zone (-3% ~ -5%) shakeout HOLD vs breakdown SELL."""
+        """Judge soft/deep stop-loss zone shakeout HOLD vs breakdown SELL."""
         ret_pct = ((current_price - avg_price) / avg_price * 100.0) if avg_price > 0 else 0.0
         bar_table = summarize_intraday_bars(bars, max_bars=18)
+        hard_ref = float(hard_stop_loss_pct) if (hard_stop_loss_pct is not None and float(hard_stop_loss_pct) > 0) else 5.0
+        if breached_hard_sl:
+            header = f"[하락 구간(-{hard_ref:.1f}% 이하 포함) AI 손절/보유 판단]"
+            mode_line = (
+                f"- 기준선 이탈: 손절 기준선(-{hard_ref:.1f}%) 하회 상태이지만 무조건 손절하지 말고, "
+                f"1분봉 기준으로 거래량 급감·지지 반등 여지가 뚜렷하면 HOLD, 투매 거래량 동반·지지선 완전 붕괴·연속 장대음봉이면 추가 손실 방지를 위해 즉시 SELL 하세요.\n"
+            )
+            hold_rule = "- HOLD: 투매 거래량 없이 과매도 눌림·하단 지지 반등(아랫꼬리/양봉 전환) 시그널이 뚜렷하여 보유 후 반등 대기"
+            sell_rule = "- SELL: 투매 거래량 동반·지지선 완전 붕괴·연속 음봉 하락 등 추세 이탈 확실 → 추가 급락 방지를 위해 즉시 손절"
+        else:
+            header = "[소프트 손절 구간(-3%~-5%) 개입 판단]"
+            mode_line = ""
+            hold_note = (
+                "(AI 분봉 지속 감시 · 추가 급락 시 즉시 재판단)"
+                if ai_exit_override
+                else "(하드 손절 -5% 보호 유지)"
+            )
+            hold_rule = f"- HOLD: 거래량이 급감한 무거래량 눌림목/흔들기이며 반등 여지가 있음 {hold_note}"
+            sell_rule = "- SELL: 투매 거래량 동반·지지선 완전 붕괴·연속 장대음봉 등 추세 이탈 확실 → 즉시 손절"
+
         prompt = (
-            f"[소프트 손절 구간(-3%~-5%) 개입 판단]\n"
+            f"{header}\n"
             f"- 종목: {name}({symbol})\n"
             f"- 매입평단: {avg_price:,.0f}원 | 현재가: {current_price:,.0f}원 ({ret_pct:+.2f}%)\n"
+            f"{mode_line}"
             f"- 정량 1분봉 손절 분석: {sl_summary}\n"
             f"- 최근 1분봉:\n{bar_table}\n\n"
             f"판단 기준:\n"
-            f"- HOLD: 거래량이 급감한 무거래량 눌림목/흔들기이며 반등 여지가 있음 (하드 손절 -5% 보호 유지)\n"
-            f"- SELL: 투매 거래량 동반·지지선 완전 붕괴·연속 장대음봉 등 추세 이탈 확실 → 즉시 손절\n\n"
+            f"{hold_rule}\n"
+            f"{sell_rule}\n\n"
             f'반드시 JSON만 반환: {{"action":"HOLD"|"SELL","confidence":0.0~1.0,"reason":"한국어 한 줄 사유"}}'
         )
         return self._ask_structured(

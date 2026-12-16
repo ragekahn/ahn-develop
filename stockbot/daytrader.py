@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import threading
+import time
 from datetime import datetime, time as dtime, timedelta
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 from zoneinfo import ZoneInfo
@@ -69,6 +70,14 @@ def _parse_hhmm(value: str, default: Tuple[int, int]) -> dtime:
         return dtime(hour=int(parts[0]), minute=int(parts[1]))
     except Exception:
         return dtime(hour=default[0], minute=default[1])
+
+
+def _next_weekday_str(base_date_str: str) -> str:
+    """Return the next Monday-Friday ``YYYY-MM-DD`` date after *base_date_str*."""
+    dt = datetime.strptime(base_date_str, "%Y-%m-%d").date() + timedelta(days=1)
+    while dt.weekday() >= 5:
+        dt += timedelta(days=1)
+    return dt.isoformat()
 
 
 class DayTrader:
@@ -195,8 +204,13 @@ class DayTrader:
 
         self._lock = threading.RLock()
         self._last_leading_sectors: List[Dict[str, Any]] = []
+        self._last_overheated_sector_symbols: Set[str] = set()
         self.day_symbols: Dict[str, str] = {}  # symbols bought today: code -> name
         self.long_term_symbols: Set[str] = set()  # pre-existing holdings excluded from day-trading
+        self._no_stoploss_symbols: Set[str] = set()  # symbols held intentionally without SL/TIME_STOP/EOD auto-sell
+        self._carryover_plans: Dict[str, Dict[str, str]] = {}  # code -> {name, from_date, active_date}
+        self._carryover_active_symbols: Set[str] = set()  # prior-day carryovers actively managed today
+        self._active_date: str = self.today_str()
         self.trade_log: List[DayTradeRecord] = []
         self._completed_scans: Set[Tuple[str, str]] = set()
         self._empty_scan_retries: Dict[Tuple[str, str], int] = {}
@@ -215,12 +229,15 @@ class DayTrader:
         self._evening_prep_dates: Set[str] = set()
         self._stopped_out_by_date: Dict[str, Set[str]] = {}
         self._liquidated_dates: Set[str] = set()
+        self._nxt_liquidated_dates: Set[str] = set()
         self._summary_sent_dates: Set[str] = set()
         self._scan_notified_dates: Set[str] = set()
         self._position_peak_prices: Dict[str, float] = {}
         self._position_entry_times: Dict[str, datetime] = {}
         self._ai_recent_decisions: List[Dict[str, Any]] = []
         self._ai_last_eval_at: Dict[Tuple[str, str], datetime] = {}
+        self._ai_hold_state: Dict[Tuple[str, str], Tuple[datetime, float, str]] = {}
+        self._recent_filter_quotes: Dict[str, Tuple[float, Dict[str, float]]] = {}
         self._ai_entry_cooldown_until: Dict[str, datetime] = {}
         self._continuous_last_scan_at: Optional[datetime] = None
         self._daily_entry_count_by_date: Dict[str, int] = {}
@@ -321,10 +338,32 @@ class DayTrader:
                 "position_peak_prices": {
                     sym: float(p) for sym, p in self._position_peak_prices.items()
                 },
+                "split_addon_plans": {
+                    sym: {
+                        "symbol": str(p.get("symbol") or sym),
+                        "name": str(p.get("name") or sym),
+                        "session": str(p.get("session") or ""),
+                        "entry_price": float(p.get("entry_price") or 0.0),
+                        "first_qty": int(p.get("first_qty") or 0),
+                        "remaining_budget": float(p.get("remaining_budget") or 0.0),
+                        "use_full_cash": bool(p.get("use_full_cash", False)),
+                        "created_at": (
+                            p["created_at"].isoformat()
+                            if isinstance(p.get("created_at"), datetime)
+                            else str(p.get("created_at") or "")
+                        ),
+                        "deadline_hhmm": str(p.get("deadline_hhmm") or "15:15"),
+                        "addon_retries": int(p.get("addon_retries") or 0),
+                    }
+                    for sym, p in self._split_addon_plans.items()
+                },
                 "daily_entry_count": int(self._daily_entry_count_by_date.get(day, 0)),
                 "daily_realized_pnl": float(self._daily_realized_pnl_by_date.get(day, 0.0)),
                 "daily_base_capital": float(self._daily_base_capital_by_date.get(day, 0.0)),
                 "stopped_out": sorted(self._stopped_out_by_date.get(day, set())),
+                "no_stoploss_symbols": sorted(self._no_stoploss_symbols),
+                "carryover_plans": dict(self._carryover_plans),
+                "carryover_active_symbols": sorted(self._carryover_active_symbols),
                 "daily_loss_halted": day in self._daily_loss_halted_dates,
                 "scan_notified": day in self._scan_notified_dates,
             }
@@ -346,7 +385,30 @@ class DayTrader:
             if not isinstance(raw, dict):
                 return
             day = self.today_str()
-            if str(raw.get("date") or "") != day:
+            raw_date = str(raw.get("date") or "")
+            raw_plans = raw.get("carryover_plans") or {}
+            if isinstance(raw_plans, dict):
+                for sym, p in raw_plans.items():
+                    code = str(sym).strip().upper()
+                    if not code or not isinstance(p, dict):
+                        continue
+                    self._carryover_plans[code] = {
+                        "name": str(p.get("name") or code),
+                        "from_date": str(p.get("from_date") or raw_date),
+                        "active_date": str(p.get("active_date") or day),
+                    }
+            if raw_date != day:
+                if raw_date and raw_date < day and self._carryover_plans:
+                    activated = self._activate_due_carryovers(day)
+                    if activated:
+                        _log.info(
+                            "Activated carryover symbols from %s for %s: %s",
+                            raw_date,
+                            day,
+                            activated,
+                        )
+                        self._active_date = day
+                        self._persist_daystate()
                 return
             for sym, name in (raw.get("day_symbols") or {}).items():
                 code = str(sym).strip().upper()
@@ -370,6 +432,32 @@ class DayTrader:
                         self._position_peak_prices[code] = val
                 except (TypeError, ValueError):
                     pass
+            for sym, p in (raw.get("split_addon_plans") or {}).items():
+                code = str(sym).strip().upper()
+                if not code or not isinstance(p, dict):
+                    continue
+                created_dt: Optional[datetime] = None
+                raw_created = p.get("created_at")
+                if raw_created:
+                    try:
+                        dt = datetime.fromisoformat(str(raw_created))
+                        created_dt = (
+                            dt.replace(tzinfo=self.tz) if dt.tzinfo is None else dt.astimezone(self.tz)
+                        )
+                    except Exception:
+                        created_dt = None
+                self._split_addon_plans[code] = {
+                    "symbol": code,
+                    "name": str(p.get("name") or self.day_symbols.get(code) or code),
+                    "session": str(p.get("session") or ""),
+                    "entry_price": float(p.get("entry_price") or 0.0),
+                    "first_qty": int(p.get("first_qty") or 0),
+                    "remaining_budget": float(p.get("remaining_budget") or 0.0),
+                    "use_full_cash": bool(p.get("use_full_cash", False)),
+                    "created_at": created_dt or self.now(),
+                    "deadline_hhmm": str(p.get("deadline_hhmm") or "15:15"),
+                    "addon_retries": int(p.get("addon_retries") or 0),
+                }
             cnt = int(raw.get("daily_entry_count") or 0)
             if cnt > 0:
                 self._daily_entry_count_by_date[day] = cnt
@@ -382,13 +470,28 @@ class DayTrader:
             stopped = {str(s).strip().upper() for s in (raw.get("stopped_out") or []) if str(s).strip()}
             if stopped:
                 self._stopped_out_by_date[day] = stopped
+            no_sl = {
+                str(s).strip().upper()
+                for s in (raw.get("no_stoploss_symbols") or [])
+                if str(s).strip()
+            }
+            if no_sl:
+                self._no_stoploss_symbols = no_sl
+            active_co = {
+                str(s).strip().upper()
+                for s in (raw.get("carryover_active_symbols") or [])
+                if str(s).strip()
+            }
+            if active_co:
+                self._carryover_active_symbols = active_co
+            self._activate_due_carryovers(day)
             if bool(raw.get("daily_loss_halted", False)):
                 self._daily_loss_halted_dates.add(day)
             if bool(raw.get("scan_notified", False)):
                 self._scan_notified_dates.add(day)
             _log.info(
-                "Restored today's daystate (%s): day_symbols=%s, trades=%d, pnl=%.0f",
-                day, list(self.day_symbols.keys()), cnt, pnl,
+                "Restored today's daystate (%s): day_symbols=%s, no_sl=%s, trades=%d, pnl=%.0f",
+                day, list(self.day_symbols.keys()), sorted(self._no_stoploss_symbols), cnt, pnl,
             )
         except Exception as exc:
             _log.debug("Could not restore daystate from %s: %s", path, exc)
@@ -522,6 +625,68 @@ class DayTrader:
         }
 
     # -- 2. TOP 10 Surge Screener & Top-Down Sector-First Scan -----------
+    def _filter_overheated_sectors(
+        self,
+        sectors: List[SectorGroup],
+        raw_stocks: List[ScreenedStock],
+    ) -> Tuple[List[SectorGroup], List[ScreenedStock], Set[str]]:
+        """Exclude sectors whose 20-day average cumulative return >= ``sector_max_20d_return_pct``."""
+        max_20d = float(getattr(self.config, "sector_max_20d_return_pct", 0.0) or 0.0)
+        if max_20d <= 0 or self.daily_cache is None or not sectors or not raw_stocks:
+            return (sectors, raw_stocks, set())
+
+        by_sec: Dict[str, List[ScreenedStock]] = {}
+        for st in raw_stocks:
+            sname = str((st.technical or {}).get("sector_name") or "").strip()
+            if sname:
+                by_sec.setdefault(sname, []).append(st)
+
+        overheated_names: Set[str] = set()
+        overheated_syms: Set[str] = set()
+        for grp in sectors:
+            members = by_sec.get(grp.name, [])
+            rets_20d: List[float] = []
+            for m in members:
+                bars = self.daily_cache.get_bars(m.symbol)
+                if not bars or len(bars) < 20:
+                    continue
+                if float(m.price or 0.0) > 0:
+                    ref_close = float(bars[-20].close)
+                    cur_px = float(m.price)
+                elif len(bars) >= 21:
+                    ref_close = float(bars[-21].close)
+                    cur_px = float(bars[-1].close)
+                else:
+                    continue
+                if ref_close > 0 and cur_px > 0:
+                    rets_20d.append(((cur_px / ref_close) - 1.0) * 100.0)
+            if not rets_20d:
+                continue
+            avg_20d = sum(rets_20d) / len(rets_20d)
+            if avg_20d >= max_20d:
+                overheated_names.add(grp.name)
+                for m in members:
+                    overheated_syms.add(m.symbol.strip().upper())
+                _log.info(
+                    "Excluded overheated sector '%s' (20d avg=%+.1f%% >= %.1f%%, matched=%d)",
+                    grp.name,
+                    avg_20d,
+                    max_20d,
+                    len(rets_20d),
+                )
+
+        if not overheated_names:
+            return (sectors, raw_stocks, set())
+
+        kept_sectors = [g for g in sectors if g.name not in overheated_names]
+        kept_stocks = [
+            st
+            for st in raw_stocks
+            if str((st.technical or {}).get("sector_name") or "").strip() not in overheated_names
+            and st.symbol.strip().upper() not in overheated_syms
+        ]
+        return (kept_sectors, kept_stocks, overheated_syms)
+
     def _scan_sector_first_snapshot(
         self,
         *,
@@ -534,6 +699,8 @@ class DayTrader:
         assert self.sector_scanner is not None
         now = self.now()
         sectors, raw_stocks = self.sector_scanner.scan(label=label)
+        sectors, raw_stocks, overheated_syms = self._filter_overheated_sectors(sectors, raw_stocks)
+        self._last_overheated_sector_symbols = overheated_syms
         self._last_leading_sectors = [g.to_dict() for g in sectors]
 
         if not sectors or not raw_stocks:
@@ -553,14 +720,30 @@ class DayTrader:
         )
         raw_max_ret = getattr(self.config, "max_return_pct", None)
         max_ret = float(raw_max_ret) if (raw_max_ret is not None and float(raw_max_ret) > 0) else None
+        min_tval = max(0.0, float(getattr(self.config, "min_trading_value", 0.0) or 0.0))
+        max_sec_rank = max(0, int(getattr(self.config, "sector_max_rank", 0) or 0))
 
         def _within_cap(s: ScreenedStock) -> bool:
             return max_ret is None or s.change_pct <= max_ret
 
+        def _passes_sector_liquidity(s: ScreenedStock) -> bool:
+            if min_tval > 0:
+                est_tval = float(s.trading_value) if float(s.trading_value or 0.0) > 0 else float(s.price) * float(s.volume)
+                if est_tval < min_tval:
+                    return False
+            if max_sec_rank > 0 and isinstance(s.technical, dict):
+                sr = int(s.technical.get("sector_rank") or 0)
+                if sr > max_sec_rank:
+                    return False
+            return True
+
         strict = [
             s
             for s in raw_stocks
-            if s.change_pct >= ret_floor and _within_cap(s) and s.volume >= vol_floor
+            if s.change_pct >= ret_floor
+            and _within_cap(s)
+            and s.volume >= vol_floor
+            and _passes_sector_liquidity(s)
         ]
 
         if not strict:
@@ -689,6 +872,8 @@ class DayTrader:
                     merged: Dict[str, ScreenedStock] = {s.symbol: s for s in sec_snap.stocks}
                     lead_names = ", ".join(g.name for g in sectors[:5])
                     for s in base_snap.stocks:
+                        if s.symbol.strip().upper() in self._last_overheated_sector_symbols:
+                            continue
                         if s.symbol not in merged:
                             if not isinstance(s.technical, dict):
                                 s.technical = {}
@@ -834,6 +1019,7 @@ class DayTrader:
         reason: str = "SURGE_BUY",
         slots: int = 1,
         max_order_value: Optional[float] = None,
+        prefetched_quote: Optional[Dict[str, float]] = None,
     ) -> DayTradeRecord:
         """Size, risk-check, and submit a BUY order for *symbol*."""
         with self._lock:
@@ -856,7 +1042,11 @@ class DayTrader:
                 self.trade_log.append(rec)
                 return rec
 
-            live_quote = self._lookup_broker_quote(sym)
+            live_quote = (
+                dict(prefetched_quote)
+                if (isinstance(prefetched_quote, dict) and prefetched_quote.get("price"))
+                else self._lookup_broker_quote(sym)
+            )
             ref_price = live_quote.get("price") if live_quote.get("price") else price
             if ref_price is None or ref_price <= 0:
                 ref_price = self._lookup_price(sym)
@@ -899,21 +1089,68 @@ class DayTrader:
                     )
                 sizing_price = limit_price
 
+            order_type = OrderType.LIMIT if use_limit else OrderType.MARKET
+            buyable = self._lookup_broker_buyable(
+                sym, limit_price if use_limit else None, order_type
+            )
+            sizing_account = account
+            broker_buyable_qty: Optional[int] = None
+            broker_ord_psbl_cash: Optional[float] = None
+            if isinstance(buyable, dict):
+                raw_nrcvb_amt = buyable.get("nrcvb_buy_amt")
+                raw_ord_cash = buyable.get("ord_psbl_cash")
+                if raw_ord_cash is not None:
+                    broker_ord_psbl_cash = max(0.0, float(raw_ord_cash))
+                broker_cash: Optional[float] = None
+                if raw_nrcvb_amt is not None:
+                    broker_cash = max(0.0, float(raw_nrcvb_amt))
+                elif broker_ord_psbl_cash is not None:
+                    broker_cash = broker_ord_psbl_cash
+                if broker_cash is not None:
+                    sizing_account = AccountState(
+                        cash=broker_cash,
+                        equity=account.equity,
+                        currency=account.currency,
+                    )
+                raw_qty = buyable.get("nrcvb_buy_qty")
+                if raw_qty is not None:
+                    broker_buyable_qty = max(0, int(raw_qty))
+
             effective_order_cap = (
                 max_order_value
                 if (max_order_value is not None and max_order_value > 0)
                 else self.config.max_order_value
             )
-            qty = (
-                int(quantity)
-                if quantity is not None and int(quantity) > 0
-                else self.risk.calculate_buy_quantity(
+            if quantity is not None and int(quantity) > 0:
+                qty = int(quantity)
+            else:
+                qty = self.risk.calculate_buy_quantity(
                     sizing_price,
-                    account,
+                    sizing_account,
                     slots=slots,
                     max_order_value=effective_order_cap,
                 )
-            )
+                if broker_buyable_qty is not None:
+                    if qty > broker_buyable_qty:
+                        _log.info(
+                            "Capping %s BUY qty %d -> %d via broker buyable inquiry "
+                            "(balance_cash=%.0f, nrcvb_amt=%.0f)",
+                            sym, qty, broker_buyable_qty, account.cash, sizing_account.cash,
+                        )
+                        qty = broker_buyable_qty
+                    elif (
+                        qty == 0
+                        and broker_buyable_qty >= 1
+                        and slots == 1
+                        and (effective_order_cap is None or effective_order_cap >= sizing_price)
+                        and (
+                            self.config.max_position_pct <= 0
+                            or account.equity <= 0
+                            or account.equity * self.config.max_position_pct >= sizing_price
+                        )
+                    ):
+                        # Broker explicitly confirmed >=1 no-margin share is affordable
+                        qty = 1
             if qty <= 0:
                 rec = DayTradeRecord(
                     timestamp=self.now(),
@@ -932,7 +1169,7 @@ class DayTrader:
                 symbol=sym,
                 side=Side.BUY,
                 quantity=qty,
-                order_type=OrderType.LIMIT if use_limit else OrderType.MARKET,
+                order_type=order_type,
                 limit_price=limit_price,
             )
             order._reference_price = sizing_price  # type: ignore[attr-defined]
@@ -941,8 +1178,20 @@ class DayTrader:
 
             # Evaluate MAX_POSITIONS strictly against day-trading positions,
             # so existing long-term holdings do NOT block new day-trade entries.
+            eval_account = sizing_account
+            if (
+                broker_buyable_qty is not None
+                and order.quantity <= broker_buyable_qty
+                and broker_ord_psbl_cash is not None
+                and broker_ord_psbl_cash > sizing_account.cash
+            ):
+                eval_account = AccountState(
+                    cash=broker_ord_psbl_cash,
+                    equity=account.equity,
+                    currency=account.currency,
+                )
             day_positions = self._daytrade_positions(positions)
-            decision = self.risk.evaluate(order, account, day_positions)
+            decision = self.risk.evaluate(order, eval_account, day_positions)
             if not decision.approved:
                 rec = DayTradeRecord(
                     timestamp=self.now(),
@@ -982,6 +1231,42 @@ class DayTrader:
                 return rec
 
             filled = self.broker.place_order(order)
+            retry_attempts = 0
+            while (
+                filled.status is OrderStatus.REJECTED
+                and quantity is None
+                and order.quantity > 1
+                and retry_attempts < 2
+                and self._is_insufficient_cash_error(filled.error)
+            ):
+                retry_attempts += 1
+                fresh_buyable = self._lookup_broker_buyable(
+                    sym, limit_price if use_limit else None, order.order_type
+                )
+                fresh_qty: Optional[int] = None
+                if isinstance(fresh_buyable, dict) and fresh_buyable.get("nrcvb_buy_qty") is not None:
+                    fresh_qty = max(0, int(fresh_buyable["nrcvb_buy_qty"]))
+                if fresh_qty is not None and fresh_qty < order.quantity:
+                    next_qty = fresh_qty
+                else:
+                    next_qty = min(order.quantity - 1, max(1, int(order.quantity * 0.96)))
+                if next_qty <= 0 or next_qty >= order.quantity:
+                    break
+                _log.warning(
+                    "BUY %s rejected for insufficient cash (%s); retrying with reduced qty %d -> %d (%d/2)",
+                    sym, filled.error, order.quantity, next_qty, retry_attempts,
+                )
+                order = Order(
+                    symbol=sym,
+                    side=Side.BUY,
+                    quantity=next_qty,
+                    order_type=order.order_type,
+                    limit_price=limit_price,
+                )
+                order._reference_price = sizing_price  # type: ignore[attr-defined]
+                if effective_order_cap is not None and effective_order_cap > 0:
+                    order._max_order_value = effective_order_cap  # type: ignore[attr-defined]
+                filled = self.broker.place_order(order)
             fill_price = filled.filled_price or ref_price
             if filled.status in (OrderStatus.FILLED, OrderStatus.PENDING):
                 self.day_symbols[sym] = name or sym
@@ -1027,6 +1312,7 @@ class DayTrader:
         reason: str = "MANUAL_SELL",
         allow_long_term: bool = False,
         force_market: bool = False,
+        exchange_id: str = "",
     ) -> DayTradeRecord:
         """Risk-check and submit a SELL order for a held *symbol*."""
         with self._lock:
@@ -1074,11 +1360,22 @@ class DayTrader:
             )
             name = pos.name or self.day_symbols.get(sym, "")
 
-            use_limit = (
-                not force_market
-                and (getattr(self.config, "order_type", "limit") or "limit").lower() == "limit"
-            )
+            eff_excg = (exchange_id or "").strip().upper()
+            if not eff_excg and self._is_nxt_aftermarket_now():
+                eff_excg = "NXT"
+
             slippage_pct = max(0.0, float(getattr(self.config, "slippage_pct", 0.008)))
+            if eff_excg == "NXT":
+                # NXT after-market only supports LIMIT orders; use wider marketable-limit
+                # slippage for urgent exits (SL / 19:50 liquidation).
+                use_limit = True
+                if force_market:
+                    slippage_pct = max(slippage_pct, 0.015)
+            else:
+                use_limit = (
+                    not force_market
+                    and (getattr(self.config, "order_type", "limit") or "limit").lower() == "limit"
+                )
             limit_price: Optional[float] = None
             if use_limit and ref_price > 0:
                 limit_price = compute_marketable_limit_price(
@@ -1098,6 +1395,8 @@ class DayTrader:
                 limit_price=limit_price,
             )
             order._reference_price = ref_price  # type: ignore[attr-defined]
+            if eff_excg in ("KRX", "NXT", "SOR"):
+                order._exchange_id = eff_excg  # type: ignore[attr-defined]
 
             # Evaluate SELL against full positions when allow_long_term=True,
             # otherwise strictly against day-trading positions.
@@ -1143,6 +1442,18 @@ class DayTrader:
 
             filled = self.broker.place_order(order)
             fill_price = filled.filled_price or ref_price
+            if filled.status in (OrderStatus.FILLED, OrderStatus.PENDING) and filled.order_id:
+                get_fill_px = getattr(self.broker, "get_order_fill_price", None)
+                if callable(get_fill_px):
+                    try:
+                        actual_px = get_fill_px(
+                            filled.order_id,
+                            trade_date=self.now().strftime("%Y%m%d"),
+                        )
+                        if actual_px is not None and float(actual_px) > 0:
+                            fill_price = float(actual_px)
+                    except Exception as exc:
+                        _log.debug("get_order_fill_price failed for %s: %s", filled.order_id, exc)
             realized_pnl = (fill_price - pos.avg_price) * order.quantity if pos.avg_price > 0 else 0.0
             realized_ret = (
                 ((fill_price - pos.avg_price) / pos.avg_price * 100.0)
@@ -1154,8 +1465,10 @@ class DayTrader:
                 self.day_symbols.pop(sym, None)
                 self._morning_symbols.discard(sym)
                 self._split_addon_plans.pop(sym, None)
-                self._soft_sl_holds.pop(sym, None)
-                self._soft_sl_notified_at.pop(sym, None)
+                self._clear_symbol_exit_state(sym)
+                self._no_stoploss_symbols.discard(sym)
+                self._carryover_active_symbols.discard(sym)
+                self._carryover_plans.pop(sym, None)
                 self._position_peak_prices.pop(sym, None)
                 self._position_entry_times.pop(sym, None)
 
@@ -1225,7 +1538,9 @@ class DayTrader:
             "use_full_cash": bool(use_full_cash),
             "created_at": self.now(),
             "deadline_hhmm": deadline_hhmm,
+            "addon_retries": 0,
         }
+        self._persist_daystate()
 
     def _candidate_est_sizing_price(self, symbol: str, price: float) -> float:
         """Estimate BUY order sizing price (respecting pullback buy offset or marketable limit)."""
@@ -1272,29 +1587,50 @@ class DayTrader:
         if not bool(getattr(self.config, "entry_filter_enabled", False)):
             return (True, "")
         sym = cand.symbol.strip().upper()
-        bars = self._fetch_intraday_bars(sym, limit=30)
+        stale_high_win = int(getattr(self.config, "entry_stale_high_window_minutes", 0) or 0)
+        bars = self._fetch_intraday_bars(sym, limit=max(30, stale_high_win))
         quote = self._lookup_broker_quote(sym)
+        q_ts = time.monotonic()
         live_price = quote.get("price") if quote.get("price") else cand.price
+        eff_prev = quote.get("prev_close") or (
+            cand.prev_close if getattr(cand, "prev_close", 0.0) and cand.prev_close > 0 else None
+        )
         max_pb = float(getattr(self.config, "entry_max_pullback_from_high_pct", 2.5) or 2.5)
         min_pb = float(getattr(self.config, "entry_min_pullback_from_high_pct", 0.0) or 0.0)
         max_spike = float(getattr(self.config, "entry_max_recent_spike_pct", 0.0) or 0.0)
         max_vwap_ext = float(getattr(self.config, "entry_max_vwap_stretch_pct", 0.0) or 0.0)
+        max_zero_vol = float(getattr(self.config, "entry_max_zero_vol_ratio", 0.0) or 0.0)
+        gap_exh_min_gap = float(getattr(self.config, "entry_gap_exhaustion_min_gap_pct", 0.0) or 0.0)
+        gap_exh_max_intra = float(getattr(self.config, "entry_gap_exhaustion_max_intraday_pct", 2.0) or 2.0)
         check: EntryQualityAnalysis = analyze_intraday_entry_quality(
             bars=bars,
             current_price=float(live_price),
             day_open=quote.get("open"),
             day_high=quote.get("high"),
+            prev_close=eff_prev,
             max_pullback_from_high_pct=max_pb,
             min_pullback_from_high_pct=min_pb,
             max_recent_spike_pct=max_spike,
             max_vwap_stretch_pct=max_vwap_ext,
+            max_zero_vol_ratio=max_zero_vol,
+            gap_exhaustion_min_gap_pct=gap_exh_min_gap,
+            gap_exhaustion_max_intraday_pct=gap_exh_max_intra,
+            stale_high_window_bars=stale_high_win,
         )
+        if check.passed and quote:
+            self._recent_filter_quotes[sym] = (q_ts, dict(quote))
         if not check.passed:
             _log.info(
                 "Entry fakeout filter rejected %s (%s): %s",
                 sym, cand.name, check.summary,
             )
         return (check.passed, check.summary)
+
+    def _pop_fresh_filter_quote(self, symbol: str, max_age_sec: float = 2.0) -> Optional[Dict[str, float]]:
+        entry = self._recent_filter_quotes.pop(symbol.strip().upper(), None)
+        if entry is not None and (time.monotonic() - entry[0]) < max_age_sec:
+            return entry[1]
+        return None
 
     def execute_morning_buys(
         self, candidates: Optional[Sequence[ScreenedStock]] = None
@@ -1361,11 +1697,20 @@ class DayTrader:
             use_full_cash = session_order_cap is None or session_order_cap <= 0
 
             records: List[DayTradeRecord] = []
-            remaining_slots = len(to_buy)
+            total_slots = max(1, len(to_buy))
+            remaining_slots = total_slots
+            batch_account = self._account_excluding_reserved_addons(account)
             for cand in to_buy:
-                total_cap, first_cap = self._tranche_order_cap(
-                    session_order_cap, account, remaining_slots
-                )
+                if split_on:
+                    total_cap, first_cap = self._tranche_order_cap(
+                        session_order_cap, batch_account, total_slots
+                    )
+                    call_slots = 1
+                else:
+                    total_cap, first_cap = self._tranche_order_cap(
+                        session_order_cap, account, remaining_slots
+                    )
+                    call_slots = remaining_slots
                 prefix = f"[1차 {first_pct}%] " if split_on else ""
                 tag = (
                     f"{prefix}8시→9시 연속급등 (+{cand.change_pct:.2f}%, Δ{cand.momentum_delta_pct:+.2f}%p)"
@@ -1377,8 +1722,9 @@ class DayTrader:
                     price=cand.price,
                     name=cand.name,
                     reason=tag,
-                    slots=remaining_slots,
+                    slots=call_slots,
                     max_order_value=first_cap,
+                    prefetched_quote=self._pop_fresh_filter_quote(cand.symbol),
                 )
                 records.append(rec)
                 if rec.status in (OrderStatus.FILLED, OrderStatus.PENDING) and rec.quantity > 0:
@@ -1393,6 +1739,8 @@ class DayTrader:
                         deadline_hhmm=deadline,
                         use_full_cash=use_full_cash,
                     )
+                    if not split_on and remaining_slots > 1:
+                        account = self._safe_account()
                 remaining_slots = max(1, remaining_slots - 1)
 
             self._buy_executed_dates.add(self.today_str())
@@ -1501,16 +1849,25 @@ class DayTrader:
             use_full_cash = order_cap is None or order_cap <= 0
 
             records: List[DayTradeRecord] = []
-            remaining_slots = len(to_buy)
+            total_slots = max(1, len(to_buy))
+            remaining_slots = total_slots
+            batch_account = self._account_excluding_reserved_addons(account)
             base_lbl = (
                 self.afternoon_prescan_label
                 if (self.afternoon_prescan_label and self.store.get(self.afternoon_prescan_label, day) is not None)
                 else self.second_scan_label
             )
             for cand in to_buy:
-                total_cap, first_cap = self._tranche_order_cap(
-                    order_cap, account, remaining_slots
-                )
+                if split_on:
+                    total_cap, first_cap = self._tranche_order_cap(
+                        order_cap, batch_account, total_slots
+                    )
+                    call_slots = 1
+                else:
+                    total_cap, first_cap = self._tranche_order_cap(
+                        order_cap, account, remaining_slots
+                    )
+                    call_slots = remaining_slots
                 prefix = f"[1차 {first_pct}%] " if split_on else ""
                 tag = (
                     f"{prefix}{base_lbl}→{label} 오후가속 (+{cand.change_pct:.2f}%, Δ{cand.momentum_delta_pct:+.2f}%p)"
@@ -1522,8 +1879,9 @@ class DayTrader:
                     price=cand.price,
                     name=cand.name,
                     reason=tag,
-                    slots=remaining_slots,
+                    slots=call_slots,
                     max_order_value=first_cap,
+                    prefetched_quote=self._pop_fresh_filter_quote(cand.symbol),
                 )
                 records.append(rec)
                 if rec.status in (OrderStatus.FILLED, OrderStatus.PENDING) and rec.quantity > 0:
@@ -1536,6 +1894,8 @@ class DayTrader:
                         deadline_hhmm="14:50",
                         use_full_cash=use_full_cash,
                     )
+                    if not split_on and remaining_slots > 1:
+                        account = self._safe_account()
                 remaining_slots = max(1, remaining_slots - 1)
 
             self._afternoon_buy_executed_dates.add(day)
@@ -1565,6 +1925,131 @@ class DayTrader:
             return False
         self._ai_last_eval_at[key] = now
         return True
+
+    def _ai_mode(self) -> str:
+        mode = str(getattr(self.config, "ai_intervention_mode", "full") or "full").strip().lower()
+        return mode if mode in ("entry_only", "entry_and_sl", "full") else "full"
+
+    def _ai_for_pullback(self) -> bool:
+        return bool(self.ai_advisor.enabled and self._ai_mode() == "full")
+
+    def _ai_for_profit_exit(self) -> bool:
+        return bool(self.ai_advisor.enabled and self._ai_mode() == "full")
+
+    def _ai_for_soft_sl(self) -> bool:
+        return bool(self.ai_advisor.enabled and self._ai_mode() in ("full", "entry_and_sl"))
+
+    def _ai_should_eval_exit(
+        self,
+        stage: str,
+        symbol: str,
+        ret_ratio: float,
+        *,
+        force_now: bool = False,
+        urgent_drop_pct: float = 0.015,
+    ) -> bool:
+        code = symbol.strip().upper()
+        prev_hold = self._ai_hold_state.get((stage, code))
+        if force_now or (prev_hold is not None and ret_ratio <= prev_hold[1] - urgent_drop_pct):
+            self._ai_last_eval_at[(stage, code)] = self.now()
+            return True
+        return self._ai_can_eval(stage, code)
+
+    def _clear_symbol_exit_state(self, code: str) -> None:
+        self._soft_sl_holds.pop(code, None)
+        self._soft_sl_notified_at.pop(code, None)
+        self._ai_hold_state.pop(("profit_exit", code), None)
+        self._ai_hold_state.pop(("soft_sl", code), None)
+
+    def set_no_stoploss(self, symbol: str, enabled: bool = True) -> Dict[str, Any]:
+        """Mark or unmark *symbol* to skip SL, TIME_STOP, and EOD liquidation while keeping TP active."""
+        with self._lock:
+            code = symbol.strip().upper()
+            label = self.day_symbols.get(code, code)
+            if enabled:
+                self._no_stoploss_symbols.add(code)
+                self._clear_symbol_exit_state(code)
+                self._last_event = f"손절/자동청산 보류 설정: {label}({code})"
+            else:
+                self._no_stoploss_symbols.discard(code)
+                self._last_event = f"손절/자동청산 보류 해제: {label}({code})"
+            self._persist_daystate()
+            return {
+                "symbol": code,
+                "enabled": bool(enabled),
+                "no_stoploss_symbols": sorted(self._no_stoploss_symbols),
+            }
+
+    def schedule_next_day_carryover(
+        self, symbol: str, active_date: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """Protect *symbol* from today's SL/EOD liquidation and hand it to AI/TP/SL management on *active_date*."""
+        with self._lock:
+            code = symbol.strip().upper()
+            today = self.today_str()
+            target = (active_date or "").strip() or _next_weekday_str(today)
+            label = self.day_symbols.get(code) or code
+            self.day_symbols.setdefault(code, label)
+            self.long_term_symbols.discard(code)
+            self._no_stoploss_symbols.add(code)
+            self._clear_symbol_exit_state(code)
+            self._carryover_plans[code] = {
+                "name": label,
+                "from_date": today,
+                "active_date": target,
+            }
+            self._last_event = f"익일({target}) 장중 정리 이월 예약: {label}({code}) (오늘 손절/청산 보류)"
+            self._persist_daystate()
+            return {
+                "symbol": code,
+                "name": label,
+                "active_date": target,
+                "no_stoploss_symbols": sorted(self._no_stoploss_symbols),
+                "carryover_plans": dict(self._carryover_plans),
+            }
+
+    def _activate_due_carryovers(self, day: str) -> List[str]:
+        """Promote any carryover plans whose ``active_date <= day`` into active management."""
+        activated: List[str] = []
+        for code, plan in list(self._carryover_plans.items()):
+            if str(plan.get("active_date") or "") <= day:
+                self.day_symbols[code] = str(
+                    plan.get("name") or self.day_symbols.get(code) or code
+                )
+                self.long_term_symbols.discard(code)
+                self._no_stoploss_symbols.discard(code)
+                self._carryover_active_symbols.add(code)
+                self._carryover_plans.pop(code, None)
+                self._position_entry_times.pop(code, None)
+                self._position_peak_prices.pop(code, None)
+                self._clear_symbol_exit_state(code)
+                activated.append(code)
+        return activated
+
+    def _rollover_day_if_needed(self, day: str) -> None:
+        """Roll over overnight scheduler state cleanly when the KST date advances."""
+        if day == self._active_date:
+            return
+        if day > self._active_date:
+            planned_codes = set(self._carryover_plans.keys())
+            future_carryover = {
+                c
+                for c, p in self._carryover_plans.items()
+                if str(p.get("active_date") or "") > day
+            }
+            for c in list(self.day_symbols):
+                if c not in planned_codes:
+                    self.day_symbols.pop(c, None)
+            self._no_stoploss_symbols &= future_carryover
+            self._carryover_active_symbols.clear()
+            activated = self._activate_due_carryovers(day)
+            self._active_date = day
+            self._persist_daystate()
+            if activated:
+                _log.info("Activated next-day carryover symbols for %s: %s", day, activated)
+                self._last_event = f"이월 보유 종목 당일 관리 시작 ({', '.join(activated)})"
+        else:
+            self._active_date = day
 
     def _check_daily_loss_limit(self, day: Optional[str] = None) -> Tuple[bool, float, float]:
         """Return ``(newly_halted, cumulative_pnl, cumulative_pct)``."""
@@ -1662,6 +2147,8 @@ class DayTrader:
             session_order_cap = self.config.max_order_value
             _, est_first_cap = self._tranche_order_cap(session_order_cap, account, open_slots)
 
+            min_tval = max(0.0, float(getattr(self.config, "min_trading_value", 0.0) or 0.0))
+            max_sec_rank = max(0, int(getattr(self.config, "sector_max_rank", 0) or 0))
             eligible: List[Tuple[int, ScreenedStock]] = []
             for rank_idx, c in enumerate(picks, start=1):
                 code = c.symbol.strip().upper()
@@ -1671,6 +2158,14 @@ class DayTrader:
                     continue
                 if max_price is not None and max_price > 0 and c.price > max_price:
                     continue
+                if min_tval > 0:
+                    est_tval = float(c.trading_value) if float(c.trading_value or 0.0) > 0 else float(c.price) * float(c.volume)
+                    if est_tval < min_tval:
+                        continue
+                if max_sec_rank > 0 and isinstance(c.technical, dict):
+                    sr = int(c.technical.get("sector_rank") or 0)
+                    if sr > max_sec_rank:
+                        continue
                 cd_until = self._ai_entry_cooldown_until.get(code)
                 if cd_until is not None and now < cd_until:
                     continue
@@ -1699,11 +2194,28 @@ class DayTrader:
             min_pb = float(getattr(self.config, "entry_min_pullback_from_high_pct", 0.0) or 0.0)
             max_spike = float(getattr(self.config, "entry_max_recent_spike_pct", 0.0) or 0.0)
             max_vwap_ext = float(getattr(self.config, "entry_max_vwap_stretch_pct", 0.0) or 0.0)
+            max_zero_vol = float(getattr(self.config, "entry_max_zero_vol_ratio", 0.0) or 0.0)
+            gap_exh_min_gap = float(
+                getattr(self.config, "entry_gap_exhaustion_min_gap_pct", 0.0) or 0.0
+            )
+            gap_exh_max_intra = float(
+                getattr(self.config, "entry_gap_exhaustion_max_intraday_pct", 2.0) or 2.0
+            )
+            stale_high_win = int(
+                getattr(self.config, "entry_stale_high_window_minutes", 0) or 0
+            )
+            max_ai_slip = float(
+                getattr(self.config, "ai_entry_max_slippage_pct", 0.0) or 0.0
+            )
 
-            selected: List[Tuple[ScreenedStock, str]] = []
+            selected: List[Tuple[ScreenedStock, str, Optional[Dict[str, float]], float, float]] = []
             sector_cascade_on = bool(getattr(self.config, "sector_first_enabled", False))
             ai_checks = 0
-            max_total_ai_checks = 5 if sector_cascade_on else 3
+            max_total_ai_checks = (
+                3
+                if self._ai_mode() == "entry_only"
+                else (5 if sector_cascade_on else 3)
+            )
             max_sector_ai_checks = 2
             sector_ai_checks: Dict[int, int] = {}
             for rank_idx, cand in eligible:
@@ -1719,18 +2231,29 @@ class DayTrader:
                     if sector_ai_checks.get(sec_ord, 0) >= max_sector_ai_checks:
                         # Already checked top candidates in this sector -> cascade to next sector
                         continue
-                bars = self._fetch_intraday_bars(cand.symbol, limit=25)
+                bars = self._fetch_intraday_bars(cand.symbol, limit=max(30, stale_high_win))
                 live_q = self._lookup_broker_quote(cand.symbol)
+                q_ts = time.monotonic()
                 cur_p = float(live_q.get("price") or cand.price)
+                eff_prev = live_q.get("prev_close") or (
+                    cand.prev_close
+                    if getattr(cand, "prev_close", 0.0) and cand.prev_close > 0
+                    else None
+                )
                 eq = analyze_intraday_entry_quality(
                     bars,
                     current_price=cur_p,
                     day_open=live_q.get("open"),
                     day_high=live_q.get("high"),
+                    prev_close=eff_prev,
                     max_pullback_from_high_pct=max_pb,
                     min_pullback_from_high_pct=min_pb,
                     max_recent_spike_pct=max_spike,
                     max_vwap_stretch_pct=max_vwap_ext,
+                    max_zero_vol_ratio=max_zero_vol,
+                    gap_exhaustion_min_gap_pct=gap_exh_min_gap,
+                    gap_exhaustion_max_intraday_pct=gap_exh_max_intra,
+                    stale_high_window_bars=stale_high_win,
                 )
                 if entry_filter_on and eq.data_available and not eq.passed:
                     _log.info("Continuous entry pre-filter skipped %s: %s", cand.symbol, eq.summary)
@@ -1752,11 +2275,16 @@ class DayTrader:
                         tech_signals=cand.tech_signals,
                         daily_meta=cand.technical if isinstance(cand.technical, dict) else None,
                         rank_index=rank_idx,
+                        day_open=live_q.get("open"),
+                        day_high=live_q.get("high"),
+                        day_low=live_q.get("low"),
+                        prev_close=eff_prev,
+                        max_return_pct=getattr(self.config, "max_return_pct", None),
                     )
                     self._record_ai_decision(dec)
                     if dec.used_ai:
                         if dec.action == "BUY" and dec.confidence >= min_conf:
-                            selected.append((cand, f"AI진입({dec.confidence:.0%}): {dec.reason}"))
+                            selected.append((cand, f"AI진입({dec.confidence:.0%}): {dec.reason}", live_q, q_ts, cur_p))
                             continue
                         if dec.action == "WAIT":
                             self._ai_entry_cooldown_until[code] = now + timedelta(seconds=90)
@@ -1769,7 +2297,7 @@ class DayTrader:
                     # FALLBACK (timeout/API error): fail-closed by default so we never
                     # buy on stale prices without AI approval.
                     if bool(getattr(self.config, "ai_entry_fallback_buy", False)):
-                        selected.append((cand, f"정량 초입 돌파({eq.summary})"))
+                        selected.append((cand, f"정량 초입 돌파({eq.summary})", live_q, q_ts, cur_p))
                     else:
                         self._ai_entry_cooldown_until[code] = now + timedelta(seconds=90)
                         self._last_event = f"AI 응답 실패/타임아웃 보류: {cand.name}({code}) — 매수 생략"
@@ -1779,7 +2307,7 @@ class DayTrader:
                         )
                         continue
                 else:
-                    selected.append((cand, f"정량 초입 돌파({eq.summary})"))
+                    selected.append((cand, f"정량 초입 돌파({eq.summary})", live_q, q_ts, cur_p))
 
             if not selected:
                 if sector_cascade_on and self._last_leading_sectors:
@@ -1799,11 +2327,52 @@ class DayTrader:
                     self._daily_base_capital_by_date[day] = base_cap
 
             records: List[DayTradeRecord] = []
-            remaining_slots = len(selected)
-            for cand, rationale in selected:
-                total_cap, first_cap = self._tranche_order_cap(
-                    session_order_cap, account, remaining_slots
+            total_slots = max(1, len(selected))
+            remaining_slots = total_slots
+            batch_account = self._account_excluding_reserved_addons(account)
+            for cand, rationale, live_q, q_ts, eval_price in selected:
+                order_q = (
+                    live_q
+                    if (live_q and (time.monotonic() - q_ts) < 2.0)
+                    else self._lookup_broker_quote(cand.symbol)
                 )
+                if max_ai_slip > 0 and eval_price > 0:
+                    fresh_price = (
+                        float(order_q.get("price") or 0.0)
+                        if isinstance(order_q, dict)
+                        else 0.0
+                    )
+                    if fresh_price <= 0:
+                        fresh_price = float(self._lookup_price(cand.symbol) or 0.0)
+                    if fresh_price > 0:
+                        slip_pct = ((fresh_price - eval_price) / eval_price) * 100.0
+                        if slip_pct >= max_ai_slip:
+                            code = cand.symbol.strip().upper()
+                            _log.info(
+                                "Skipped post-AI chase for %s (%s): eval=%.0f -> live=%.0f (+%.2f%% >= +%.2f%%)",
+                                code,
+                                cand.name,
+                                eval_price,
+                                fresh_price,
+                                slip_pct,
+                                max_ai_slip,
+                            )
+                            self._ai_entry_cooldown_until[code] = now + timedelta(seconds=90)
+                            self._last_event = (
+                                f"AI 승인 후 급등 추격 취소: {cand.name}({code}) "
+                                f"({eval_price:,.0f}→{fresh_price:,.0f}원, +{slip_pct:.2f}%)"
+                            )
+                            continue
+                if split_on:
+                    total_cap, first_cap = self._tranche_order_cap(
+                        session_order_cap, batch_account, total_slots
+                    )
+                    call_slots = 1
+                else:
+                    total_cap, first_cap = self._tranche_order_cap(
+                        session_order_cap, account, remaining_slots
+                    )
+                    call_slots = remaining_slots
                 prefix = f"[1차 {first_pct}%] " if split_on else ""
                 sec_name = (
                     str(cand.technical.get("sector_name") or "").strip()
@@ -1812,13 +2381,19 @@ class DayTrader:
                 )
                 sec_tag = f"[섹터:{sec_name}] " if sec_name else ""
                 tag = f"{prefix}{sec_tag}장중 과열초입 (+{cand.change_pct:.2f}%) | {rationale}"
+                prefetched_q = (
+                    order_q
+                    if (isinstance(order_q, dict) and order_q.get("price"))
+                    else None
+                )
                 rec = self.buy_symbol(
                     symbol=cand.symbol,
                     price=cand.price,
                     name=cand.name,
                     reason=tag,
-                    slots=remaining_slots,
+                    slots=call_slots,
                     max_order_value=first_cap,
+                    prefetched_quote=prefetched_q,
                 )
                 records.append(rec)
                 if rec.status in (OrderStatus.FILLED, OrderStatus.PENDING) and rec.quantity > 0:
@@ -1838,6 +2413,8 @@ class DayTrader:
                         use_full_cash=use_full_cash,
                     )
                     self._persist_daystate()
+                    if not split_on and remaining_slots > 1:
+                        account = self._safe_account()
                 remaining_slots = max(1, remaining_slots - 1)
 
             if records and self.notifier and self.notifier.enabled:
@@ -1887,6 +2464,9 @@ class DayTrader:
                     continue
                 if isinstance(created_at, datetime) and (now - created_at).total_seconds() < min_delay:
                     continue
+                retry_after = plan.get("retry_after")
+                if isinstance(retry_after, datetime) and now < retry_after:
+                    continue
 
                 cur_price = _resolve_live_price(pos, self.data_provider)
                 if cur_price <= 0:
@@ -1897,12 +2477,14 @@ class DayTrader:
                     acct_now = self._safe_account()
                     if self.risk._usable_cash(acct_now.cash) < est_price:
                         self._split_addon_plans.pop(sym, None)
+                        self._persist_daystate()
                         continue
                     addon_cap: Optional[float] = None
                 else:
                     rem_budget = float(plan.get("remaining_budget") or 0.0)
-                    if rem_budget < cur_price:
+                    if rem_budget < est_price:
                         self._split_addon_plans.pop(sym, None)
+                        self._persist_daystate()
                         continue
                     addon_cap = rem_budget
 
@@ -1915,11 +2497,12 @@ class DayTrader:
                 )
                 ret_ratio = ((cur_price - entry_p) / entry_p) if entry_p > 0 else 0.0
                 in_pullback_zone = -0.029 <= ret_ratio <= -0.012
-                if not addon.should_add and not (self.ai_advisor.enabled and in_pullback_zone):
+                ai_pullback_on = self._ai_for_pullback()
+                if not addon.should_add and not (ai_pullback_on and in_pullback_zone):
                     continue
 
                 addon_reason = f"[2차 추가매수] {addon.summary}"
-                if self.ai_advisor.enabled:
+                if ai_pullback_on:
                     if not self._ai_can_eval("addon", sym):
                         continue
                     min_conf = float(getattr(self.config, "ai_min_confidence", 0.60) or 0.60)
@@ -1960,7 +2543,21 @@ class DayTrader:
                     slots=1,
                     max_order_value=addon_cap,
                 )
-                self._split_addon_plans.pop(sym, None)
+                if rec.status in (OrderStatus.FILLED, OrderStatus.PENDING):
+                    self._split_addon_plans.pop(sym, None)
+                else:
+                    retries = int(plan.get("addon_retries") or 0) + 1
+                    plan["addon_retries"] = retries
+                    reason_text = (rec.reason or "").lower()
+                    no_cash_left = (
+                        "주문 가능 수량 부족" in reason_text
+                        or "insufficient cash" in reason_text
+                    )
+                    if no_cash_left or retries >= 3:
+                        self._split_addon_plans.pop(sym, None)
+                    else:
+                        plan["retry_after"] = now + timedelta(seconds=30)
+                self._persist_daystate()
                 records.append(rec)
 
             if records and self.notifier and self.notifier.enabled:
@@ -2129,6 +2726,73 @@ class DayTrader:
         # If hard_stop_loss_pct <= stop_loss_pct, treat stop_loss_pct as hard limit
         return (soft_sl, soft_sl if soft_sl > 0 else raw_hard, False)
 
+    def _evaluate_profit_exit_decision(
+        self,
+        *,
+        code: str,
+        name: str,
+        avg_price: float,
+        cur_price: float,
+        peak_price: float,
+        ret_ratio: float,
+        peak_ratio: float,
+        bars: Sequence[Bar],
+        p_eval: ProfitExitAnalysis,
+        ai_exit_override: bool,
+        now: datetime,
+    ) -> Tuple[bool, str]:
+        """Evaluate AI HOLD/SELL exit decision in profit zones."""
+        sell_now = False
+        sell_reason = ""
+        if self._ai_for_profit_exit():
+            prev_p_hold = self._ai_hold_state.get(("profit_exit", code))
+            force_trail = bool(
+                ai_exit_override
+                and p_eval.trailing_triggered
+                and (prev_p_hold is None or prev_p_hold[1] > ret_ratio + 0.01)
+            )
+            if self._ai_should_eval_exit("profit_exit", code, ret_ratio, force_now=force_trail):
+                min_conf = float(getattr(self.config, "ai_min_confidence", 0.60) or 0.60)
+                tp_pct_cfg = float(getattr(self.config, "take_profit_pct", 0.0) or 0.0)
+                summary_for_ai = p_eval.summary
+                if ai_exit_override and tp_pct_cfg > 0 and ret_ratio >= tp_pct_cfg and not p_eval.trailing_triggered:
+                    summary_for_ai = f"+{tp_pct_cfg * 100:.1f}% 목표 초과 구간 | {p_eval.summary}"
+                dec = self.ai_advisor.evaluate_profit_exit(
+                    symbol=code,
+                    name=name,
+                    avg_price=avg_price,
+                    current_price=cur_price,
+                    peak_price=peak_price,
+                    bars=bars,
+                    profit_summary=summary_for_ai,
+                    ai_exit_override=ai_exit_override,
+                    take_profit_pct=(tp_pct_cfg * 100.0 if tp_pct_cfg > 0 else None),
+                )
+                self._record_ai_decision(dec)
+                if dec.used_ai:
+                    if dec.action == "SELL" and dec.confidence >= min_conf:
+                        sell_now = True
+                        sell_reason = f"AI_TAKE_PROFIT ({ret_ratio * 100:+.2f}% | {dec.reason})"
+                        self._ai_hold_state.pop(("profit_exit", code), None)
+                    else:
+                        self._ai_hold_state[("profit_exit", code)] = (now, ret_ratio, dec.reason)
+                        self._last_event = (
+                            f"AI 수익 홀딩: {name or code} ({ret_ratio * 100:+.2f}%, "
+                            f"고점 {peak_ratio * 100:+.2f}%) — {dec.reason}"
+                        )
+                else:
+                    if ai_exit_override:
+                        if p_eval.should_sell:
+                            sell_now = True
+                            sell_reason = f"DYNAMIC_TP_FALLBACK ({p_eval.summary})"
+                    elif p_eval.should_sell or (tp_pct_cfg > 0 and ret_ratio >= tp_pct_cfg):
+                        sell_now = True
+                        sell_reason = f"DYNAMIC_TP_FALLBACK ({p_eval.summary})"
+        elif p_eval.should_sell:
+            sell_now = True
+            sell_reason = f"DYNAMIC_TP ({p_eval.summary})"
+        return (sell_now, sell_reason)
+
     def monitor_positions(self, include_all: bool = False) -> List[DayTradeRecord]:
         """Check held positions against TP (+5%) and 2-tier SL (-3% analyzed / -5% hard)."""
         with self._lock:
@@ -2143,6 +2807,13 @@ class DayTrader:
             soft_sl, hard_sl, two_tier_active = self._effective_stop_loss_thresholds()
             min_signals = max(1, int(getattr(self.config, "stop_loss_min_signals", 2) or 2))
             require_volume = bool(getattr(self.config, "stop_loss_require_volume", True))
+            ai_exit_override = (
+                bool(getattr(self.config, "ai_exit_override_enabled", False))
+                and self._ai_for_profit_exit()
+            )
+            emergency_sl = max(
+                0.0, float(getattr(self.config, "emergency_stop_loss_pct", 0.0) or 0.0)
+            )
             now = self.now()
             records: List[DayTradeRecord] = []
 
@@ -2157,19 +2828,39 @@ class DayTrader:
                 cur_price = _resolve_live_price(pos, self.data_provider)
                 if cur_price <= 0:
                     continue
+                self._position_entry_times.setdefault(code, now)
                 ret_ratio = (cur_price - pos.avg_price) / pos.avg_price
-                peak_price = max(
-                    self._position_peak_prices.get(code, 0.0), pos.avg_price, cur_price
-                )
+                prev_peak = self._position_peak_prices.get(code, 0.0)
+                peak_price = max(prev_peak, pos.avg_price, cur_price)
                 self._position_peak_prices[code] = peak_price
+                if peak_price > prev_peak:
+                    self._persist_daystate()
 
                 dyn_tp = bool(getattr(self.config, "dynamic_tp_enabled", False))
                 tp_act = max(0.005, float(getattr(self.config, "dynamic_tp_activate_pct", 0.03) or 0.03))
                 trail_pct = max(0.003, float(getattr(self.config, "trailing_stop_pct", 0.015) or 0.015))
                 peak_ratio = (peak_price - pos.avg_price) / pos.avg_price
+                no_sl = code in self._no_stoploss_symbols
+                is_carryover = code in self._carryover_active_symbols
+                sl_ai_override = ai_exit_override or (is_carryover and self._ai_for_soft_sl())
+                in_loss_zone = (not no_sl) and sl_ai_override and (
+                    (soft_sl > 0 and ret_ratio <= -soft_sl)
+                    or (hard_sl > 0 and ret_ratio <= -hard_sl)
+                )
 
-                # 1) Hard stop-loss (-5%) ALWAYS enforced immediately by engine
-                if hard_sl > 0 and ret_ratio <= -hard_sl:
+                # 0) Optional emergency stop-loss floor (even when AI exit override is enabled)
+                if not no_sl and emergency_sl > 0 and ret_ratio <= -emergency_sl:
+                    reason = (
+                        f"EMERGENCY_STOP_LOSS ({ret_ratio * 100:+.2f}% <= "
+                        f"-{emergency_sl * 100:.1f}% | 비상 손절선 즉시 청산)"
+                    )
+                    self._clear_symbol_exit_state(code)
+                    self._stopped_out_by_date.setdefault(self.today_str(), set()).add(code)
+                    records.append(
+                        self.sell_symbol(sym, price=cur_price, reason=reason, force_market=True)
+                    )
+                # 1) Hard stop-loss (-5%) ALWAYS enforced immediately unless sl_ai_override=True
+                elif not no_sl and not sl_ai_override and hard_sl > 0 and ret_ratio <= -hard_sl:
                     if two_tier_active:
                         reason = (
                             f"HARD_STOP_LOSS ({ret_ratio * 100:+.2f}% <= "
@@ -2180,14 +2871,13 @@ class DayTrader:
                             f"STOP_LOSS ({ret_ratio * 100:+.2f}% <= "
                             f"-{hard_sl * 100:.1f}%)"
                         )
-                    self._soft_sl_holds.pop(code, None)
-                    self._soft_sl_notified_at.pop(code, None)
+                    self._clear_symbol_exit_state(code)
                     self._stopped_out_by_date.setdefault(self.today_str(), set()).add(code)
                     records.append(
                         self.sell_symbol(sym, price=cur_price, reason=reason, force_market=True)
                     )
-                # 2a) Dynamic profit exit (+3% AI + -1.5% trailing stop)
-                elif dyn_tp and peak_ratio >= tp_act:
+                # 2a) Dynamic profit exit (+3% AI + -1.5% trailing stop, or AI HOLD/SELL override)
+                elif dyn_tp and peak_ratio >= tp_act and not in_loss_zone:
                     bars = self._fetch_intraday_bars(sym, limit=30)
                     p_eval: ProfitExitAnalysis = analyze_intraday_profit_exit(
                         bars,
@@ -2197,64 +2887,79 @@ class DayTrader:
                         activate_pct=tp_act,
                         trailing_drop_pct=trail_pct,
                     )
-                    if p_eval.trailing_triggered:
+                    if p_eval.trailing_triggered and not ai_exit_override:
                         reason = f"TRAILING_TP ({p_eval.summary})"
-                        self._soft_sl_holds.pop(code, None)
-                        self._soft_sl_notified_at.pop(code, None)
+                        self._clear_symbol_exit_state(code)
                         records.append(self.sell_symbol(sym, price=cur_price, reason=reason))
-                    elif ret_ratio >= tp_act:
-                        sell_now = False
-                        sell_reason = ""
-                        if self.ai_advisor.enabled:
-                            if self._ai_can_eval("profit_exit", code):
-                                min_conf = float(getattr(self.config, "ai_min_confidence", 0.60) or 0.60)
-                                dec = self.ai_advisor.evaluate_profit_exit(
-                                    symbol=code,
-                                    name=pos.name or self.day_symbols.get(code, ""),
-                                    avg_price=pos.avg_price,
-                                    current_price=cur_price,
-                                    peak_price=peak_price,
-                                    bars=bars,
-                                    profit_summary=p_eval.summary,
-                                )
-                                self._record_ai_decision(dec)
-                                if dec.used_ai:
-                                    if dec.action == "SELL" and dec.confidence >= min_conf:
-                                        sell_now = True
-                                        sell_reason = (
-                                            f"AI_TAKE_PROFIT ({ret_ratio * 100:+.2f}% | {dec.reason})"
-                                        )
-                                    else:
-                                        self._last_event = (
-                                            f"AI 수익 홀딩: {pos.name or code} ({ret_ratio * 100:+.2f}%, "
-                                            f"고점 {peak_ratio * 100:+.2f}%) — {dec.reason}"
-                                        )
-                                else:
-                                    # AI fallback: quantitative exhaustion or legacy TP cap
-                                    if p_eval.should_sell or (
-                                        self.config.take_profit_pct > 0
-                                        and ret_ratio >= self.config.take_profit_pct
-                                    ):
-                                        sell_now = True
-                                        sell_reason = f"DYNAMIC_TP_FALLBACK ({p_eval.summary})"
-                        elif p_eval.should_sell:
-                            sell_now = True
-                            sell_reason = f"DYNAMIC_TP ({p_eval.summary})"
-
+                    elif (ai_exit_override and (p_eval.trailing_triggered or ret_ratio >= tp_act)) or ret_ratio >= tp_act:
+                        sell_now, sell_reason = self._evaluate_profit_exit_decision(
+                            code=code,
+                            name=pos.name or self.day_symbols.get(code, ""),
+                            avg_price=pos.avg_price,
+                            cur_price=cur_price,
+                            peak_price=peak_price,
+                            ret_ratio=ret_ratio,
+                            peak_ratio=peak_ratio,
+                            bars=bars,
+                            p_eval=p_eval,
+                            ai_exit_override=ai_exit_override,
+                            now=now,
+                        )
                         if sell_now:
-                            self._soft_sl_holds.pop(code, None)
-                            self._soft_sl_notified_at.pop(code, None)
+                            self._clear_symbol_exit_state(code)
                             records.append(self.sell_symbol(sym, price=cur_price, reason=sell_reason))
-                # 2b) Legacy fixed take-profit (+5%) when dynamic_tp_enabled=False
+                    elif ret_ratio < tp_act and not p_eval.trailing_triggered:
+                        self._ai_hold_state.pop(("profit_exit", code), None)
+                # 2b) Fixed take-profit (+5%), delegated to AI when ai_exit_override=True
                 elif not dyn_tp and self.config.take_profit_pct > 0 and ret_ratio >= self.config.take_profit_pct:
-                    reason = (
-                        f"TAKE_PROFIT ({ret_ratio * 100:+.2f}% >= "
-                        f"+{self.config.take_profit_pct * 100:.1f}%)"
+                    if ai_exit_override:
+                        bars = self._fetch_intraday_bars(sym, limit=30)
+                        p_eval = analyze_intraday_profit_exit(
+                            bars,
+                            current_price=cur_price,
+                            avg_price=pos.avg_price,
+                            peak_price=peak_price,
+                            activate_pct=tp_act,
+                            trailing_drop_pct=trail_pct,
+                        )
+                        sell_now, sell_reason = self._evaluate_profit_exit_decision(
+                            code=code,
+                            name=pos.name or self.day_symbols.get(code, ""),
+                            avg_price=pos.avg_price,
+                            cur_price=cur_price,
+                            peak_price=peak_price,
+                            ret_ratio=ret_ratio,
+                            peak_ratio=peak_ratio,
+                            bars=bars,
+                            p_eval=p_eval,
+                            ai_exit_override=ai_exit_override,
+                            now=now,
+                        )
+                        if sell_now:
+                            self._clear_symbol_exit_state(code)
+                            records.append(self.sell_symbol(sym, price=cur_price, reason=sell_reason))
+                    else:
+                        reason = (
+                            f"TAKE_PROFIT ({ret_ratio * 100:+.2f}% >= "
+                            f"+{self.config.take_profit_pct * 100:.1f}%)"
+                        )
+                        self._clear_symbol_exit_state(code)
+                        records.append(self.sell_symbol(sym, price=cur_price, reason=reason))
+                # 3) Soft stop-loss (-3%) AND (when sl_ai_override=True) -5% & deeper AI judgment
+                elif (
+                    not no_sl
+                    and (
+                        (two_tier_active and soft_sl > 0 and ret_ratio <= -soft_sl)
+                        or (
+                            sl_ai_override
+                            and (
+                                (soft_sl > 0 and ret_ratio <= -soft_sl)
+                                or (hard_sl > 0 and ret_ratio <= -hard_sl)
+                            )
+                        )
                     )
-                    self._soft_sl_holds.pop(code, None)
-                    self._soft_sl_notified_at.pop(code, None)
-                    records.append(self.sell_symbol(sym, price=cur_price, reason=reason))
-                elif two_tier_active and soft_sl > 0 and ret_ratio <= -soft_sl:
+                ):
+                    breached_hard = bool(hard_sl > 0 and ret_ratio <= -hard_sl)
                     bars = self._fetch_intraday_bars(sym, limit=30)
                     analysis: StopLossAnalysis = analyze_intraday_stop_loss(
                         bars,
@@ -2262,37 +2967,83 @@ class DayTrader:
                         min_signals=min_signals,
                         require_volume_selloff=require_volume,
                     )
-                    should_sell_soft = analysis.should_sell
-                    soft_prefix = "SOFT_STOP_LOSS" if analysis.data_available else "STOP_LOSS"
-                    soft_detail = analysis.summary
+                    should_sell_soft = (
+                        (analysis.should_sell or not analysis.data_available)
+                        if breached_hard
+                        else analysis.should_sell
+                    )
+                    soft_prefix = (
+                        "STOP_LOSS"
+                        if (breached_hard or not analysis.data_available)
+                        else "SOFT_STOP_LOSS"
+                    )
+                    soft_detail = (
+                        f"-{hard_sl * 100:.1f}% 손절 기준선 하회 ({ret_ratio * 100:+.2f}%) | {analysis.summary}"
+                        if breached_hard
+                        else analysis.summary
+                    )
 
-                    if self.ai_advisor.enabled and self._ai_can_eval("soft_sl", code):
+                    if self._ai_for_soft_sl():
                         min_conf = float(getattr(self.config, "ai_min_confidence", 0.60) or 0.60)
-                        dec = self.ai_advisor.evaluate_soft_stoploss(
-                            symbol=code,
-                            name=pos.name or self.day_symbols.get(code, ""),
-                            avg_price=pos.avg_price,
-                            current_price=cur_price,
-                            bars=bars,
-                            sl_summary=analysis.summary,
+                        prev_hold = self._ai_hold_state.get(("soft_sl", code))
+                        crossed_hard_freshly = bool(
+                            breached_hard and (prev_hold is None or prev_hold[1] > -hard_sl)
                         )
-                        self._record_ai_decision(dec)
-                        if dec.used_ai and dec.confidence >= min_conf:
-                            if dec.action == "SELL":
-                                should_sell_soft = True
-                                soft_prefix = "AI_SOFT_STOP_LOSS"
-                                soft_detail = f"{dec.reason} | {analysis.summary}"
-                            elif dec.action == "HOLD":
+                        if self._ai_should_eval_exit(
+                            "soft_sl", code, ret_ratio, force_now=crossed_hard_freshly
+                        ):
+                            sl_summary_for_ai = (
+                                f"[전일 이월 보유 — 당일 장 흐름 기준 보유/정리 판단] {soft_detail}"
+                                if is_carryover
+                                else soft_detail
+                            )
+                            dec = self.ai_advisor.evaluate_soft_stoploss(
+                                symbol=code,
+                                name=pos.name or self.day_symbols.get(code, ""),
+                                avg_price=pos.avg_price,
+                                current_price=cur_price,
+                                bars=bars,
+                                sl_summary=sl_summary_for_ai,
+                                breached_hard_sl=breached_hard,
+                                hard_stop_loss_pct=(hard_sl * 100.0 if hard_sl > 0 else None),
+                                ai_exit_override=sl_ai_override,
+                            )
+                            self._record_ai_decision(dec)
+                            if dec.used_ai and dec.confidence >= min_conf:
+                                if dec.action == "SELL":
+                                    should_sell_soft = True
+                                    soft_prefix = (
+                                        "AI_STOP_LOSS" if breached_hard else "AI_SOFT_STOP_LOSS"
+                                    )
+                                    soft_detail = f"{dec.reason} | {analysis.summary}"
+                                    self._ai_hold_state.pop(("soft_sl", code), None)
+                                elif dec.action == "HOLD":
+                                    should_sell_soft = False
+                                    soft_detail = f"AI 손절 보류: {dec.reason} | {analysis.summary}"
+                                    self._ai_hold_state[("soft_sl", code)] = (
+                                        now,
+                                        ret_ratio,
+                                        dec.reason,
+                                    )
+                            elif dec.used_ai and sl_ai_override:
                                 should_sell_soft = False
-                                soft_detail = f"AI 눌림 보류: {dec.reason} | {analysis.summary}"
+                                soft_detail = f"AI 손절 보류(판단 유보): {dec.reason} | {analysis.summary}"
+                                self._ai_hold_state[("soft_sl", code)] = (
+                                    now,
+                                    ret_ratio,
+                                    dec.reason,
+                                )
+                        elif prev_hold is not None:
+                            should_sell_soft = False
+                            soft_detail = f"AI 손절 보류 유지: {prev_hold[2]} | {analysis.summary}"
 
                     if should_sell_soft:
+                        thresh_ref = hard_sl if breached_hard else soft_sl
                         reason = (
                             f"{soft_prefix} ({ret_ratio * 100:+.2f}% <= "
-                            f"-{soft_sl * 100:.1f}% | {soft_detail})"
+                            f"-{thresh_ref * 100:.1f}% | {soft_detail})"
                         )
-                        self._soft_sl_holds.pop(code, None)
-                        self._soft_sl_notified_at.pop(code, None)
+                        self._clear_symbol_exit_state(code)
                         self._stopped_out_by_date.setdefault(self.today_str(), set()).add(code)
                         records.append(
                             self.sell_symbol(sym, price=cur_price, reason=reason, force_market=True)
@@ -2324,21 +3075,36 @@ class DayTrader:
                                 soft_detail,
                                 hard_sl * 100.0,
                             )
+                            last_line = (
+                                (
+                                    f"- AI 감시: -{hard_sl * 100:.1f}% 포함 분봉 기반 보유/매도 판단 중"
+                                    + (
+                                        f" (비상 손절선 -{emergency_sl * 100:.1f}%)"
+                                        if emergency_sl > 0
+                                        else " (15:15 당일 청산)"
+                                    )
+                                )
+                                if sl_ai_override
+                                else f"- 하드 손절선: -{hard_sl * 100:.1f}% 도달 시 무조건 시장가 청산"
+                            )
                             if self.notifier and self.notifier.enabled:
                                 self.notifier.send(
                                     f"⚠️ [소프트 손절 보류] {name or code}({code})\n"
                                     f"- 현재가: {cur_price:,.0f}원 ({ret_ratio * 100:+.2f}% | 매입가 {pos.avg_price:,.0f}원)\n"
                                     f"- 분석 결과: {soft_detail}\n"
-                                    f"- 하드 손절선: -{hard_sl * 100:.1f}% 도달 시 무조건 시장가 청산"
+                                    f"{last_line}"
                                 )
                 else:
                     if code in self._soft_sl_holds:
                         self._soft_sl_holds.pop(code, None)
                         self._soft_sl_notified_at.pop(code, None)
+                    self._ai_hold_state.pop(("soft_sl", code), None)
+                    if ret_ratio < tp_act and not (dyn_tp and peak_ratio >= tp_act):
+                        self._ai_hold_state.pop(("profit_exit", code), None)
                     # 4) Stagnation time-stop: free capital from dead sideways holdings
                     ts_mins = int(getattr(self.config, "time_stop_minutes", 0) or 0)
                     entry_ts = self._position_entry_times.get(code)
-                    if ts_mins > 0 and entry_ts is not None:
+                    if not no_sl and ts_mins > 0 and entry_ts is not None:
                         held_secs = (now - entry_ts).total_seconds()
                         min_peak = float(getattr(self.config, "time_stop_min_peak_pct", 0.015) or 0.015)
                         max_ret = float(getattr(self.config, "time_stop_max_return_pct", 0.010))
@@ -2348,19 +3114,43 @@ class DayTrader:
                                 f"TIME_STOP (횡보 {held_min}분 >= {ts_mins}분 | "
                                 f"현재 {ret_ratio * 100:+.2f}%, 최고 {peak_ratio * 100:+.2f}% < +{min_peak * 100:.1f}%)"
                             )
-                            self._soft_sl_holds.pop(code, None)
-                            self._soft_sl_notified_at.pop(code, None)
+                            self._clear_symbol_exit_state(code)
                             records.append(self.sell_symbol(sym, price=cur_price, reason=reason))
 
             if records and self.notifier and self.notifier.enabled:
                 self.notifier.notify_trades("장중 익절/손절 매도", records)
             return records
 
+    def _is_nxt_aftermarket_now(self) -> bool:
+        if not bool(getattr(self.config, "nxt_aftermarket_enabled", False)):
+            return False
+        now = self.now()
+        return (15, 40) <= (now.hour, now.minute) < (20, 0)
+
+    def _is_symbol_nxt_tradable(self, symbol: str) -> bool:
+        fn = getattr(self.broker, "is_nxt_tradable", None)
+        if not callable(fn):
+            return False
+        try:
+            return bool(fn(symbol))
+        except Exception as exc:
+            _log.debug("is_nxt_tradable(%s) failed: %s", symbol, exc)
+            return False
+
     def liquidate_day_positions(
-        self, include_all: Optional[bool] = None
+        self,
+        include_all: Optional[bool] = None,
+        defer_nxt_tradable: Optional[bool] = None,
     ) -> List[DayTradeRecord]:
-        """Liquidate remaining intraday positions before market close (15:15 KST)."""
+        """Liquidate remaining intraday positions before KRX close (e.g. 15:18 KST).
+
+        When ``nxt_aftermarket_enabled`` is True and *defer_nxt_tradable* is not
+        explicitly False, NXT-tradable symbols are carried into the NXT
+        after-market (15:40~19:50) while KRX-only symbols are liquidated
+        immediately before regular close to avoid forced overnight risk.
+        """
         with self._lock:
+            self._split_addon_plans.clear()
             positions = self._safe_positions()
             self.sync_long_term_holdings(positions)
             targets = [
@@ -2369,9 +3159,25 @@ class DayTrader:
                 if pos.quantity > 0
                 and sym.strip().upper() in self.day_symbols
                 and sym.strip().upper() not in self.long_term_symbols
+                and (bool(include_all) or sym.strip().upper() not in self._no_stoploss_symbols)
             ]
+            should_defer = (
+                bool(getattr(self.config, "nxt_aftermarket_enabled", False))
+                if defer_nxt_tradable is None
+                else bool(defer_nxt_tradable)
+            )
             records: List[DayTradeRecord] = []
+            deferred_nxt: List[str] = []
             for sym, pos in targets:
+                if should_defer and self._is_symbol_nxt_tradable(sym):
+                    deferred_nxt.append(pos.name or self.day_symbols.get(sym, sym))
+                    _log.info(
+                        "Deferring %s (%s) to NXT after-market until %s",
+                        sym,
+                        pos.name or self.day_symbols.get(sym, sym),
+                        getattr(self.config, "nxt_liquidation_time", "19:50"),
+                    )
+                    continue
                 cur_price = _resolve_live_price(pos, self.data_provider)
                 records.append(
                     self.sell_symbol(
@@ -2384,13 +3190,57 @@ class DayTrader:
                 )
             self._liquidated_dates.add(self.today_str())
             if records:
-                self._last_event = f"당일 청산 완료 ({len(records)}건)"
+                suffix = f" · NXT 연장 {len(deferred_nxt)}건" if deferred_nxt else ""
+                self._last_event = f"정규장 청산 완료 ({len(records)}건{suffix})"
                 if self.notifier and self.notifier.enabled:
                     self.notifier.notify_trades(
-                        f"{self.config.liquidation_time} 당일 전량 청산", records
+                        f"{self.config.liquidation_time} 정규장 청산", records
                     )
+            elif deferred_nxt:
+                nxt_lbl = getattr(self.config, "nxt_liquidation_time", "19:50")
+                self._last_event = (
+                    f"NXT 애프터마켓 연장 보유 ({', '.join(deferred_nxt)} → {nxt_lbl} 청산)"
+                )
             else:
                 self._last_event = "당일 청산 대상 종목 없음"
+            return records
+
+    def liquidate_nxt_positions(self) -> List[DayTradeRecord]:
+        """Liquidate remaining NXT after-market positions via aggressive NXT limit SELL."""
+        with self._lock:
+            nxt_lbl = str(getattr(self.config, "nxt_liquidation_time", "19:50") or "19:50")
+            positions = self._safe_positions()
+            self.sync_long_term_holdings(positions)
+            targets = [
+                (sym, pos)
+                for sym, pos in positions.items()
+                if pos.quantity > 0
+                and sym.strip().upper() in self.day_symbols
+                and sym.strip().upper() not in self.long_term_symbols
+                and sym.strip().upper() not in self._no_stoploss_symbols
+            ]
+            records: List[DayTradeRecord] = []
+            for sym, pos in targets:
+                cur_price = _resolve_live_price(pos, self.data_provider)
+                records.append(
+                    self.sell_symbol(
+                        sym,
+                        quantity=pos.quantity,
+                        price=cur_price,
+                        reason=f"NXT_EOD_LIQUIDATION ({nxt_lbl} NXT 장마감 지정가 청산)",
+                        force_market=True,
+                        exchange_id="NXT",
+                    )
+                )
+            self._nxt_liquidated_dates.add(self.today_str())
+            if records:
+                self._last_event = f"NXT 애프터마켓 청산 완료 ({len(records)}건)"
+                if self.notifier and self.notifier.enabled:
+                    self.notifier.notify_trades(
+                        f"{nxt_lbl} NXT 애프터마켓 전량 청산", records
+                    )
+            else:
+                self._last_event = "NXT 청산 대상 종목 없음"
             return records
 
     def cancel_stale_buy_orders(self) -> List[DayTradeRecord]:
@@ -2548,6 +3398,7 @@ class DayTrader:
             now = self.now()
             self._last_tick_at = now
             day = now.strftime("%Y-%m-%d")
+            self._rollover_day_if_needed(day)
             actions: List[str] = []
 
             if not allow_weekends and now.weekday() >= 5:
@@ -2757,13 +3608,36 @@ class DayTrader:
                     if addons:
                         actions.append(f"split_addon:{len(addons)}")
 
-            # 4) 15:15 EOD liquidation
+            # 4) KRX regular-session EOD liquidation (e.g. 15:18; defers NXT-tradable when enabled)
             if t_now >= t_liq and day not in self._liquidated_dates:
                 liqs = self.liquidate_day_positions()
                 actions.append(f"liquidate:{len(liqs)}")
 
-            # 5) 15:35 Post-market daily investment summary notification
-            if t_now >= t_summary and day not in self._summary_sent_dates:
+            # 4b) NXT after-market monitoring (15:40~19:50) & 19:50 NXT limit liquidation
+            nxt_enabled = bool(getattr(self.config, "nxt_aftermarket_enabled", False))
+            if nxt_enabled:
+                t_nxt_liq = _parse_hhmm(
+                    str(getattr(self.config, "nxt_liquidation_time", "19:50") or "19:50"),
+                    (19, 50),
+                )
+                t_nxt_start = _parse_hhmm("15:40", (15, 40))
+                if t_nxt_start <= t_now < t_nxt_liq and self.day_symbols:
+                    nxt_exits = self.monitor_positions()
+                    if nxt_exits:
+                        actions.append(f"nxt_monitor_exit:{len(nxt_exits)}")
+                if t_now >= t_nxt_liq and day not in self._nxt_liquidated_dates:
+                    if self.day_symbols:
+                        nxt_liqs = self.liquidate_nxt_positions()
+                        actions.append(f"nxt_liquidate:{len(nxt_liqs)}")
+                    else:
+                        self._nxt_liquidated_dates.add(day)
+
+            # 5) Post-market daily investment summary notification
+            # (If carrying NXT positions past 15:35, wait until NXT positions close.)
+            waiting_nxt_summary = bool(
+                nxt_enabled and self.day_symbols and day not in self._nxt_liquidated_dates
+            )
+            if t_now >= t_summary and day not in self._summary_sent_dates and not waiting_nxt_summary:
                 try:
                     self.send_daily_summary(date_str=day, notify=True)
                     actions.append("daily_summary")
@@ -2866,8 +3740,17 @@ class DayTrader:
                     "max_price": getattr(self.config, "max_price", None),
                     "split_buy_enabled": bool(getattr(self.config, "split_buy_enabled", False)),
                     "split_first_ratio": round(float(getattr(self.config, "split_first_ratio", 0.50)) * 100, 1),
+                    "split_addon_delay_seconds": int(
+                        getattr(self.config, "split_addon_delay_seconds", 60) or 0
+                    ),
                     "evening_prep_time": self.evening_prep_label or None,
                     "liquidation_time": self.config.liquidation_time,
+                    "nxt_aftermarket_enabled": bool(
+                        getattr(self.config, "nxt_aftermarket_enabled", False)
+                    ),
+                    "nxt_liquidation_time": str(
+                        getattr(self.config, "nxt_liquidation_time", "19:50") or "19:50"
+                    ),
                     "summary_time": getattr(self.config, "summary_time", "15:35"),
                     "top_n": self.config.top_n,
                     "max_buy_count": self.config.max_buy_count,
@@ -2888,6 +3771,7 @@ class DayTrader:
                     "unfilled_cancel_seconds": getattr(self.config, "unfilled_cancel_seconds", 60),
                     "monitor_interval_seconds": self.config.monitor_interval_seconds,
                     "min_volume": self.config.min_volume,
+                    "min_trading_value": float(getattr(self.config, "min_trading_value", 0.0) or 0.0),
                     "min_return_pct": self.config.min_return_pct,
                     "max_position_pct": round(self.config.max_position_pct * 100, 1),
                     "max_positions": self.config.max_positions,
@@ -2903,9 +3787,25 @@ class DayTrader:
                     "entry_max_pullback_from_high_pct": float(
                         getattr(self.config, "entry_max_pullback_from_high_pct", 2.5)
                     ),
+                    "entry_max_zero_vol_ratio": round(
+                        float(getattr(self.config, "entry_max_zero_vol_ratio", 0.0) or 0.0) * 100, 1
+                    ),
+                    "entry_gap_exhaustion_min_gap_pct": float(
+                        getattr(self.config, "entry_gap_exhaustion_min_gap_pct", 0.0) or 0.0
+                    ),
+                    "entry_gap_exhaustion_max_intraday_pct": float(
+                        getattr(self.config, "entry_gap_exhaustion_max_intraday_pct", 2.0) or 2.0
+                    ),
+                    "entry_stale_high_window_minutes": int(
+                        getattr(self.config, "entry_stale_high_window_minutes", 0) or 0
+                    ),
                     "sector_first_enabled": bool(getattr(self.config, "sector_first_enabled", False)),
                     "sector_strict_only": bool(getattr(self.config, "sector_strict_only", False)),
                     "sector_top_k": int(getattr(self.config, "sector_top_k", 5)),
+                    "sector_max_rank": int(getattr(self.config, "sector_max_rank", 0) or 0),
+                    "sector_max_20d_return_pct": float(
+                        getattr(self.config, "sector_max_20d_return_pct", 0.0) or 0.0
+                    ),
                     "sector_min_change_pct": float(getattr(self.config, "sector_min_change_pct", 1.5)),
                     "sector_min_rise_ratio": round(
                         float(getattr(self.config, "sector_min_rise_ratio", 0.55)) * 100, 1
@@ -2942,10 +3842,20 @@ class DayTrader:
                     ),
                     "time_stop_minutes": int(getattr(self.config, "time_stop_minutes", 0) or 0),
                     "ai_advisor_enabled": bool(self.ai_advisor.enabled),
+                    "ai_intervention_mode": self._ai_mode(),
                     "ai_advisor_backend": self.ai_advisor.backend,
                     "ai_advisor_model": self.ai_advisor.model,
                     "ai_min_confidence": round(self.ai_advisor.min_confidence * 100, 0),
                     "ai_entry_fallback_buy": bool(getattr(self.config, "ai_entry_fallback_buy", False)),
+                    "ai_entry_max_slippage_pct": float(
+                        getattr(self.config, "ai_entry_max_slippage_pct", 0.0) or 0.0
+                    ),
+                    "ai_exit_override_enabled": bool(
+                        getattr(self.config, "ai_exit_override_enabled", False)
+                    ),
+                    "emergency_stop_loss_pct": round(
+                        float(getattr(self.config, "emergency_stop_loss_pct", 0.0) or 0.0) * 100, 2
+                    ),
                 },
                 "today": {
                     "date": day,
@@ -2970,6 +3880,7 @@ class DayTrader:
                     "afternoon_buy_done": day in self._afternoon_buy_executed_dates,
                     "evening_prep_done": day in self._evening_prep_dates,
                     "liquidated": day in self._liquidated_dates,
+                    "nxt_liquidated": day in self._nxt_liquidated_dates,
                     "summary_sent": day in self._summary_sent_dates,
                     "day_symbols": [
                         {"symbol": s, "name": n} for s, n in self.day_symbols.items()
@@ -2986,6 +3897,9 @@ class DayTrader:
                         for p in self._split_addon_plans.values()
                     ],
                     "soft_stop_loss_holds": list(self._soft_sl_holds.values()),
+                    "no_stoploss_symbols": sorted(self._no_stoploss_symbols),
+                    "carryover_plans": dict(self._carryover_plans),
+                    "carryover_active_symbols": sorted(self._carryover_active_symbols),
                     "daily_cache": self.daily_cache.summary_dict() if self.daily_cache is not None else None,
                     "long_term_count": len(self.long_term_symbols),
                     "long_term_symbols": sorted(self.long_term_symbols),
@@ -3006,6 +3920,59 @@ class DayTrader:
         except Exception as exc:
             _log.warning("Could not fetch positions: %s", exc)
             return {}
+
+    def _account_excluding_reserved_addons(self, account: AccountState) -> AccountState:
+        """Subtract cash already reserved for pending 2nd-tranche split add-ons."""
+        reserved = sum(
+            max(0.0, float(p.get("remaining_budget") or 0.0))
+            for p in self._split_addon_plans.values()
+        )
+        if reserved <= 0:
+            return account
+        return AccountState(
+            cash=max(0.0, float(account.cash) - reserved),
+            equity=account.equity,
+            currency=account.currency,
+        )
+
+    def _lookup_broker_buyable(
+        self,
+        symbol: str,
+        price: Optional[float],
+        order_type: OrderType = OrderType.LIMIT,
+    ) -> Optional[Dict[str, Any]]:
+        """Query broker authoritative buying power / max buyable shares if supported."""
+        fn = getattr(self.broker, "get_buyable_info", None)
+        if not callable(fn):
+            return None
+        try:
+            info = fn(symbol, price=price, order_type=order_type)
+            return info if isinstance(info, dict) else None
+        except Exception as exc:
+            _log.warning("Broker get_buyable_info failed for %s: %s", symbol, exc)
+            return None
+
+    @staticmethod
+    def _is_insufficient_cash_error(error_msg: Optional[str]) -> bool:
+        if not error_msg:
+            return False
+        text = str(error_msg).lower()
+        return any(
+            token in text
+            for token in (
+                "주문가능금액",
+                "주문 가능 금액",
+                "예수금",
+                "증거금",
+                "잔고 부족",
+                "잔액 부족",
+                "잔액이 부족",
+                "미수",
+                "insufficient cash",
+                "apbk0952",
+                "apbk0656",
+            )
+        )
 
     def _lookup_broker_quote(self, symbol: str) -> Dict[str, float]:
         """Fetch real-time broker quote (price + daily upper/lower limits) if supported."""

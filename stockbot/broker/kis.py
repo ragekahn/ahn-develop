@@ -11,6 +11,7 @@ Key production safeguards built in:
     plus automatic exponential backoff on ``EGW00201`` / HTTP 429 errors.
   * **Official domestic stock TR IDs**:
       - Balance / Holdings : ``TTTC8434R`` (live) / ``VTTC8434R`` (mock)
+      - Buying Power       : ``TTTC8908R`` (live) / ``VTTC8908R`` (mock)
       - Cash Buy           : ``TTTC0012U`` (live) / ``VTTC0012U`` (mock)
       - Cash Sell          : ``TTTC0011U`` (live) / ``VTTC0011U`` (mock)
       - Cancel Order       : ``TTTC0013U`` (live) / ``VTTC0013U`` (mock)
@@ -122,10 +123,11 @@ class KISBroker(Broker):
         self._last_request_ts = 0.0
         self._balance_cache: Optional[Dict[str, Any]] = None
         self._balance_cache_ts: float = 0.0
-        self._balance_cache_ttl: float = 4.5
-        self._balance_min_interval: float = 1.15
+        self._balance_cache_ttl: float = 9.0
+        self._balance_min_interval: float = 1.35
         self._last_balance_fetch_ts: float = 0.0
         self._open_day_cache: Dict[str, bool] = {}
+        self._nxt_tradable_cache: Dict[tuple[str, str], bool] = {}
         self._order_orgno: Dict[str, str] = {}
 
         self._access_token: Optional[str] = None
@@ -292,7 +294,11 @@ class KISBroker(Broker):
                         continue
                     # TPS / ledger rate limit -> exponential backoff retry (EGW00201 / EGW00215 / HTTP 429)
                     if "EGW00201" in msg or "EGW00215" in msg or "HTTP 429" in msg:
-                        wait = (0.5 * (2**attempt)) if not self._is_mock else (1.2 * (attempt + 1))
+                        if "EGW00215" in msg:
+                            # EGW00215 is KIS's strict 1 req/s ledger ceiling; wait > 1s
+                            wait = 1.25 * (attempt + 1)
+                        else:
+                            wait = (0.5 * (2**attempt)) if not self._is_mock else (1.2 * (attempt + 1))
                         self.log.warning("KIS rate limit (%s), retrying in %.1fs", tr_id, wait)
                         self._sleep_fn(wait)
                         continue
@@ -301,7 +307,10 @@ class KISBroker(Broker):
                 if isinstance(data, dict):
                     msg_cd = str(data.get("msg_cd") or "")
                     if msg_cd in ("EGW00201", "EGW00215"):
-                        wait = (0.5 * (2**attempt)) if not self._is_mock else (1.2 * (attempt + 1))
+                        if msg_cd == "EGW00215":
+                            wait = 1.25 * (attempt + 1)
+                        else:
+                            wait = (0.5 * (2**attempt)) if not self._is_mock else (1.2 * (attempt + 1))
                         self.log.warning("KIS %s rate limit on %s, retrying in %.1fs", msg_cd, tr_id, wait)
                         self._sleep_fn(wait)
                         last_exc = KISAPIError(f"KIS {tr_id} rate limit: {data.get('msg1')}")
@@ -404,6 +413,23 @@ class KISBroker(Broker):
         q = self.get_quote(symbol)
         p = q.get("price")
         return float(p) if p and p > 0 else None
+
+    def is_nxt_tradable(self, symbol: str) -> bool:
+        """Return True if *symbol* is tradable on NXT (Nextrade 08:00~20:00)."""
+        code = (symbol or "").strip()
+        if self._is_mock or not (len(code) == 6 and code.isdigit()):
+            return False
+        today = datetime.now(_KST).strftime("%Y%m%d")
+        cache_key = (today, code)
+        with self._lock:
+            cached = self._nxt_tradable_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        q = self.get_quote(code, market_code="NX")
+        tradable = bool(q and _to_float(q.get("price")) > 0)
+        with self._lock:
+            self._nxt_tradable_cache[cache_key] = tradable
+        return tradable
 
     def get_intraday_bars(
         self,
@@ -655,17 +681,86 @@ class KISBroker(Broker):
         data = self._inquire_balance()
         out2 = data.get("output2") or []
         summary = out2[0] if isinstance(out2, list) and out2 else (out2 if isinstance(out2, dict) else {})
-        # dnca_tot_amt = 예수금 총액, prvs_rcdl_excc_amt = 가수도정산금액 (D+2 실질 주문가능에 가까움)
-        cash = _to_float(
-            summary.get("prvs_rcdl_excc_amt") or summary.get("dnca_tot_amt")
-        )
-        if cash <= 0:
-            cash = _to_float(summary.get("dnca_tot_amt"))
+        # dnca_tot_amt = 예수금 총액 (T+2 결제 전이라 당일 매수 후에도 줄지 않음)
+        # prvs_rcdl_excc_amt = 가수도정산금액 (D+2 실질 주문가능에 가까움)
+        # 당일 전액 매수 시 prvs_rcdl_excc_amt가 "0" 또는 음수가 될 수 있으므로,
+        # 필드가 존재하면 절대 dnca_tot_amt로 폴백하지 않는다.
+        raw_prvs = summary.get("prvs_rcdl_excc_amt")
+        if raw_prvs not in (None, ""):
+            cash = max(0.0, _to_float(raw_prvs))
+        else:
+            cash = max(0.0, _to_float(summary.get("dnca_tot_amt")))
         equity = _to_float(summary.get("tot_evlu_amt"))
         if equity <= 0:
             evlu_sum = _to_float(summary.get("scts_evlu_amt"))
             equity = cash + evlu_sum
         return AccountState(cash=cash, equity=equity, currency="KRW")
+
+    def get_buyable_info(
+        self,
+        symbol: str,
+        price: Optional[float] = None,
+        order_type: OrderType = OrderType.LIMIT,
+    ) -> Optional[Dict[str, Any]]:
+        """Query KIS authoritative no-margin buying power via ``TTTC8908R`` / ``VTTC8908R``.
+
+        Unlike ``inquire-balance`` (``prvs_rcdl_excc_amt``), KIS ``inquire-psbl-order``
+        returns the exact orderable cash (``ord_psbl_cash``), no-margin buyable amount
+        (``nrcvb_buy_amt``), and exact maximum shares (``nrcvb_buy_qty``) after
+        deducting KIS fee/margin reserves, unsettled D+1/D+2 differences, locked cash
+        from open BUY orders, and upper-limit margin checks for MARKET orders.
+        """
+        is_limit = order_type is OrderType.LIMIT
+        ord_unpr = (
+            str(int(round(float(price))))
+            if (is_limit and price is not None and float(price) > 0)
+            else "0"
+        )
+        data = self._api_call(
+            "GET",
+            "/uapi/domestic-stock/v1/trading/inquire-psbl-order",
+            tr_id=self._tr("TTTC8908R", "VTTC8908R"),
+            params={
+                "CANO": self._cano,
+                "ACNT_PRDT_CD": self._prdt_cd,
+                "PDNO": symbol.strip(),
+                "ORD_UNPR": ord_unpr,
+                "ORD_DVSN": "00" if is_limit else "01",
+                "CMA_EVLU_AMT_ICLD_YN": "N",
+                "OVRS_ICLD_YN": "N",
+            },
+        )
+        if not isinstance(data, dict) or str(data.get("rt_cd", "")) != "0":
+            return None
+        out = data.get("output")
+        if not isinstance(out, dict) or not out:
+            return None
+
+        ord_psbl_cash = max(0.0, _to_float(out.get("ord_psbl_cash")))
+        raw_nrcvb_amt = out.get("nrcvb_buy_amt")
+        buyable_cash = (
+            max(0.0, _to_float(raw_nrcvb_amt))
+            if raw_nrcvb_amt not in (None, "")
+            else ord_psbl_cash
+        )
+        raw_nrcvb_qty = out.get("nrcvb_buy_qty")
+        raw_max_qty = out.get("max_buy_qty")
+        buyable_qty: Optional[int]
+        if raw_nrcvb_qty not in (None, ""):
+            buyable_qty = max(0, _to_int(raw_nrcvb_qty))
+        elif raw_max_qty not in (None, ""):
+            buyable_qty = max(0, _to_int(raw_max_qty))
+        else:
+            buyable_qty = None
+
+        return {
+            "ord_psbl_cash": ord_psbl_cash,
+            "nrcvb_buy_amt": buyable_cash,
+            "nrcvb_buy_qty": buyable_qty,
+            "max_buy_amt": max(0.0, _to_float(out.get("max_buy_amt"))),
+            "max_buy_qty": max(0, _to_int(raw_max_qty)),
+            "calc_price": max(0.0, _to_float(out.get("psbl_qty_calc_unpr"))),
+        }
 
     def get_positions(self) -> Dict[str, Position]:
         """Return currently held domestic KRX positions keyed by 6-digit symbol."""
@@ -700,8 +795,32 @@ class KISBroker(Broker):
         else:
             tr_id = self._tr("TTTC0011U", "VTTC0011U")
 
+        excg_id = str(getattr(order, "_exchange_id", "") or "").strip().upper()
+        if not excg_id and not self._is_mock:
+            now_kst = datetime.now(_KST)
+            if (15, 40) <= (now_kst.hour, now_kst.minute) < (20, 0):
+                excg_id = "NXT"
+
         is_limit = order.order_type is OrderType.LIMIT
-        if is_limit and (order.limit_price is None or order.limit_price <= 0):
+        eff_limit_price = order.limit_price
+        if excg_id == "NXT" and not is_limit:
+            # NXT does not support market orders (ORD_DVSN=01); convert to marketable limit.
+            spot_ref = getattr(order, "_reference_price", None)
+            if spot_ref is None or float(spot_ref) <= 0:
+                q_nx = self.get_quote(order.symbol.strip(), market_code="NX")
+                spot_ref = _to_float(q_nx.get("price"))
+            if spot_ref and float(spot_ref) > 0:
+                from ..krx_tick import compute_marketable_limit_price
+
+                eff_limit_price = compute_marketable_limit_price(
+                    symbol=order.symbol.strip(),
+                    ref_price=float(spot_ref),
+                    side=order.side,
+                    slippage_pct=0.015,
+                )
+                is_limit = True
+
+        if is_limit and (eff_limit_price is None or eff_limit_price <= 0):
             order.status = OrderStatus.REJECTED
             order.error = "LIMIT order requires limit_price"
             return order
@@ -712,8 +831,10 @@ class KISBroker(Broker):
             "PDNO": order.symbol.strip(),
             "ORD_DVSN": "00" if is_limit else "01",  # 00=지정가, 01=시장가
             "ORD_QTY": str(int(order.quantity)),
-            "ORD_UNPR": str(int(round(float(order.limit_price)))) if is_limit else "0",
+            "ORD_UNPR": str(int(round(float(eff_limit_price)))) if is_limit else "0",
         }
+        if excg_id in ("KRX", "NXT", "SOR"):
+            body["EXCG_ID_DVSN_CD"] = excg_id
         data = self._api_call(
             "POST",
             "/uapi/domestic-stock/v1/trading/order-cash",
@@ -731,13 +852,70 @@ class KISBroker(Broker):
 
         if rt_cd == "0":
             order.status = OrderStatus.PENDING
-            ref_price = order.limit_price or getattr(order, "_reference_price", None)
+            spot_ref = getattr(order, "_reference_price", None)
+            if (
+                order.side is Side.SELL
+                and order.limit_price is not None
+                and spot_ref is not None
+                and float(spot_ref) > float(order.limit_price)
+            ):
+                # Marketable-limit SELL (e.g. -0.8% floor) fills near current bid,
+                # not at the worst-case slippage floor.
+                ref_price = float(spot_ref)
+            else:
+                ref_price = order.limit_price or spot_ref
             if ref_price:
                 order.filled_price = float(ref_price)
         else:
             order.status = OrderStatus.REJECTED
             order.error = str(data.get("msg1") or data.get("msg_cd") or "KIS order rejected")
         return order
+
+    def get_order_fill_price(
+        self, order_id: str, trade_date: Optional[str] = None
+    ) -> Optional[float]:
+        """Query actual average execution price for *order_id* via KIS ``TTTC0081R``."""
+        oid = (order_id or "").strip()
+        if not oid:
+            return None
+        ymd = (trade_date or datetime.now(_KST).strftime("%Y%m%d")).strip()
+        data = self._api_call(
+            "GET",
+            "/uapi/domestic-stock/v1/trading/inquire-daily-ccld",
+            tr_id=self._tr("TTTC0081R", "VTTC0081R"),
+            params={
+                "CANO": self._cano,
+                "ACNT_PRDT_CD": self._prdt_cd,
+                "INQR_STRT_DT": ymd,
+                "INQR_END_DT": ymd,
+                "SLL_BUY_DVSN_CD": "00",
+                "INQR_DVSN": "00",
+                "PDNO": "",
+                "CCLD_DVSN": "01",  # 01 = 체결만 조회
+                "ORD_GNO_BRNO": "",
+                "ODNO": oid,
+                "INQR_DVSN_3": "00",
+                "INQR_DVSN_1": "",
+                "CTX_AREA_FK100": "",
+                "CTX_AREA_NK100": "",
+            },
+        )
+        if not isinstance(data, dict) or str(data.get("rt_cd", "")) != "0":
+            return None
+        rows = data.get("output1")
+        if not isinstance(rows, list):
+            return None
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            row_oid = str(row.get("odno") or "").strip()
+            if row_oid and row_oid != oid:
+                continue
+            ccld_qty = _to_int(row.get("tot_ccld_qty"))
+            avg_px = _to_float(row.get("avg_prvs"))
+            if ccld_qty > 0 and avg_px > 0:
+                return avg_px
+        return None
 
     def get_open_orders(self) -> list[Dict[str, Any]]:
         """Query unfilled/amendable domestic orders via KIS ``TTTC8036R``."""

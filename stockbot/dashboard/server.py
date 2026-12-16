@@ -166,6 +166,9 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                         "max_price": cfg.max_price,
                         "split_buy_enabled": cfg.split_buy_enabled,
                         "split_first_ratio": round(cfg.split_first_ratio * 100, 1),
+                        "split_addon_delay_seconds": int(
+                            getattr(cfg, "split_addon_delay_seconds", 60) or 0
+                        ),
                         "evening_prep_time": (cfg.evening_prep_time or None),
                         "liquidation_time": cfg.liquidation_time,
                         "take_profit_pct": round(cfg.take_profit_pct * 100, 2),
@@ -179,6 +182,12 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                         "max_disparity_5d_pct": getattr(cfg, "max_disparity_5d_pct", None),
                         "max_bb_upper_excess_pct": getattr(cfg, "max_bb_upper_excess_pct", None),
                         "entry_filter_enabled": bool(getattr(cfg, "entry_filter_enabled", False)),
+                        "entry_gap_exhaustion_min_gap_pct": float(
+                            getattr(cfg, "entry_gap_exhaustion_min_gap_pct", 0.0) or 0.0
+                        ),
+                        "entry_gap_exhaustion_max_intraday_pct": float(
+                            getattr(cfg, "entry_gap_exhaustion_max_intraday_pct", 2.0) or 2.0
+                        ),
                         "sector_first_enabled": bool(getattr(cfg, "sector_first_enabled", False)),
                         "sector_strict_only": bool(getattr(cfg, "sector_strict_only", False)),
                         "sector_top_k": int(getattr(cfg, "sector_top_k", 5)),
@@ -200,6 +209,15 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                         "ai_advisor_enabled": bool(getattr(cfg, "ai_advisor_enabled", False)),
                         "ai_advisor_backend": getattr(cfg, "ai_advisor_backend", "agy"),
                         "ai_advisor_model": getattr(cfg, "ai_advisor_model", "Gemini 4 Carbon (Low)"),
+                        "ai_entry_max_slippage_pct": float(
+                            getattr(cfg, "ai_entry_max_slippage_pct", 0.0) or 0.0
+                        ),
+                        "ai_exit_override_enabled": bool(
+                            getattr(cfg, "ai_exit_override_enabled", False)
+                        ),
+                        "emergency_stop_loss_pct": round(
+                            float(getattr(cfg, "emergency_stop_loss_pct", 0.0) or 0.0) * 100, 2
+                        ),
                     }
                 )
             elif route == "/api/bars":
@@ -444,6 +462,38 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                 {
                     "ok": True,
                     "records": [r.to_dict() for r in records],
+                    "status": dt.status_dict(),
+                }
+            )
+            return
+
+        if action == "set_no_stoploss":
+            symbol = str(body.get("symbol") or "").strip().upper()
+            if not symbol:
+                self._send_error_json("'symbol' is required", 400)
+                return
+            enabled = bool(body.get("enabled", True))
+            res = dt.set_no_stoploss(symbol, enabled=enabled)
+            self._send_json(
+                {
+                    "ok": True,
+                    **res,
+                    "status": dt.status_dict(),
+                }
+            )
+            return
+
+        if action == "carryover_next_day":
+            symbol = str(body.get("symbol") or "").strip().upper()
+            if not symbol:
+                self._send_error_json("'symbol' is required", 400)
+                return
+            active_date = str(body.get("active_date") or "").strip() or None
+            res = dt.schedule_next_day_carryover(symbol, active_date=active_date)
+            self._send_json(
+                {
+                    "ok": True,
+                    **res,
                     "status": dt.status_dict(),
                 }
             )

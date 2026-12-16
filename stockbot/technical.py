@@ -771,6 +771,9 @@ class EntryQualityAnalysis:
     ma5: Optional[float] = None
     day_open: Optional[float] = None
     day_high: Optional[float] = None
+    prev_close: Optional[float] = None
+    gap_pct: Optional[float] = None
+    intraday_from_open_pct: Optional[float] = None
     reject_reasons: List[str] = field(default_factory=list)
     summary: str = ""
 
@@ -790,6 +793,13 @@ class EntryQualityAnalysis:
             "ma5": round(self.ma5, 2) if self.ma5 is not None else None,
             "day_open": round(self.day_open, 2) if self.day_open is not None else None,
             "day_high": round(self.day_high, 2) if self.day_high is not None else None,
+            "prev_close": round(self.prev_close, 2) if self.prev_close is not None else None,
+            "gap_pct": round(self.gap_pct, 2) if self.gap_pct is not None else None,
+            "intraday_from_open_pct": (
+                round(self.intraday_from_open_pct, 2)
+                if self.intraday_from_open_pct is not None
+                else None
+            ),
             "reject_reasons": list(self.reject_reasons),
             "summary": self.summary,
         }
@@ -800,10 +810,15 @@ def analyze_intraday_entry_quality(
     current_price: float,
     day_open: Optional[float] = None,
     day_high: Optional[float] = None,
+    prev_close: Optional[float] = None,
     max_pullback_from_high_pct: float = 2.5,
     min_pullback_from_high_pct: float = 0.0,
     max_recent_spike_pct: float = 0.0,
     max_vwap_stretch_pct: float = 0.0,
+    max_zero_vol_ratio: float = 0.0,
+    gap_exhaustion_min_gap_pct: float = 0.0,
+    gap_exhaustion_max_intraday_pct: float = 2.0,
+    stale_high_window_bars: int = 0,
 ) -> EntryQualityAnalysis:
     """Reject morning/intraday fakeout spikes right before submitting a BUY order.
 
@@ -839,6 +854,9 @@ def analyze_intraday_entry_quality(
 
     eff_open = float(day_open) if (day_open is not None and day_open > 0) else opens[0]
     eff_high = max(highs + ([float(day_high)] if (day_high is not None and day_high > 0) else []))
+    eff_prev = float(prev_close) if (prev_close is not None and prev_close > 0) else None
+    gap_pct = ((eff_open - eff_prev) / eff_prev * 100.0) if (eff_prev and eff_open > 0) else None
+    intraday_from_open_pct = ((cur - eff_open) / eff_open * 100.0) if eff_open > 0 else None
 
     total_vol = sum(volumes)
     if total_vol > 0:
@@ -903,6 +921,43 @@ def analyze_intraday_entry_quality(
     elif two_red_falling:
         reasons.append("연속 음봉 하락")
 
+    max_zv = max(0.0, min(1.0, float(max_zero_vol_ratio or 0.0)))
+    if max_zv > 0 and n >= 5:
+        recent_completed = volumes[max(0, n - 11) : n - 1]
+        if recent_completed:
+            zero_bars = sum(1 for v in recent_completed if v <= 0)
+            if (zero_bars / len(recent_completed)) >= max_zv:
+                reasons.append(
+                    f"거래절벽(최근 {len(recent_completed)}분 중 {zero_bars}분 거래량 0)"
+                )
+
+    min_gap_exh = max(0.0, float(gap_exhaustion_min_gap_pct or 0.0))
+    max_intra_exh = max(0.0, float(gap_exhaustion_max_intraday_pct or 0.0))
+    if (
+        min_gap_exh > 0
+        and gap_pct is not None
+        and intraday_from_open_pct is not None
+        and gap_pct >= min_gap_exh
+        and intraday_from_open_pct <= max_intra_exh
+    ):
+        reasons.append(
+            f"갭상승 소진(장전 갭 {gap_pct:+.1f}%, 시가대비 {intraday_from_open_pct:+.1f}% 횡보)"
+        )
+
+    stale_win = max(0, int(stale_high_window_bars or 0))
+    if (
+        stale_win > 0
+        and day_high is not None
+        and float(day_high) > 0
+        and n >= min(stale_win, 15)
+    ):
+        recent_highs = highs[-stale_win:]
+        recent_max = max(recent_highs) if recent_highs else 0.0
+        if recent_max < float(day_high) * 0.997:
+            reasons.append(
+                f"고점 노후화(최근 {len(recent_highs)}분 내 당일고가 {float(day_high):,.0f} 미근접, 최근최고 {recent_max:,.0f})"
+            )
+
     passed = len(reasons) == 0
     summary = (
         f"눌림 지지 진입 통과 (VWAP {vwap:,.0f} +{vwap_stretch_pct:.1f}%, 고점대비 -{pullback_pct:.1f}%)"
@@ -924,6 +979,9 @@ def analyze_intraday_entry_quality(
         ma5=ma5,
         day_open=eff_open,
         day_high=eff_high,
+        prev_close=eff_prev,
+        gap_pct=gap_pct,
+        intraday_from_open_pct=intraday_from_open_pct,
         reject_reasons=reasons,
         summary=summary,
     )
