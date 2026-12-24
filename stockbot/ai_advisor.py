@@ -34,7 +34,7 @@ from .models import Bar
 _log = get_logger("stockbot.ai_advisor")
 _KST = timezone(timedelta(hours=9))
 
-_DEFAULT_AGY_MODEL = "Gemini 4 Carbon (Low)"
+_DEFAULT_AGY_MODEL = "Gemini Carbon (Low)"
 
 _SYSTEM_PROMPT = (
     "당신은 한국 주식(KRX 코스피/코스닥) 당일매매(데이 트레이딩) 급등주 전담 AI 트레이더입니다.\n"
@@ -235,7 +235,10 @@ class AIAdvisor:
         if envelope and "response" in envelope:
             if str(envelope.get("status", "")).upper() == "ERROR":
                 raise RuntimeError(str(envelope.get("error") or "agy returned ERROR"))
-            dur = float(envelope.get("duration_seconds") or elapsed)
+            try:
+                dur = float(envelope.get("duration_seconds") or elapsed)
+            except (TypeError, ValueError):
+                dur = elapsed
             return (str(envelope.get("response") or ""), dur)
         return (stdout, elapsed)
 
@@ -249,6 +252,8 @@ class AIAdvisor:
             cfg.model = self.model
         cfg.temperature = 0.1
         cfg.max_tokens = 256
+        if hasattr(cfg, "timeout"):
+            cfg.timeout = float(self.timeout_seconds)
         client = LLMClient(config=cfg)
         t0 = datetime.now(timezone.utc)
         text = client.chat([{"role": "user", "content": prompt}], system=system)
@@ -377,9 +382,14 @@ class AIAdvisor:
             order_prefix = f"[주도 #{sec_order}] " if sec_order > 0 else ""
             leader_part = f", 대장주 {sec_leader} {sec_leader_chg:+.1f}%" if sec_leader else ""
             rank_part = f", 섹터내 #{sec_rank}등주" if sec_rank > 0 else ""
+            weak_warn = (
+                " ⚠️ 섹터/대장주 강도 약함"
+                if (sec_chg < 2.5 or (sec_leader and sec_leader_chg < 10.0))
+                else ""
+            )
             sector_line = (
                 f"- 소속 주도 섹터: {order_prefix}{sector_name} ({sec_chg:+.2f}%, "
-                f"상승비율 {sec_ratio:.0f}%{leader_part}{rank_part})\n"
+                f"상승비율 {sec_ratio:.0f}%{leader_part}{rank_part}){weak_warn}\n"
             )
         elif meta.get("sector_checked"):
             lead_today = str(meta.get("leading_sectors_today") or "").strip()
@@ -440,9 +450,9 @@ class AIAdvisor:
             f"- 정량 1분봉 필터: {entry_quality_summary or '통과'}\n"
             f"- 최근 1분봉:\n{bar_table}\n\n"
             f"판단 기준 (꼭지 돌파 추격 절대 금지!):\n"
-            f"- BUY: 1차 상승 후 거래량이 줄며 고점 대비 -0.5%~-2.5% 눌린 뒤 VWAP·5분선 부근(VWAP +2% 이내)에서 지지가 확인되고 다시 반등하기 시작하는 초입 저점 자리 (당일 강세 주도 섹터의 대장주 급등 + 2~3등주 초입 눌림목이면 수급 지속성 가점)\n"
+            f"- BUY: 1차 상승 후 거래량이 줄며 고점 대비 -0.5%~-2.5% 눌린 뒤 VWAP·5분선 부근(VWAP +2% 이내)에서 지지가 확인되고 다시 반등하기 시작하는 초입 저점 자리 (강세 주도 섹터 평균 +2.5%↑·대장주 +10%↑ 동반 + 충분한 거래대금 위 2~3등주 초입 눌림목이면 수급 지속성 가점)\n"
             f"- WAIT: 방금 장대양봉으로 고점을 뚫었거나(추격 위험), VWAP에서 크게 벌어져 있어 눌림목이 올 때까지 기다려야 하는 자리\n"
-            f"- SKIP: 꼭지 윗꼬리 설거지, 거래량 급감 이탈, 시가/VWAP 하향 이탈, 장전 갭으로 이미 대부분 오른 뒤 장중(시가 대비) 탄력 없이 횡보하는 소진 종목, 이미 한 파동 끝난 단기 고점 피로 종목\n\n"
+            f"- SKIP: 꼭지 윗꼬리 설거지, 거래량 급감 이탈, 시가/VWAP 하향 이탈, 장전 갭으로 이미 대부분 오른 뒤 장중(시가 대비) 탄력 없이 횡보하는 소진 종목, 대장주·섹터 강도 약한 반짝 섹터/수급 얇은 종목, 이미 한 파동 끝난 단기 고점 피로 종목\n\n"
             f'반드시 JSON만 반환: {{"action":"BUY"|"WAIT"|"SKIP","confidence":0.0~1.0,"reason":"한국어 한 줄 사유"}}'
         )
         return self._ask_structured(

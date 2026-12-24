@@ -19,6 +19,7 @@ Key production safeguards built in:
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import os
 import threading
@@ -29,6 +30,11 @@ import urllib.request
 from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional
 from zoneinfo import ZoneInfo
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX
+    fcntl = None  # type: ignore[assignment]
 
 from ..http_utils import urlopen as _urlopen
 from ..logger import get_logger
@@ -41,6 +47,7 @@ from ..models import (
     Position,
     Side,
 )
+from ..state_utils import atomic_write_json
 from .base import Broker
 
 _USER_AGENT = "stockbot-kis/1.0"
@@ -123,7 +130,7 @@ class KISBroker(Broker):
         self._last_request_ts = 0.0
         self._balance_cache: Optional[Dict[str, Any]] = None
         self._balance_cache_ts: float = 0.0
-        self._balance_cache_ttl: float = 9.0
+        self._balance_cache_ttl: float = 15.0
         self._balance_min_interval: float = 1.35
         self._last_balance_fetch_ts: float = 0.0
         self._open_day_cache: Dict[str, bool] = {}
@@ -148,11 +155,9 @@ class KISBroker(Broker):
         env_tag = "mock" if self._is_mock else "live"
         return f"{env_tag}:{digest}"
 
-    def _load_cached_token(self) -> None:
-        if not self._token_cache_path or not self._app_key:
-            return
-        if not os.path.exists(self._token_cache_path):
-            return
+    def _read_disk_token(self) -> tuple[Optional[str], float]:
+        if not self._token_cache_path or not self._app_key or not os.path.exists(self._token_cache_path):
+            return None, 0.0
         try:
             with open(self._token_cache_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
@@ -161,11 +166,17 @@ class KISBroker(Broker):
                 token = str(entry.get("access_token") or "")
                 exp = float(entry.get("expires_at") or 0.0)
                 if token and time.time() < exp - 300:
-                    self._access_token = token
-                    self._token_expires_at = exp
-                    self.log.debug("Loaded cached KIS access token (%s)", self._cache_key())
+                    return token, exp
         except Exception as exc:
             self.log.debug("Could not load KIS token cache: %s", exc)
+        return None, 0.0
+
+    def _load_cached_token(self) -> None:
+        token, exp = self._read_disk_token()
+        if token:
+            self._access_token = token
+            self._token_expires_at = exp
+            self.log.debug("Loaded cached KIS access token (%s)", self._cache_key())
 
     def _save_cached_token(self) -> None:
         if not self._token_cache_path or not self._access_token:
@@ -185,16 +196,7 @@ class KISBroker(Broker):
                 "expires_at": self._token_expires_at,
                 "updated_at": time.time(),
             }
-            parent = os.path.dirname(self._token_cache_path)
-            if parent:
-                os.makedirs(parent, exist_ok=True)
-            with open(self._token_cache_path, "w", encoding="utf-8") as f:
-                json.dump(existing, f, ensure_ascii=False, indent=2)
-            if os.name == "posix":
-                try:
-                    os.chmod(self._token_cache_path, 0o600)
-                except OSError:
-                    pass
+            atomic_write_json(self._token_cache_path, existing, chmod_mode=0o600)
         except Exception as exc:
             self.log.warning("Could not persist KIS token cache: %s", exc)
 
@@ -215,33 +217,56 @@ class KISBroker(Broker):
             ):
                 return self._access_token
 
-            url = f"{self._base_url}/oauth2/tokenP"
-            body = {
-                "grant_type": "client_credentials",
-                "appkey": self._app_key,
-                "appsecret": self._app_secret,
-            }
-            self._throttle()
-            resp = self._http_request_fn(
-                "POST",
-                url,
-                headers={"Content-Type": "application/json; charset=UTF-8", "User-Agent": _USER_AGENT},
-                body=body,
-                timeout=self._timeout,
-            )
-            if not isinstance(resp, dict) or not resp.get("access_token"):
-                raise KISAPIError(f"Unexpected KIS /oauth2/tokenP response: {resp!r}")
+            rejected_token = self._access_token if force_refresh else None
+            lock_fp = None
+            try:
+                if fcntl is not None and self._token_cache_path:
+                    lock_path = f"{os.path.abspath(os.path.expanduser(self._token_cache_path))}.lock"
+                    os.makedirs(os.path.dirname(lock_path) or ".", exist_ok=True)
+                    lock_fp = open(lock_path, "a+", encoding="utf-8")
+                    fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX)
 
-            self._access_token = str(resp["access_token"])
-            expires_in = _to_float(resp.get("expires_in"), 86400.0)
-            self._token_expires_at = time.time() + max(expires_in, 600.0)
-            self._save_cached_token()
-            self.log.info(
-                "Acquired KIS access token (%s, expires_in=%.0fs)",
-                "MOCK" if self._is_mock else "LIVE",
-                expires_in,
-            )
-            return self._access_token
+                # Re-check disk cache under cross-process lock: another process may have just refreshed it
+                disk_tok, disk_exp = self._read_disk_token()
+                if disk_tok and disk_tok != rejected_token:
+                    self._access_token = disk_tok
+                    self._token_expires_at = disk_exp
+                    return self._access_token
+
+                url = f"{self._base_url}/oauth2/tokenP"
+                body = {
+                    "grant_type": "client_credentials",
+                    "appkey": self._app_key,
+                    "appsecret": self._app_secret,
+                }
+                self._throttle()
+                resp = self._http_request_fn(
+                    "POST",
+                    url,
+                    headers={"Content-Type": "application/json; charset=UTF-8", "User-Agent": _USER_AGENT},
+                    body=body,
+                    timeout=self._timeout,
+                )
+                if not isinstance(resp, dict) or not resp.get("access_token"):
+                    raise KISAPIError(f"Unexpected KIS /oauth2/tokenP response: {resp!r}")
+
+                self._access_token = str(resp["access_token"])
+                expires_in = _to_float(resp.get("expires_in"), 86400.0)
+                self._token_expires_at = time.time() + max(expires_in, 600.0)
+                self._save_cached_token()
+                self.log.info(
+                    "Acquired KIS access token (%s, expires_in=%.0fs)",
+                    "MOCK" if self._is_mock else "LIVE",
+                    expires_in,
+                )
+                return self._access_token
+            finally:
+                if lock_fp is not None:
+                    try:
+                        if fcntl is not None:
+                            fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
+                    finally:
+                        lock_fp.close()
 
     # -- Rate-limited HTTP helper ----------------------------------------
     def _throttle(self) -> None:
@@ -261,6 +286,7 @@ class KISBroker(Broker):
         tr_id: str,
         params: Optional[Dict[str, str]] = None,
         body: Optional[Dict[str, Any]] = None,
+        idempotent: bool = True,
     ) -> Dict[str, Any]:
         with self._lock:
             token = self.ensure_token()
@@ -269,7 +295,8 @@ class KISBroker(Broker):
                 url = f"{url}?{urllib.parse.urlencode(params)}"
 
             last_exc: Optional[Exception] = None
-            for attempt in range(self._max_retries):
+            attempts = self._max_retries if idempotent else min(self._max_retries, 2)
+            for attempt in range(attempts):
                 headers = {
                     "Content-Type": "application/json; charset=UTF-8",
                     "authorization": f"Bearer {token}",
@@ -287,15 +314,14 @@ class KISBroker(Broker):
                 except KISAPIError as exc:
                     msg = str(exc)
                     last_exc = exc
-                    # Token expired -> refresh once and retry
+                    # Token expired -> refresh once and retry (pre-execution auth rejection)
                     if ("HTTP 401" in msg or "EGW00123" in msg) and attempt == 0:
                         self.log.warning("KIS token expired, refreshing and retrying")
                         token = self.ensure_token(force_refresh=True)
                         continue
-                    # TPS / ledger rate limit -> exponential backoff retry (EGW00201 / EGW00215 / HTTP 429)
+                    # TPS / ledger rate limit -> exponential backoff retry (pre-execution rejection)
                     if "EGW00201" in msg or "EGW00215" in msg or "HTTP 429" in msg:
                         if "EGW00215" in msg:
-                            # EGW00215 is KIS's strict 1 req/s ledger ceiling; wait > 1s
                             wait = 1.25 * (attempt + 1)
                         else:
                             wait = (0.5 * (2**attempt)) if not self._is_mock else (1.2 * (attempt + 1))
@@ -339,9 +365,14 @@ class KISBroker(Broker):
         except urllib.error.HTTPError as exc:  # pragma: no cover - network
             detail = exc.read().decode("utf-8", "replace") if exc.fp else ""
             raise KISAPIError(f"{method} {url} -> HTTP {exc.code}: {detail}".strip()) from None
-        except urllib.error.URLError as exc:  # pragma: no cover - network
-            raise KISAPIError(f"{method} {url} -> {exc.reason}") from None
-        return json.loads(raw) if raw else {}
+        except (urllib.error.URLError, TimeoutError, http.client.HTTPException, OSError) as exc:  # pragma: no cover - network
+            raise KISAPIError(f"{method} {url} -> {exc}") from None
+        if not raw:
+            return {}
+        try:
+            return json.loads(raw)
+        except Exception as exc:
+            raise KISAPIError(f"{method} {url} -> invalid JSON: {raw[:200]}") from exc
 
     # -- Real-time quote helper (FHKST01010100) --------------------------
     def get_quote(self, symbol: str, market_code: str = "auto") -> Dict[str, Any]:
@@ -663,13 +694,18 @@ class KISBroker(Broker):
                 "CTX_AREA_FK100": "",
                 "CTX_AREA_NK100": "",
             }
-            self._last_balance_fetch_ts = time.monotonic()
             res = self._api_call(
                 "GET",
                 "/uapi/domestic-stock/v1/trading/inquire-balance",
                 tr_id=self._tr("TTTC8434R", "VTTC8434R"),
                 params=params,
             )
+            self._last_balance_fetch_ts = time.monotonic()
+            if not isinstance(res, dict) or (res.get("rt_cd") is not None and str(res.get("rt_cd")) != "0"):
+                raise KISAPIError(
+                    f"KIS inquire-balance error ({res.get('msg_cd') if isinstance(res, dict) else ''}): "
+                    f"{res.get('msg1') if isinstance(res, dict) else res!r}"
+                )
             with self._lock:
                 self._balance_cache = res
                 self._balance_cache_ts = time.monotonic()
@@ -840,6 +876,7 @@ class KISBroker(Broker):
             "/uapi/domestic-stock/v1/trading/order-cash",
             tr_id=tr_id,
             body=body,
+            idempotent=False,
         )
         self.invalidate_balance_cache()
         rt_cd = str(data.get("rt_cd", ""))
@@ -849,6 +886,9 @@ class KISBroker(Broker):
         if order.order_id and orgno:
             with self._lock:
                 self._order_orgno[order.order_id] = orgno
+                if len(self._order_orgno) > 500:
+                    for old_k in list(self._order_orgno.keys())[:-250]:
+                        self._order_orgno.pop(old_k, None)
 
         if rt_cd == "0":
             order.status = OrderStatus.PENDING
@@ -986,6 +1026,7 @@ class KISBroker(Broker):
             "/uapi/domestic-stock/v1/trading/order-rvsecncl",
             tr_id=self._tr("TTTC0013U", "VTTC0013U"),
             body=body,
+            idempotent=False,
         )
         self.invalidate_balance_cache()
         return None

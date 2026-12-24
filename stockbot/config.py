@@ -159,6 +159,7 @@ class Config:
     sector_max_rank: int = 0  # max rank inside a leading sector (e.g. 8 excludes #9+ laggards; <=0 disables)
     sector_max_20d_return_pct: float = 0.0  # exclude overheated sectors whose 20d avg cumulative return >= this % (e.g. 60.0; <=0 disables)
     sector_min_change_pct: float = 1.5  # minimum sector average return % to qualify as leading
+    sector_min_leader_change_pct: float = 0.0  # minimum sector leader return % required (e.g. 10.0; <=0 disables)
     sector_min_rise_ratio: float = 0.55  # minimum fraction of rising stocks in sector (0.55 = 55%)
     sector_bonus: float = 0.25  # score bonus for stocks inside a leading sector (plus follower bonus when leader is strong)
     early_breakout_mode: bool = False  # if True, prefer early breakouts (+2.5%~+8.5% w/ volume) over overheated top movers
@@ -180,7 +181,7 @@ class Config:
     ai_advisor_enabled: bool = False  # if True, consult AIAdvisor on 1m bars for entry/pullback/exit decisions
     ai_intervention_mode: str = "full"  # entry_only (lightweight: entry gate only) | entry_and_sl | full
     ai_advisor_backend: str = "agy"  # agy | openai | anthropic | ollama
-    ai_advisor_model: str = "Gemini 4 Carbon (Low)"
+    ai_advisor_model: str = "Gemini Carbon (Low)"
     ai_advisor_timeout_seconds: int = 25
     ai_min_confidence: float = 0.60
     ai_eval_cooldown_seconds: int = 45
@@ -369,6 +370,9 @@ class Config:
                 0.0, _env_float("SECTOR_MAX_20D_RETURN_PCT", 0.0)
             ),
             sector_min_change_pct=max(0.0, _env_float("SECTOR_MIN_CHANGE_PCT", 1.5)),
+            sector_min_leader_change_pct=max(
+                0.0, _env_float("SECTOR_MIN_LEADER_CHANGE_PCT", 0.0)
+            ),
             sector_min_rise_ratio=max(0.0, min(1.0, _env_float("SECTOR_MIN_RISE_RATIO", 0.55))),
             sector_bonus=max(0.0, min(0.6, _env_float("SECTOR_BONUS", 0.25))),
             early_breakout_mode=_env_bool("EARLY_BREAKOUT_MODE", False),
@@ -395,8 +399,8 @@ class Config:
             ),
             ai_advisor_backend=os.getenv("AI_ADVISOR_BACKEND", "agy").strip().lower() or "agy",
             ai_advisor_model=(
-                os.getenv("AI_ADVISOR_MODEL", "Gemini 4 Carbon (Low)").strip()
-                or "Gemini 4 Carbon (Low)"
+                os.getenv("AI_ADVISOR_MODEL", "Gemini Carbon (Low)").strip()
+                or "Gemini Carbon (Low)"
             ),
             ai_advisor_timeout_seconds=max(5, _env_int("AI_ADVISOR_TIMEOUT_SECONDS", 25)),
             ai_min_confidence=max(0.0, min(1.0, _env_float("AI_MIN_CONFIDENCE", 0.60))),

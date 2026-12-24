@@ -103,12 +103,20 @@ class DashboardHandler(SimpleHTTPRequestHandler):
     def log_message(self, fmt: str, *args: object) -> None:  # pragma: no cover
         _log.debug("HTTP %s", fmt % args)
 
+    def _cors_origin(self) -> Optional[str]:
+        origin = str(self.headers.get("Origin") or "").strip()
+        if origin.startswith(("http://127.0.0.1", "http://localhost", "https://127.0.0.1", "https://localhost")):
+            return origin
+        return None
+
     def _send_json(self, payload: object, status: int = 200) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Access-Control-Allow-Origin", "*")
+        cors = self._cors_origin()
+        if cors:
+            self.send_header("Access-Control-Allow-Origin", cors)
         self.end_headers()
         self.wfile.write(body)
 
@@ -123,15 +131,34 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             length = 0
         if length <= 0:
             return {}
+        if length > 1024 * 1024:
+            raise ValueError("Payload too large (max 1MB)")
         raw = self.rfile.read(length).decode("utf-8", errors="replace")
         if not raw.strip():
             return {}
         parsed = json.loads(raw)
         return parsed if isinstance(parsed, dict) else {}
 
+    @staticmethod
+    def _parse_bool(val: Any, default: bool = False) -> bool:
+        if val is None:
+            return default
+        if isinstance(val, bool):
+            return val
+        if isinstance(val, (int, float)):
+            return bool(val)
+        s = str(val).strip().lower()
+        if s in ("1", "true", "yes", "on"):
+            return True
+        if s in ("0", "false", "no", "off", ""):
+            return False
+        return default
+
     def do_OPTIONS(self) -> None:
         self.send_response(204)
-        self.send_header("Access-Control-Allow-Origin", "*")
+        cors = self._cors_origin()
+        if cors:
+            self.send_header("Access-Control-Allow-Origin", cors)
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type")
         self.send_header("Content-Length", "0")
@@ -192,6 +219,9 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                         "sector_strict_only": bool(getattr(cfg, "sector_strict_only", False)),
                         "sector_top_k": int(getattr(cfg, "sector_top_k", 5)),
                         "sector_min_change_pct": float(getattr(cfg, "sector_min_change_pct", 1.5)),
+                        "sector_min_leader_change_pct": float(
+                            getattr(cfg, "sector_min_leader_change_pct", 0.0) or 0.0
+                        ),
                         "sector_min_rise_ratio": round(float(getattr(cfg, "sector_min_rise_ratio", 0.55)) * 100, 1),
                         "early_breakout_mode": bool(getattr(cfg, "early_breakout_mode", False)),
                         "early_breakout_min_pct": float(getattr(cfg, "early_breakout_min_pct", 2.5)),
@@ -208,7 +238,7 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                         "time_stop_minutes": int(getattr(cfg, "time_stop_minutes", 0) or 0),
                         "ai_advisor_enabled": bool(getattr(cfg, "ai_advisor_enabled", False)),
                         "ai_advisor_backend": getattr(cfg, "ai_advisor_backend", "agy"),
-                        "ai_advisor_model": getattr(cfg, "ai_advisor_model", "Gemini 4 Carbon (Low)"),
+                        "ai_advisor_model": getattr(cfg, "ai_advisor_model", "Gemini Carbon (Low)"),
                         "ai_entry_max_slippage_pct": float(
                             getattr(cfg, "ai_entry_max_slippage_pct", 0.0) or 0.0
                         ),
@@ -387,7 +417,7 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             return
 
         if action == "evening_prep":
-            summary = dt.run_evening_prep(notify=bool(body.get("notify", True)))
+            summary = dt.run_evening_prep(notify=self._parse_bool(body.get("notify"), True))
             self._send_json({"ok": True, "summary": summary, "status": dt.status_dict()})
             return
 
@@ -417,7 +447,7 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                 self._send_error_json("'symbol' is required", 400)
                 return
             qty = body.get("quantity")
-            allow_lt = bool(body.get("allow_long_term", False))
+            allow_lt = self._parse_bool(body.get("allow_long_term"), False)
             rec = dt.sell_symbol(
                 symbol=symbol,
                 quantity=int(qty) if qty is not None else None,
@@ -430,7 +460,7 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             return
 
         if action == "send_summary":
-            notify = bool(body.get("notify", True))
+            notify = self._parse_bool(body.get("notify"), True)
             summary = dt.send_daily_summary(notify=notify)
             self._send_json(
                 {
@@ -442,7 +472,7 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             return
 
         if action == "monitor_now":
-            include_all = bool(body.get("include_all", False))
+            include_all = self._parse_bool(body.get("include_all"), False)
             records = dt.monitor_positions(include_all=include_all)
             self._send_json(
                 {
@@ -456,7 +486,7 @@ class DashboardHandler(SimpleHTTPRequestHandler):
         if action == "liquidate_all":
             include_all = body.get("include_all")
             records = dt.liquidate_day_positions(
-                include_all=bool(include_all) if include_all is not None else None
+                include_all=self._parse_bool(include_all, False) if include_all is not None else None
             )
             self._send_json(
                 {
@@ -472,7 +502,7 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             if not symbol:
                 self._send_error_json("'symbol' is required", 400)
                 return
-            enabled = bool(body.get("enabled", True))
+            enabled = self._parse_bool(body.get("enabled"), True)
             res = dt.set_no_stoploss(symbol, enabled=enabled)
             self._send_json(
                 {

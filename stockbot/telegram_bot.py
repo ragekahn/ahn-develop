@@ -279,7 +279,11 @@ class TelegramCommandBot:
                     text = str(msg.get("text") or "").strip()
                     if not chat_id or not text:
                         continue
-                    reply = self.handle_command(chat_id, text)
+                    try:
+                        reply = self.handle_command(chat_id, text)
+                    except Exception as cmd_exc:
+                        _log.warning("Telegram command error (%s): %s", text[:40], cmd_exc)
+                        reply = f"⚠️ 명령 처리 중 오류: {str(cmd_exc)[:150]}"
                     if reply:
                         self._notifier.send(reply, chat_id=chat_id)
             except Exception as exc:
@@ -288,7 +292,7 @@ class TelegramCommandBot:
 
     def handle_command(self, chat_id: str, text: str) -> str:
         """Process a single incoming Telegram message and return the reply text."""
-        if self.allowed_chat_ids and str(chat_id).strip() not in self.allowed_chat_ids:
+        if not self.allowed_chat_ids or str(chat_id).strip() not in self.allowed_chat_ids:
             return "⛔ 허용되지 않은 사용자입니다. (.env TELEGRAM_ALLOWED_CHAT_IDS 확인)"
 
         parts = text.strip().split()

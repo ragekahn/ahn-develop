@@ -623,3 +623,230 @@ def test_sector_cascade_buys_nothing_when_all_sectors_unsuitable():
     assert "주도 섹터 순차 탐색 완료 (자동차부품→자율주행차)" in trader._last_event
     assert "매수 보류(관망)" in trader._last_event
 
+
+def test_sector_min_leader_change_excludes_weak_sectors_and_warns_ai(tmp_path, monkeypatch):
+    clock = [datetime(2026, 12, 16, 9, 40, 0, tzinfo=KST)]
+
+    def _mock_http(url: str) -> Any:
+        if "/stocks/industry?" in url:
+            return {
+                "groups": [
+                    {
+                        "no": 300,
+                        "name": "항공사",
+                        "totalCount": 9,
+                        "changeRate": "2.60",
+                        "riseCount": 6,
+                        "fallCount": 3,
+                        "steadyCount": 0,
+                    },
+                    {
+                        "no": 270,
+                        "name": "강관업체",
+                        "totalCount": 11,
+                        "changeRate": "5.36",
+                        "riseCount": 10,
+                        "fallCount": 1,
+                        "steadyCount": 0,
+                    },
+                ]
+            }
+        if "/stocks/theme?" in url:
+            return {"groups": []}
+        if "/stocks/industry/300?" in url:
+            return {
+                "stocks": [
+                    {
+                        "itemCode": "089590",
+                        "stockName": "제주항공",
+                        "closePriceRaw": "11400",
+                        "fluctuationsRatio": "8.58",
+                        "accumulatedTradingVolumeRaw": "2000000",
+                        "accumulatedTradingValueRaw": "22000000000",
+                        "compareToPreviousPrice": {"code": "2"},
+                        "tradeStopType": {"code": "1"},
+                        "stockExchangeType": {"name": "KOSPI"},
+                    },
+                    {
+                        "itemCode": "272450",
+                        "stockName": "진에어",
+                        "closePriceRaw": "9530",
+                        "fluctuationsRatio": "4.73",
+                        "accumulatedTradingVolumeRaw": "323888",
+                        "accumulatedTradingValueRaw": "3070000000",
+                        "compareToPreviousPrice": {"code": "2"},
+                        "tradeStopType": {"code": "1"},
+                        "stockExchangeType": {"name": "KOSPI"},
+                    },
+                ]
+            }
+        if "/stocks/industry/270?" in url:
+            return {
+                "stocks": [
+                    {
+                        "itemCode": "008970",
+                        "stockName": "KBI동양철관",
+                        "closePriceRaw": "1500",
+                        "fluctuationsRatio": "16.50",
+                        "accumulatedTradingVolumeRaw": "5000000",
+                        "accumulatedTradingValueRaw": "7500000000",
+                        "compareToPreviousPrice": {"code": "2"},
+                        "tradeStopType": {"code": "1"},
+                        "stockExchangeType": {"name": "KOSPI"},
+                    },
+                    {
+                        "itemCode": "008971",
+                        "stockName": "후속강관주",
+                        "closePriceRaw": "10000",
+                        "fluctuationsRatio": "4.20",
+                        "accumulatedTradingVolumeRaw": "600000",
+                        "accumulatedTradingValueRaw": "6000000000",
+                        "compareToPreviousPrice": {"code": "2"},
+                        "tradeStopType": {"code": "1"},
+                        "stockExchangeType": {"name": "KOSPI"},
+                    },
+                ]
+            }
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    scanner = SectorLeaderScanner(
+        top_k=1,
+        min_change_pct=2.5,
+        min_leader_change_pct=10.0,
+        min_rise_ratio=0.55,
+        http_get_json=_mock_http,
+        now_fn=lambda: clock[0],
+    )
+    sectors, stocks = scanner.scan(label="intraday")
+    # Weak-leader sector '항공사' (leader +8.58% < 10%) excluded; strong-leader '강관업체' (+16.5%) backfilled & re-indexed to #1
+    assert [g.name for g in sectors] == ["강관업체"]
+    assert sectors[0].order == 1
+    syms = {s.symbol for s in stocks}
+    assert "272450" not in syms
+    assert "008971" in syms
+    assert next(s for s in stocks if s.symbol == "008971").technical["sector_order"] == 1
+
+    # AIAdvisor.evaluate_entry warns when sector/leader strength is weak
+    captured: List[str] = []
+    advisor = AIAdvisor(
+        enabled=True,
+        prompt_runner=lambda _s, p: (
+            captured.append(p)
+            or json.dumps({"action": "SKIP", "confidence": 0.9, "reason": "약한 섹터"})
+        ),
+    )
+    bars = _minute_bars("272450", [(9_450, 9_560, 9_430, 9_530, 30_000)] * 3)
+    advisor.evaluate_entry(
+        symbol="272450",
+        name="진에어",
+        current_price=9_530.0,
+        change_pct=4.73,
+        volume=323_888,
+        bars=bars,
+        daily_meta={
+            "sector_order": 2,
+            "sector_name": "항공사",
+            "sector_change_pct": 1.54,
+            "sector_rise_ratio": 66.7,
+            "sector_leader_name": "제주항공",
+            "sector_leader_change_pct": 8.58,
+            "sector_rank": 2,
+        },
+    )
+    assert "섹터/대장주 강도 약함" in captured[0]
+
+    # Config.from_env parses updated sector & liquidity thresholds
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "\n".join(
+            [
+                "MIN_TRADING_VALUE=5000000000",
+                "SECTOR_MIN_CHANGE_PCT=2.5",
+                "SECTOR_MIN_LEADER_CHANGE_PCT=10.0",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    for k in ("MIN_TRADING_VALUE", "SECTOR_MIN_CHANGE_PCT", "SECTOR_MIN_LEADER_CHANGE_PCT"):
+        monkeypatch.delenv(k, raising=False)
+    loaded = Config.from_env(str(env_file))
+    assert loaded.min_trading_value == 5_000_000_000.0
+    assert loaded.sector_min_change_pct == 2.5
+    assert loaded.sector_min_leader_change_pct == 10.0
+
+
+def test_sector_leader_recorded_before_max_price_filter():
+    """High-priced sector leader (> MAX_PRICE) must still be recorded as leader
+    so the sector passes min_leader_change_pct and affordable #2/#3 members remain eligible."""
+    def fake_http(url: str):
+        if "/industry?" in url:
+            return {
+                "groups": [
+                    {
+                        "no": "101",
+                        "name": "반도체",
+                        "totalCount": 10,
+                        "changeRate": "3.5",
+                        "riseCount": 8,
+                        "fallCount": 2,
+                        "steadyCount": 0,
+                    }
+                ]
+            }
+        if "/theme?" in url:
+            return {"groups": []}
+        return {
+            "stocks": [
+                {
+                    "itemCode": "000660",
+                    "stockName": "SK하이닉스",
+                    "closePriceRaw": "200000",
+                    "fluctuationsRatio": "18.5",
+                    "accumulatedTradingVolumeRaw": "5000000",
+                    "accumulatedTradingValueRaw": "900000000000",
+                },
+                {
+                    "itemCode": "123456",
+                    "stockName": "소부장후발주",
+                    "closePriceRaw": "15000",
+                    "fluctuationsRatio": "5.2",
+                    "accumulatedTradingVolumeRaw": "300000",
+                    "accumulatedTradingValueRaw": "4500000000",
+                },
+            ]
+        }
+
+    scanner = SectorLeaderScanner(
+        top_k=5,
+        min_change_pct=2.0,
+        min_leader_change_pct=10.0,
+        max_price=50_000.0,
+        http_get_json=fake_http,
+    )
+    sectors, stocks = scanner.scan(force_refresh=True)
+    assert len(sectors) == 1
+    assert sectors[0].leader_symbol == "000660"
+    assert sectors[0].leader_change_pct == 18.5
+    # 000660 excluded by max_price, but affordable 123456 is kept with leader metadata!
+    assert [s.symbol for s in stocks] == ["123456"]
+    assert stocks[0].technical["sector_leader_change_pct"] == 18.5
+
+
+def test_telegram_fail_closed_and_dashboard_parse_bool():
+    from stockbot.dashboard.server import DashboardHandler
+    from stockbot.telegram_bot import TelegramCommandBot
+
+    assert DashboardHandler._parse_bool("false", default=True) is False
+    assert DashboardHandler._parse_bool("0", default=True) is False
+    assert DashboardHandler._parse_bool("true", default=False) is True
+    assert DashboardHandler._parse_bool(False, default=True) is False
+
+    bot = TelegramCommandBot(
+        daytrader=None,  # type: ignore[arg-type]
+        bot_token="fake-token",
+        allowed_chat_ids=[],
+    )
+    assert "허용되지 않은" in bot.handle_command("12345", "/status")
+
+
+

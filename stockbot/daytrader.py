@@ -116,7 +116,7 @@ class DayTrader:
         self.ai_advisor = ai_advisor or AIAdvisor(
             enabled=bool(getattr(config, "ai_advisor_enabled", False)),
             backend=str(getattr(config, "ai_advisor_backend", "agy") or "agy"),
-            model=str(getattr(config, "ai_advisor_model", "Gemini 4 Carbon (Low)") or "Gemini 4 Carbon (Low)"),
+            model=str(getattr(config, "ai_advisor_model", "Gemini Carbon (Low)") or "Gemini Carbon (Low)"),
             timeout_seconds=int(getattr(config, "ai_advisor_timeout_seconds", 25) or 25),
             min_confidence=float(getattr(config, "ai_min_confidence", 0.60) or 0.60),
             agy_bin=str(getattr(config, "ai_advisor_agy_bin", "") or ""),
@@ -193,6 +193,9 @@ class DayTrader:
             self.sector_scanner = SectorLeaderScanner(
                 top_k=int(getattr(config, "sector_top_k", 5) or 5),
                 min_change_pct=float(getattr(config, "sector_min_change_pct", 1.5)),
+                min_leader_change_pct=float(
+                    getattr(config, "sector_min_leader_change_pct", 0.0) or 0.0
+                ),
                 min_rise_ratio=float(getattr(config, "sector_min_rise_ratio", 0.55)),
                 exclude_etf_spac=config.exclude_etf_spac,
                 min_price=config.min_price,
@@ -367,11 +370,9 @@ class DayTrader:
                 "daily_loss_halted": day in self._daily_loss_halted_dates,
                 "scan_notified": day in self._scan_notified_dates,
             }
-            parent = os.path.dirname(path)
-            if parent:
-                os.makedirs(parent, exist_ok=True)
-            with open(path, "w", encoding="utf-8") as f:
-                json.dump(payload, f, ensure_ascii=False, indent=2)
+            from .state_utils import atomic_write_json
+
+            atomic_write_json(path, payload)
         except Exception as exc:
             _log.debug("Could not persist daystate to %s: %s", path, exc)
 
@@ -1461,7 +1462,7 @@ class DayTrader:
                 else 0.0
             )
 
-            if filled.status in (OrderStatus.FILLED, OrderStatus.PENDING) and order.quantity >= pos.quantity:
+            if filled.status == OrderStatus.FILLED and order.quantity >= pos.quantity:
                 self.day_symbols.pop(sym, None)
                 self._morning_symbols.discard(sym)
                 self._split_addon_plans.pop(sym, None)
@@ -1471,6 +1472,20 @@ class DayTrader:
                 self._carryover_plans.pop(sym, None)
                 self._position_peak_prices.pop(sym, None)
                 self._position_entry_times.pop(sym, None)
+            elif filled.status == OrderStatus.PENDING and order.quantity >= pos.quantity:
+                # For PENDING limit sells, only drop from day_symbols if broker confirms 0 shares remain;
+                # otherwise keep in day_symbols so unfilled sells are NOT misclassified as long_term_symbols!
+                rem_pos = self._safe_positions().get(sym)
+                if rem_pos is None or rem_pos.quantity <= 0:
+                    self.day_symbols.pop(sym, None)
+                    self._morning_symbols.discard(sym)
+                    self._split_addon_plans.pop(sym, None)
+                    self._clear_symbol_exit_state(sym)
+                    self._no_stoploss_symbols.discard(sym)
+                    self._carryover_active_symbols.discard(sym)
+                    self._carryover_plans.pop(sym, None)
+                    self._position_peak_prices.pop(sym, None)
+                    self._position_entry_times.pop(sym, None)
 
             if filled.status in (OrderStatus.FILLED, OrderStatus.PENDING) and not allow_long_term:
                 day = self.today_str()
@@ -2599,9 +2614,15 @@ class DayTrader:
                     )
                 )
             self._morning_symbols.clear()
-            self._morning_closed_dates.add(day)
+            any_rejected = any(r.status == OrderStatus.REJECTED for r in records)
+            if not any_rejected:
+                self._morning_closed_dates.add(day)
             if records:
-                self._last_event = f"오전 거래 종료 청산 완료 ({len(records)}건)"
+                self._last_event = (
+                    f"오전 거래 종료 청산 일부 거절 (재시도 예정, {len(records)}건)"
+                    if any_rejected
+                    else f"오전 거래 종료 청산 완료 ({len(records)}건)"
+                )
                 if self.notifier and self.notifier.enabled:
                     self.notifier.notify_trades(f"{label} 오전 거래 종료 청산", records)
             else:
@@ -3188,10 +3209,16 @@ class DayTrader:
                         force_market=True,
                     )
                 )
-            self._liquidated_dates.add(self.today_str())
+            any_rejected = any(r.status == OrderStatus.REJECTED for r in records)
+            if not any_rejected:
+                self._liquidated_dates.add(self.today_str())
             if records:
                 suffix = f" · NXT 연장 {len(deferred_nxt)}건" if deferred_nxt else ""
-                self._last_event = f"정규장 청산 완료 ({len(records)}건{suffix})"
+                self._last_event = (
+                    f"정규장 청산 일부 거절 — 재시도 예정 ({len(records)}건{suffix})"
+                    if any_rejected
+                    else f"정규장 청산 완료 ({len(records)}건{suffix})"
+                )
                 if self.notifier and self.notifier.enabled:
                     self.notifier.notify_trades(
                         f"{self.config.liquidation_time} 정규장 청산", records
@@ -3232,9 +3259,15 @@ class DayTrader:
                         exchange_id="NXT",
                     )
                 )
-            self._nxt_liquidated_dates.add(self.today_str())
+            any_rejected = any(r.status == OrderStatus.REJECTED for r in records)
+            if not any_rejected:
+                self._nxt_liquidated_dates.add(self.today_str())
             if records:
-                self._last_event = f"NXT 애프터마켓 청산 완료 ({len(records)}건)"
+                self._last_event = (
+                    f"NXT 애프터마켓 청산 일부 거절 — 재시도 예정 ({len(records)}건)"
+                    if any_rejected
+                    else f"NXT 애프터마켓 청산 완료 ({len(records)}건)"
+                )
                 if self.notifier and self.notifier.enabled:
                     self.notifier.notify_trades(
                         f"{nxt_lbl} NXT 애프터마켓 전량 청산", records
@@ -3681,13 +3714,14 @@ class DayTrader:
 
     def stop_scheduler(self) -> bool:
         """Stop the background KST day-trading loop."""
+        # Signal stop OUTSIDE self._lock so a long-running tick() sees it immediately
+        self._stop_event.set()
         with self._lock:
             if not self.is_scheduler_running:
                 return False
-            self._stop_event.set()
             thread = self._scheduler_thread
         if thread is not None:
-            thread.join(timeout=3.0)
+            thread.join(timeout=5.0)
         with self._lock:
             self._scheduler_thread = None
             self._last_event = "자동 당일매매 스케줄러 중지됨"
@@ -3807,6 +3841,9 @@ class DayTrader:
                         getattr(self.config, "sector_max_20d_return_pct", 0.0) or 0.0
                     ),
                     "sector_min_change_pct": float(getattr(self.config, "sector_min_change_pct", 1.5)),
+                    "sector_min_leader_change_pct": float(
+                        getattr(self.config, "sector_min_leader_change_pct", 0.0) or 0.0
+                    ),
                     "sector_min_rise_ratio": round(
                         float(getattr(self.config, "sector_min_rise_ratio", 0.55)) * 100, 1
                     ),
