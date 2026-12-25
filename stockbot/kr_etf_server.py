@@ -188,6 +188,23 @@ def main() -> None:
 
     runtime = KREtfRuntime(trader=trader, poll_seconds=poll)
     runtime.start()
+
+    # Start quarterly sector-review Telegram notifier & approval watcher (2027Q1+)
+    from .quarterly_sector_review import QuarterlyReviewManager, QuarterlyReviewTelegramWatcher
+
+    tg_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    raw_allowed = os.getenv("TELEGRAM_ALLOWED_CHAT_IDS", "").strip() or os.getenv("TELEGRAM_CHAT_ID", "").strip()
+    allowed_ids = [c.strip() for c in raw_allowed.split(",") if c.strip()]
+    q_manager = QuarterlyReviewManager(
+        min_quarter=os.getenv("QUARTERLY_REVIEW_MIN_QUARTER", "2027Q1").strip(),
+    )
+    q_watcher = QuarterlyReviewTelegramWatcher(
+        manager=q_manager,
+        bot_token=tg_token,
+        allowed_chat_ids=allowed_ids,
+    )
+    q_watcher.start()
+
     server = create_server(runtime, host=host, port=port)
 
     def _handle_sigterm(signum: int, frame: Any) -> None:
@@ -201,6 +218,7 @@ def main() -> None:
     except KeyboardInterrupt:
         pass
     finally:
+        q_watcher.stop()
         runtime.stop()
         server.server_close()
 

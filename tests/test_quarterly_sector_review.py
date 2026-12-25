@@ -63,3 +63,77 @@ def test_kr_etf_config_reads_custom_universe_from_env(monkeypatch):
     assert list(cfg.universe.keys()) == ["449450", "434730", "396500"]
     assert cfg.universe["434730"] == "HANARO 원자력"
     assert cfg.universe["396500"] == "TIGER 반도체TOP10"
+
+
+def test_quarterly_manager_telegram_approval_flow_and_min_quarter(tmp_path):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    from stockbot.quarterly_sector_review import QuarterlyReviewManager
+
+    KST = ZoneInfo("Asia/Seoul")
+    us_env = tmp_path / ".env.us"
+    kr_env = tmp_path / ".env"
+    us_env.write_text("US_KIS_APP_KEY=SECRET_STAY\nUS_ROTATION_UNIVERSE=QQQM,SOXX,GLDM,XLE\n", encoding="utf-8")
+    kr_env.write_text("KIS_APP_KEY=KR_SECRET\n", encoding="utf-8")
+
+    restarted = []
+    cur_now = [datetime(2026, 12, 26, 10, 0, tzinfo=KST)]  # 2026Q4 -> before min_quarter 2027Q1
+
+    us_series = {
+        "QQQM": _trend_series(100, 125),
+        "SOXX": _trend_series(120, 80),   # weak -> OUT
+        "GLDM": _trend_series(100, 115),
+        "XLE": _trend_series(100, 110),
+        "IGV": _trend_series(100, 140),   # strong reserve -> IN
+    }
+    kr_series = {
+        "449450": _trend_series(100, 120),
+        "466920": _trend_series(100, 115),
+        "396500": _trend_series(120, 75),  # weak -> OUT
+        "487240": _trend_series(100, 110),
+        "305720": _trend_series(100, 108),
+        "244580": _trend_series(100, 107),
+        "138540": _trend_series(100, 106),
+        "091170": _trend_series(100, 105),
+        "140710": _trend_series(100, 135),  # strong reserve -> IN
+    }
+
+    mgr = QuarterlyReviewManager(
+        state_path=str(tmp_path / "qstate.json"),
+        us_env_path=str(us_env),
+        kr_env_path=str(kr_env),
+        min_quarter="2027Q1",
+        now_fn=lambda: cur_now[0],
+        us_closes_fn=lambda s: us_series.get(s, _trend_series(100, 95)),
+        kr_closes_fn=lambda s: kr_series.get(s, _trend_series(100, 95)),
+        restart_fn=lambda lbl: (restarted.append(lbl) or True, f"{lbl} ok"),
+    )
+
+    # 1) 2026Q4 skipped automatically
+    assert mgr.run_review(force=False) is None
+
+    # 2) 2027Q1 quarter-end (Mar 26, 2027) triggers Telegram proposal once
+    cur_now[0] = datetime(2027, 3, 26, 10, 0, tzinfo=KST)
+    msg = mgr.run_review(force=False)
+    assert msg is not None
+    assert "2027Q1" in msg
+    assert "OUT SOXX" in msg and "IN IGV" in msg
+    assert "OUT 396500" in msg and "IN 140710" in msg
+    assert "/qreview approve all" in msg
+    # Does NOT modify env before user approval!
+    assert "SOXX" in us_env.read_text(encoding="utf-8")
+    assert restarted == []
+    # Second scheduled check in same quarter does not spam
+    assert mgr.run_review(force=False) is None
+
+    # 3) User approves via Telegram command -> updates env preserving secrets & restarts both services
+    reply = mgr.handle_command("/qreview approve all")
+    assert reply is not None and "승인·반영 완료" in reply
+    us_txt = us_env.read_text(encoding="utf-8")
+    kr_txt = kr_env.read_text(encoding="utf-8")
+    assert "US_KIS_APP_KEY=SECRET_STAY" in us_txt
+    assert "US_ROTATION_UNIVERSE=QQQM,GLDM,XLE,IGV" in us_txt
+    assert "KIS_APP_KEY=KR_SECRET" in kr_txt
+    assert "140710:KODEX 운송" in kr_txt
+    assert restarted == ["com.stockbot.ussoxl", "com.stockbot.kretf"]
+
