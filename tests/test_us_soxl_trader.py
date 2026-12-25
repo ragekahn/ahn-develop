@@ -592,3 +592,75 @@ def test_us_live_daytime_skips_stale_yahoo_fallback_entry(tmp_path):
     trader = USSoxlSoxsTrader(broker=YahooFallbackBroker(), config=cfg, daily_closes_fn=lambda _: soxx, now_fn=lambda: cur_now[0])
     res = trader.tick()
     assert res["action"] == "stale_quote_skip"
+
+
+def test_us_1x_r8_start_date_regular_only_rotation_and_safe_fallback(tmp_path):
+    # 70-day series: SOXX steady strong uptrend, CIBR overheated (+45% in 21d), GLDM downtrend
+    soxx_hist = [100.0 + i * 0.4 for i in range(70)]  # smooth +28% over 70d, low vol -> high score
+    cibr_hist = [100.0] * 48 + [100.0 + i * 2.2 for i in range(22)]  # +46% in 21d -> overheated (>=35%)
+    gldm_hist = [100.0 - i * 0.2 for i in range(70)]  # below 50MA -> ineligible
+    daily_map = {"SOXX": soxx_hist, "CIBR": cibr_hist, "GLDM": gldm_hist}
+    prices = {"SOXX": soxx_hist[-1], "CIBR": cibr_hist[-1], "GLDM": gldm_hist[-1], "SGOV": 100.0}
+
+    # Start before Monday 2026-12-28 (Friday 2026-12-25) -> waits for start_date
+    cur_now = [datetime(2026, 12, 25, 11, 0, tzinfo=ET)]
+    broker = USPaperBroker(
+        initial_cash_usd=1000.0,
+        fee_rate=0.0,
+        state_path=str(tmp_path / "r8_paper.json"),
+        quote_fn=lambda s: USQuote(symbol=s, price=prices[s], bid=prices[s] - 0.01, ask=prices[s] + 0.01, session=detect_us_session(cur_now[0]), source="kis_us:NAS"),
+        now_fn=lambda: cur_now[0],
+    )
+    cfg = USSoxlConfig(
+        strategy_mode="us_1x_r8",
+        rotation_universe=["SOXX", "CIBR", "GLDM"],
+        safe_symbol="SGOV",
+        rotation_ma_days=50,
+        rotation_rebalance_days=3,
+        rotation_overheat_21d_pct=35.0,
+        start_date="2026-12-28",
+        state_path=str(tmp_path / "r8_state.json"),
+        dry_run=True,
+        regime_refresh_seconds=0,
+    )
+    trader = USSoxlSoxsTrader(
+        broker=broker,
+        config=cfg,
+        daily_closes_fn=lambda s: list(daily_map[s]),
+        now_fn=lambda: cur_now[0],
+    )
+
+    # 1) Before start_date -> waiting_start_date
+    assert trader.tick()["action"] == "waiting_start_date"
+
+    # 2) Monday pre-market (08:00 ET) -> closed (regular session only)
+    cur_now[0] = datetime(2026, 12, 28, 8, 0, tzinfo=ET)
+    assert trader.tick()["action"] == "closed"
+
+    # 3) Monday regular session (10:00 ET) -> skips overheated CIBR & downtrend GLDM, buys SOXX!
+    cur_now[0] = datetime(2026, 12, 28, 10, 0, tzinfo=ET)
+    r_buy = trader.tick()
+    assert r_buy["action"] == "buy"
+    assert r_buy["symbol"] == "SOXX"
+    assert trader.active_symbol == "SOXX"
+
+    # 4) SOXX breaks below 50MA -> immediate exit, then next tick enters SGOV (no eligible offensive ETF)
+    prices["SOXX"] = 90.0
+    r_exit = trader.tick()
+    assert r_exit["action"] == "sell"
+    assert r_exit["symbol"] == "SOXX"
+
+    r_safe = trader.tick()
+    assert r_safe["action"] == "buy"
+    assert r_safe["symbol"] == "SGOV"
+
+    # 5) GLDM turns into strong uptrend -> exits SGOV and enters GLDM
+    daily_map["GLDM"] = [100.0 + i * 0.35 for i in range(70)]
+    prices["GLDM"] = daily_map["GLDM"][-1]
+    r_risk_on = trader.tick()
+    assert r_risk_on["action"] == "sell"
+    assert r_risk_on["symbol"] == "SGOV"
+
+    r_new = trader.tick()
+    assert r_new["action"] == "buy"
+    assert r_new["symbol"] == "GLDM"

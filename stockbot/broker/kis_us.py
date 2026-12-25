@@ -47,6 +47,7 @@ _USER_AGENT = "Mozilla/5.0 (compatible; stockbot-us/1.0)"
 
 # Per-symbol KIS exchange codes: (order_excd, regular_quote_excd, daytime_quote_excd)
 SYMBOL_EXCHANGE_MAP: Dict[str, tuple[str, str, str]] = {
+    # NASDAQ (NASD / NAS / BAQ)
     "QQQM": ("NASD", "NAS", "BAQ"),
     "QQQ": ("NASD", "NAS", "BAQ"),
     "TQQQ": ("NASD", "NAS", "BAQ"),
@@ -54,21 +55,46 @@ SYMBOL_EXCHANGE_MAP: Dict[str, tuple[str, str, str]] = {
     "IBIT": ("NASD", "NAS", "BAQ"),
     "SOXX": ("NASD", "NAS", "BAQ"),
     "SMH": ("NASD", "NAS", "BAQ"),
+    "CIBR": ("NASD", "NAS", "BAQ"),
+    "IBB": ("NASD", "NAS", "BAQ"),
     "NVDA": ("NASD", "NAS", "BAQ"),
     "AAPL": ("NASD", "NAS", "BAQ"),
     "MSFT": ("NASD", "NAS", "BAQ"),
     "TSLA": ("NASD", "NAS", "BAQ"),
+    # AMEX / NYSE Arca (AMEX / AMS / BAA)
     "PSQ": ("AMEX", "AMS", "BAA"),
     "SH": ("AMEX", "AMS", "BAA"),
     "SPY": ("AMEX", "AMS", "BAA"),
+    "SCHG": ("AMEX", "AMS", "BAA"),
     "SOXL": ("AMEX", "AMS", "BAA"),
     "SOXS": ("AMEX", "AMS", "BAA"),
+    "QLD": ("AMEX", "AMS", "BAA"),
     "IWM": ("AMEX", "AMS", "BAA"),
     "RWM": ("AMEX", "AMS", "BAA"),
     "BITO": ("AMEX", "AMS", "BAA"),
     "BITI": ("AMEX", "AMS", "BAA"),
     "GLD": ("AMEX", "AMS", "BAA"),
+    "GLDM": ("AMEX", "AMS", "BAA"),
+    "IAU": ("AMEX", "AMS", "BAA"),
     "SLV": ("AMEX", "AMS", "BAA"),
+    "GDX": ("AMEX", "AMS", "BAA"),
+    "COPX": ("AMEX", "AMS", "BAA"),
+    "URA": ("AMEX", "AMS", "BAA"),
+    "XLE": ("AMEX", "AMS", "BAA"),
+    "XBI": ("AMEX", "AMS", "BAA"),
+    "IGV": ("AMEX", "AMS", "BAA"),
+    "XLC": ("AMEX", "AMS", "BAA"),
+    "XLI": ("AMEX", "AMS", "BAA"),
+    "XLF": ("AMEX", "AMS", "BAA"),
+    "XLU": ("AMEX", "AMS", "BAA"),
+    "XLV": ("AMEX", "AMS", "BAA"),
+    "PAVE": ("AMEX", "AMS", "BAA"),
+    "ITA": ("AMEX", "AMS", "BAA"),
+    "HACK": ("AMEX", "AMS", "BAA"),
+    "BIL": ("AMEX", "AMS", "BAA"),
+    # NYSE (NYSE / NYS / BAY)
+    "SGOV": ("NYSE", "NYS", "BAY"),
+    "SHV": ("NYSE", "NYS", "BAY"),
 }
 
 

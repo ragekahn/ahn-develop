@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import math
 import os
 import re
 import subprocess
@@ -101,12 +102,30 @@ def fetch_live_proxy_snapshot(symbol: str = "BTC-USD", timeout: float = 12.0) ->
     }
 
 
+DEFAULT_US_ROTATION_UNIVERSE: List[str] = [
+    "QQQM",
+    "SOXX",
+    "CIBR",
+    "XBI",
+    "URA",
+    "XLE",
+    "GLDM",
+    "GDX",
+]
+
+
 @dataclass
 class USSoxlConfig:
-    strategy_mode: str = "s4b"  # "s4b" | "trend_flip" | "ai_momentum"
+    strategy_mode: str = "s4b"  # "s4b" | "trend_flip" | "ai_momentum" | "us_1x_r8"
     bull_symbol: str = "SOXL"
     bear_symbol: str = "SOXS"
     regime_symbol: str = "SOXX"
+    rotation_universe: List[str] = field(default_factory=lambda: list(DEFAULT_US_ROTATION_UNIVERSE))
+    safe_symbol: str = "SGOV"
+    rotation_ma_days: int = 50
+    rotation_rebalance_days: int = 10
+    rotation_overheat_21d_pct: float = 35.0
+    start_date: str = ""  # Optional YYYY-MM-DD (ET) before which trading waits
     live_proxy_symbol: str = "BTC-USD"
     ai_model: str = "Gemini Carbon (Low)"
     ai_refresh_seconds: int = 1800
@@ -143,11 +162,23 @@ class USSoxlConfig:
                 return default
             return raw.strip().lower() in ("1", "true", "yes", "on")
 
+        raw_univ = os.getenv("US_ROTATION_UNIVERSE", "").strip()
+        rot_univ = (
+            [s.strip().upper() for s in raw_univ.split(",") if s.strip()]
+            if raw_univ
+            else list(DEFAULT_US_ROTATION_UNIVERSE)
+        )
         return cls(
             strategy_mode=os.getenv("US_STRATEGY_MODE", "s4b").strip().lower(),
             bull_symbol=os.getenv("US_BULL_SYMBOL", "SOXL").strip().upper(),
             bear_symbol=os.getenv("US_BEAR_SYMBOL", "SOXS").strip().upper(),
             regime_symbol=os.getenv("US_REGIME_SYMBOL", "SOXX").strip().upper(),
+            rotation_universe=rot_univ,
+            safe_symbol=os.getenv("US_SAFE_SYMBOL", "SGOV").strip().upper(),
+            rotation_ma_days=int(os.getenv("US_ROTATION_MA_DAYS", "50")),
+            rotation_rebalance_days=int(os.getenv("US_ROTATION_REBALANCE_DAYS", "10")),
+            rotation_overheat_21d_pct=float(os.getenv("US_ROTATION_OVERHEAT_21D_PCT", "35.0")),
+            start_date=os.getenv("US_START_DATE", "").strip(),
             live_proxy_symbol=os.getenv("US_LIVE_PROXY_SYMBOL", "BTC-USD").strip().upper(),
             ai_model=os.getenv("US_AI_MODEL", "Gemini Carbon (Low)").strip(),
             ai_refresh_seconds=int(os.getenv("US_AI_REFRESH_SECONDS", "1800")),
@@ -226,7 +257,8 @@ class USSoxlSoxsTrader:
         self.log = get_logger()
         self.broker = broker
         self.cfg = config or USSoxlConfig.from_env()
-        self._daily_closes_fn = daily_closes_fn or (lambda sym: fetch_yahoo_daily_closes(sym, range_str="3mo"))
+        default_range = "6mo" if self.cfg.strategy_mode == "us_1x_r8" else "3mo"
+        self._daily_closes_fn = daily_closes_fn or (lambda sym: fetch_yahoo_daily_closes(sym, range_str=default_range))
         self._live_proxy_fn = live_proxy_fn or fetch_live_proxy_snapshot
         self._ai_eval_fn = ai_eval_fn
         self._now_fn = now_fn or (lambda: datetime.now(_ET))
@@ -236,6 +268,7 @@ class USSoxlSoxsTrader:
         self.tranches: int = 0
         self.last_buy_price: float = 0.0
         self.active_symbol: Optional[str] = None
+        self.held_dates: List[str] = []
         self.cooldown_until: Optional[str] = None
         self.pending_order: Optional[Dict[str, Any]] = None
         self.unfilled_retry_count: int = 0
@@ -243,10 +276,12 @@ class USSoxlSoxsTrader:
         self.trade_log: List[Dict[str, Any]] = []
         self.last_event: str = "Initialized"
         self.last_tick_at: Optional[str] = None
+        self.last_rankings: List[Dict[str, Any]] = []
 
         # Cached daily regime & live AI momentum decision
         self._regime: Optional[RegimeSnapshot] = None
         self._regime_fetched_ts: float = 0.0
+        self._rotation_daily_cache: Dict[str, tuple[float, List[float]]] = {}
         self._ai_decision: Optional[Dict[str, Any]] = None
         self._ai_fetched_ts: float = 0.0
         self._last_proxy: Optional[Dict[str, Any]] = None
@@ -264,6 +299,7 @@ class USSoxlSoxsTrader:
             self.tranches = int(data.get("tranches", 0))
             self.last_buy_price = float(data.get("last_buy_price", 0.0))
             self.active_symbol = data.get("active_symbol")
+            self.held_dates = list(data.get("held_dates", []))[-60:]
             self.cooldown_until = data.get("cooldown_until")
             self.pending_order = data.get("pending_order")
             self.unfilled_retry_count = int(data.get("unfilled_retry_count", 0))
@@ -280,6 +316,7 @@ class USSoxlSoxsTrader:
             "tranches": self.tranches,
             "last_buy_price": round(self.last_buy_price, 4),
             "active_symbol": self.active_symbol,
+            "held_dates": self.held_dates[-60:],
             "cooldown_until": self.cooldown_until,
             "pending_order": self.pending_order,
             "unfilled_retry_count": self.unfilled_retry_count,
@@ -587,10 +624,20 @@ class USSoxlSoxsTrader:
         pnl_txt = f" | PnL: ${pnl_usd:+.2f} ({return_pct:+.2f}%)" if pnl_usd is not None and return_pct is not None else ""
         self._notify(f"{prefix}[US {session.value}] {side.upper()} {symbol} {int(qty)}주 @ ${price:.2f}{pnl_txt}\n사유: {reason}")
 
+    def _managed_symbols(self) -> List[str]:
+        if self.cfg.strategy_mode == "us_1x_r8":
+            syms = list(self.cfg.rotation_universe)
+            if self.cfg.safe_symbol and self.cfg.safe_symbol not in syms:
+                syms.append(self.cfg.safe_symbol)
+            return syms
+        return [self.cfg.bull_symbol, self.cfg.bear_symbol]
+
     # -- Core Evaluation Tick --------------------------------------------
     def tick(self) -> Dict[str, Any]:
         with self._lock:
             now = self._now_fn()
+            now_et = now.astimezone(_ET) if now.tzinfo is not None else now.replace(tzinfo=_ET)
+            today_et = now_et.strftime("%Y-%m-%d")
             self.last_tick_at = now.astimezone(_KST).isoformat()
             session = detect_us_session(now)
 
@@ -599,7 +646,15 @@ class USSoxlSoxsTrader:
                 self._save_state()
                 return {"action": "paused", "session": session.value}
 
-            if not self.is_session_allowed(session):
+            if self.cfg.start_date and today_et < self.cfg.start_date:
+                self.last_event = f"Waiting start_date {self.cfg.start_date} (today ET: {today_et})"
+                return {"action": "waiting_start_date", "start_date": self.cfg.start_date, "session": session.value}
+
+            if self.cfg.strategy_mode == "us_1x_r8":
+                if session != USMarketSession.REGULAR:
+                    self.last_event = f"US 1x R8 waits for REGULAR session (current: {session.value})"
+                    return {"action": "closed", "session": session.value}
+            elif not self.is_session_allowed(session):
                 self.last_event = f"Market session {session.value} not active"
                 self._save_state()
                 return {"action": "closed", "session": session.value}
@@ -615,19 +670,21 @@ class USSoxlSoxsTrader:
                     self._save_state()
                     return pend_res
 
-            # Filter only our two managed symbols
+            # Filter only managed symbols for the active strategy
+            managed = self._managed_symbols()
             held_syms = [
-                s for s in (self.cfg.bull_symbol, self.cfg.bear_symbol)
+                s for s in managed
                 if s in positions and positions[s].quantity > 0
             ]
             if len(held_syms) > 1:
                 self.log.warning("US_SOXL_TRADER holding multiple managed symbols simultaneously: %s", held_syms)
 
-            # Sync internal tranche state if broker position changed externally
+            # Sync internal tranche/held_dates state if broker position changed externally
             if not held_syms:
                 self.active_symbol = None
                 self.tranches = 0
                 self.last_buy_price = 0.0
+                self.held_dates = []
             else:
                 sym = held_syms[0]
                 pos = positions[sym]
@@ -635,9 +692,17 @@ class USSoxlSoxsTrader:
                     self.active_symbol = sym
                     self.tranches = 1
                     self.last_buy_price = pos.avg_price
-                elif self.tranches <= 0:
-                    self.tranches = 1
-                    self.last_buy_price = pos.avg_price
+                    self.held_dates = [today_et]
+                else:
+                    if self.tranches <= 0:
+                        self.tranches = 1
+                        self.last_buy_price = pos.avg_price
+                    if today_et not in self.held_dates:
+                        self.held_dates.append(today_et)
+
+            # 0a) US 1x R8 Balanced High-Beta Sector Rotation (REGULAR session only)
+            if self.cfg.strategy_mode == "us_1x_r8":
+                return self._tick_us_1x_r8(now, today_et, session, account, positions, held_syms)
 
             # Fetch daily regime with graceful fallback to cached regime on Yahoo errors
             regime: Optional[RegimeSnapshot] = None
@@ -810,6 +875,201 @@ class USSoxlSoxsTrader:
             self.last_event = f"{label} skipped ({sym} spread {quote.spread_pct:.2f}% > {self.cfg.max_spread_pct:.2f}%)"
             return {"action": "spread_skip", "symbol": sym, "spread_pct": quote.spread_pct}
         return None
+
+    # -- US 1x R8 Volatility-Adjusted Dual-Momentum Rotation -------------
+    def _get_rotation_daily_closes(self, symbol: str) -> List[float]:
+        now_ts = time.time()
+        cached = self._rotation_daily_cache.get(symbol)
+        if cached and (now_ts - cached[0]) < self.cfg.regime_refresh_seconds:
+            return cached[1]
+        closes = self._daily_closes_fn(symbol)
+        self._rotation_daily_cache[symbol] = (now_ts, closes)
+        return closes
+
+    def score_us_1x_r8(self) -> List[Dict[str, Any]]:
+        """Score the balanced 1x US sector ETF universe using vol-adjusted 1m+3m momentum."""
+        rankings: List[Dict[str, Any]] = []
+        ma_n = max(10, int(self.cfg.rotation_ma_days))
+        for sym in self.cfg.rotation_universe:
+            try:
+                hist = self._get_rotation_daily_closes(sym)
+                quote: USQuote = self.broker.get_quote(sym)
+                live_px = quote.price
+                if live_px <= 0 or len(hist) < max(ma_n, 64):
+                    continue
+                series = list(hist[:-1]) + [live_px]
+                ma_val = sum(series[-ma_n:]) / ma_n
+                r21 = ((live_px / series[-22]) - 1.0) * 100.0
+                r63 = ((live_px / series[-64]) - 1.0) * 100.0
+                blend_mom = 0.5 * r21 + 0.5 * r63
+                # 20-day annualized realized volatility
+                drets = [(series[j] / series[j - 1]) - 1.0 for j in range(len(series) - 20, len(series))]
+                mean_r = sum(drets) / len(drets)
+                var_r = sum((x - mean_r) ** 2 for x in drets) / max(1, len(drets) - 1)
+                vol20 = max(0.08, math.sqrt(var_r) * math.sqrt(252.0))
+                score = (blend_mom / 100.0) / vol20
+
+                reasons: List[str] = []
+                if live_px < ma_val:
+                    reasons.append(f"{ma_n}MA 이탈(${live_px:.2f}<${ma_val:.2f})")
+                if blend_mom <= 0:
+                    reasons.append(f"복합모멘텀 음수({blend_mom:+.1f}%)")
+                if self.cfg.rotation_overheat_21d_pct > 0 and r21 >= self.cfg.rotation_overheat_21d_pct:
+                    reasons.append(f"단기과열(21d {r21:+.1f}%>={self.cfg.rotation_overheat_21d_pct:.0f}%)")
+                eligible = len(reasons) == 0
+                rankings.append({
+                    "symbol": sym,
+                    "price": round(live_px, 4),
+                    "bid": round(quote.bid, 4),
+                    "ask": round(quote.ask, 4),
+                    "ma50": round(ma_val, 2),
+                    "ret21_pct": round(r21, 2),
+                    "ret63_pct": round(r63, 2),
+                    "blend_mom_pct": round(blend_mom, 2),
+                    "vol20_pct": round(vol20 * 100.0, 1),
+                    "score": round(score, 4),
+                    "eligible": eligible,
+                    "reason": "적격" if eligible else ", ".join(reasons),
+                })
+            except Exception as exc:
+                self.log.warning("US 1x R8 score failed for %s: %s", sym, exc)
+        rankings.sort(key=lambda x: (x["eligible"], x["score"]), reverse=True)
+        self.last_rankings = rankings
+        return rankings
+
+    def _tick_us_1x_r8(
+        self,
+        now: datetime,
+        today_et: str,
+        session: USMarketSession,
+        account: Any,
+        positions: Dict[str, Position],
+        held_syms: List[str],
+    ) -> Dict[str, Any]:
+        rankings = self.score_us_1x_r8()
+        rank_map = {r["symbol"]: r for r in rankings}
+        eligible = [r for r in rankings if r["eligible"]]
+        top1 = eligible[0] if eligible else None
+        safe_sym = self.cfg.safe_symbol
+
+        # 1) Manage held position
+        if held_syms:
+            sym = held_syms[0]
+            pos = positions[sym]
+            is_safe = bool(safe_sym and sym == safe_sym)
+
+            if is_safe:
+                # Holding SGOV (safe asset): exit as soon as an eligible offensive leader emerges
+                if top1 is not None:
+                    q = self.broker.get_quote(sym)
+                    res = self._execute_sell(
+                        sym, pos, q.price, session,
+                        f"R8_RISK_ON ({sym} -> {top1['symbol']} score={top1['score']:.2f}, 1m={top1['ret21_pct']:+.1f}%/3m={top1['ret63_pct']:+.1f}%)",
+                        bid_price=q.bid,
+                    )
+                    self._save_state()
+                    return res
+                q = self.broker.get_quote(sym)
+                self.last_event = f"HOLD SAFE {sym} {int(pos.quantity)}주 @ ${q.price:.2f} (적격 공격 ETF 없음 -> 안전자산 대기)"
+                self._save_state()
+                return {"action": "hold_safe", "session": session.value, "symbol": sym, "price": q.price}
+
+            # Holding an offensive sector ETF
+            sc = rank_map.get(sym)
+            if sc is None:
+                self.last_event = f"HOLD {sym}: score unavailable, skipping exit evaluation"
+                self._save_state()
+                return {"action": "hold", "session": session.value, "symbol": sym}
+
+            px = float(sc["price"])
+            bid = float(sc["bid"])
+            ma_val = float(sc["ma50"])
+            ret_pct = ((px - pos.avg_price) / pos.avg_price * 100.0) if pos.avg_price > 0 else 0.0
+
+            # 1a. Immediate exit on 50MA trend break
+            if px < ma_val:
+                res = self._execute_sell(
+                    sym, pos, px, session,
+                    f"R8_MA{self.cfg.rotation_ma_days}_BREAK (${px:.2f} < MA{self.cfg.rotation_ma_days} ${ma_val:.2f})",
+                    bid_price=bid,
+                    is_urgent_exit=True,
+                )
+                self._save_state()
+                return res
+
+            # 1b. Periodic rotation after holding >= rotation_rebalance_days (default 10 trading days)
+            if len(self.held_dates) >= self.cfg.rotation_rebalance_days:
+                if top1 is None:
+                    res = self._execute_sell(
+                        sym, pos, px, session,
+                        f"R8_RISK_OFF ({len(self.held_dates)}거래일 보유, 적격 공격 ETF 없음 -> {safe_sym or 'CASH'})",
+                        bid_price=bid,
+                    )
+                    self._save_state()
+                    return res
+                if top1["symbol"] != sym:
+                    res = self._execute_sell(
+                        sym, pos, px, session,
+                        f"R8_ROTATE_OUT ({len(self.held_dates)}거래일 보유 -> 새 1등 {top1['symbol']} score={top1['score']:.2f} vs {sym} {sc['score']:.2f})",
+                        bid_price=bid,
+                    )
+                    self._save_state()
+                    return res
+
+            self.last_event = (
+                f"HOLD {sym} {int(pos.quantity)}주 @ ${px:.2f} (평단 ${pos.avg_price:.2f}, {ret_pct:+.2f}%, "
+                f"MA{self.cfg.rotation_ma_days} ${ma_val:.2f}, {len(self.held_dates)}/{self.cfg.rotation_rebalance_days}일차)"
+            )
+            self._save_state()
+            return {
+                "action": "hold",
+                "session": session.value,
+                "symbol": sym,
+                "price": px,
+                "return_pct": round(ret_pct, 2),
+                "held_days": len(self.held_dates),
+                "score": sc["score"],
+            }
+
+        # 2) Flat -> Enter Top-1 eligible ETF, or safe_symbol (SGOV) if none eligible
+        if top1 is not None:
+            target = str(top1["symbol"])
+            quote = self.broker.get_quote(target)
+            skip_res = self._check_entry_quote_safety(target, quote, session, "R8 Entry")
+            if skip_res is not None:
+                self._save_state()
+                return skip_res
+            res = self._execute_buy(
+                target,
+                account.cash,
+                account.equity,
+                quote.price,
+                1,
+                session,
+                f"R8 TOP1 진입 | score={top1['score']:.2f} (1m {top1['ret21_pct']:+.1f}% / 3m {top1['ret63_pct']:+.1f}%, vol {top1['vol20_pct']:.0f}%)",
+                ask_price=quote.ask,
+            )
+            self._save_state()
+            return res
+
+        if safe_sym:
+            quote = self.broker.get_quote(safe_sym)
+            res = self._execute_buy(
+                safe_sym,
+                account.cash,
+                account.equity,
+                quote.price,
+                1,
+                session,
+                f"R8 SAFE 진입 (적격 공격 ETF 없음 -> {safe_sym} 안전자산 대피)",
+                ask_price=quote.ask,
+            )
+            self._save_state()
+            return res
+
+        self.last_event = "R8 적격 ETF 없음 -> 100% USD 현금 관망"
+        self._save_state()
+        return {"action": "cash_wait", "session": session.value}
 
     def _tick_ai_momentum(
         self,
@@ -1260,7 +1520,7 @@ class USSoxlSoxsTrader:
                 self.pending_order = None
             positions = self.broker.get_positions()
             results = []
-            for sym in (self.cfg.bull_symbol, self.cfg.bear_symbol):
+            for sym in self._managed_symbols():
                 pos = positions.get(sym)
                 if pos and pos.quantity > 0:
                     q = self.broker.get_quote(sym)
@@ -1309,6 +1569,9 @@ class USSoxlSoxsTrader:
                 "equity_usd": account.equity,
                 "positions": pos_list,
                 "regime": asdict(self._regime) if self._regime else None,
+                "rankings": self.last_rankings if self.cfg.strategy_mode == "us_1x_r8" else None,
+                "held_days": len(self.held_dates),
+                "start_date": self.cfg.start_date or None,
                 "live_proxy": self._last_proxy,
                 "ai_decision": self._ai_decision,
                 "cooldown_until": self.cooldown_until,
@@ -1317,11 +1580,20 @@ class USSoxlSoxsTrader:
                 "last_tick_at": self.last_tick_at,
                 "rules": {
                     "strategy": (
-                        "AI Live Momentum Long/Short/Cash"
-                        if self.cfg.strategy_mode == "ai_momentum"
-                        else ("20MA Trend-Flip Long/Short" if self.cfg.strategy_mode == "trend_flip" else "S4b Asymmetric Trend Switching & DCA")
+                        "US 1x R8 Balanced Sector Vol-Adjusted Momentum Rotation"
+                        if self.cfg.strategy_mode == "us_1x_r8"
+                        else (
+                            "AI Live Momentum Long/Short/Cash"
+                            if self.cfg.strategy_mode == "ai_momentum"
+                            else ("20MA Trend-Flip Long/Short" if self.cfg.strategy_mode == "trend_flip" else "S4b Asymmetric Trend Switching & DCA")
+                        )
                     ),
                     "strategy_mode": self.cfg.strategy_mode,
+                    "rotation_universe": list(self.cfg.rotation_universe) if self.cfg.strategy_mode == "us_1x_r8" else None,
+                    "safe_symbol": self.cfg.safe_symbol if self.cfg.strategy_mode == "us_1x_r8" else None,
+                    "rotation_ma_days": self.cfg.rotation_ma_days if self.cfg.strategy_mode == "us_1x_r8" else None,
+                    "rotation_rebalance_days": self.cfg.rotation_rebalance_days if self.cfg.strategy_mode == "us_1x_r8" else None,
+                    "rotation_overheat_21d_pct": self.cfg.rotation_overheat_21d_pct if self.cfg.strategy_mode == "us_1x_r8" else None,
                     "bull_symbol": self.cfg.bull_symbol,
                     "bear_symbol": self.cfg.bear_symbol,
                     "regime_symbol": self.cfg.regime_symbol,
