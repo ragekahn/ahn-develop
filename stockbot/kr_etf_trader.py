@@ -123,7 +123,27 @@ class KREtfConfig:
                 return default
             return raw.strip().lower() in ("1", "true", "yes", "on")
 
+        raw_univ = os.getenv("KR_ETF_UNIVERSE", "").strip()
+        universe: Dict[str, str] = {}
+        if raw_univ:
+            for item in raw_univ.split(","):
+                part = item.strip()
+                if not part:
+                    continue
+                if ":" in part:
+                    code, name = part.split(":", 1)
+                    code = code.strip()
+                    name = name.strip() or DEFAULT_ETF_UNIVERSE.get(code, code)
+                else:
+                    code = part
+                    name = DEFAULT_ETF_UNIVERSE.get(code, code)
+                if len(code) == 6 and code.isdigit():
+                    universe[code] = name
+        if not universe:
+            universe = dict(DEFAULT_ETF_UNIVERSE)
+
         return cls(
+            universe=universe,
             momentum_days=int(os.getenv("KR_ETF_MOM_DAYS", "5")),
             fast_ma_days=int(os.getenv("KR_ETF_FAST_MA", "5")),
             slow_ma_days=int(os.getenv("KR_ETF_SLOW_MA", "20")),
