@@ -130,8 +130,8 @@ class KISBroker(Broker):
         self._last_request_ts = 0.0
         self._balance_cache: Optional[Dict[str, Any]] = None
         self._balance_cache_ts: float = 0.0
-        self._balance_cache_ttl: float = 15.0
-        self._balance_min_interval: float = 1.35
+        self._balance_cache_ttl: float = 30.0
+        self._balance_min_interval: float = 1.50
         self._last_balance_fetch_ts: float = 0.0
         self._open_day_cache: Dict[str, bool] = {}
         self._nxt_tradable_cache: Dict[tuple[str, str], bool] = {}

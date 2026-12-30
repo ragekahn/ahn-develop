@@ -59,6 +59,7 @@ def test_r7_picks_top1_and_enforces_trailing_stop_and_ma5_break(tmp_path):
 
     cfg = KREtfConfig(
         universe=universe,
+        strategy_mode="r7",
         state_path=str(tmp_path / "kr_etf.json"),
         dry_run=False,
         daily_cache_seconds=0,
@@ -97,7 +98,7 @@ def test_r7_blocks_non_etf_and_skips_overheated_etf(tmp_path):
     # Overheated: +35% in 5 days (>= 30% overheat guard)
     daily = {"396500": [10000.0] * 15 + [10000, 11000, 12000, 13000, 13500]}
     live = {"396500": 13500.0}
-    cfg = KREtfConfig(universe=universe, state_path=str(tmp_path / "kr_etf2.json"), dry_run=False)
+    cfg = KREtfConfig(universe=universe, strategy_mode="r7", state_path=str(tmp_path / "kr_etf2.json"), dry_run=False)
     trader = KREtfMomentumTrader(
         broker=broker,
         config=cfg,
@@ -125,7 +126,7 @@ def test_r7_3day_rotation_to_stronger_leader(tmp_path):
     }
     live = {"396500": 10800.0, "449450": 10200.0}
     cur_now = [datetime(2026, 12, 21, 10, 0, tzinfo=KST)]
-    cfg = KREtfConfig(universe=universe, state_path=str(tmp_path / "kr_etf3.json"), dry_run=False, daily_cache_seconds=0)
+    cfg = KREtfConfig(universe=universe, strategy_mode="r7", state_path=str(tmp_path / "kr_etf3.json"), dry_run=False, daily_cache_seconds=0)
     trader = KREtfMomentumTrader(
         broker=broker,
         config=cfg,
@@ -178,7 +179,7 @@ def test_r7_trailing_stop_prevents_same_day_whipsaw_rebuy(tmp_path):
     daily = {"396500": [10000.0] * 15 + [10000, 10500, 11000, 11500, 12000]}
     live = {"396500": 12000.0}
     cur_now = [datetime(2026, 12, 21, 10, 0, tzinfo=KST)]
-    cfg = KREtfConfig(universe=universe, state_path=str(tmp_path / "whip.json"), dry_run=False, daily_cache_seconds=0)
+    cfg = KREtfConfig(universe=universe, strategy_mode="r7", state_path=str(tmp_path / "whip.json"), dry_run=False, daily_cache_seconds=0)
     trader = KREtfMomentumTrader(
         broker=broker,
         config=cfg,
@@ -231,6 +232,7 @@ def test_r7_pending_sell_preserves_peak_until_filled_and_cancels_on_timeout(tmp_
     live = {"396500": 12000.0}
     cfg = KREtfConfig(
         universe=universe,
+        strategy_mode="r7",
         state_path=str(tmp_path / "pend_sell.json"),
         dry_run=False,
         pending_order_timeout_seconds=60,
@@ -296,3 +298,252 @@ def test_kis_inquire_balance_raises_on_nonzero_rt_cd_without_caching(tmp_path):
     pos = broker.get_positions()
     assert "138540" in pos
     assert pos["138540"].quantity == 17
+
+
+def test_r7_ma5_break_buffer_prevents_minor_whipsaw_and_exits_on_clear_break(tmp_path):
+    broker = FakeKRBroker(cash=800000.0)
+    universe = {"449450": "PLUS K방산"}
+    # Last 4 closes = 36000, live = 36200 -> 5MA = 36040
+    daily = {"449450": [35000.0] * 15 + [35500, 36000, 36000, 36000, 36200]}
+    live = {"449450": 36200.0}
+    cur_now = [datetime(2026, 12, 28, 9, 21, tzinfo=KST)]
+    cfg = KREtfConfig(
+        universe=universe,
+        strategy_mode="r7",
+        ma5_break_buffer_pct=0.5,
+        state_path=str(tmp_path / "buf.json"),
+        dry_run=False,
+        daily_cache_seconds=0,
+    )
+    trader = KREtfMomentumTrader(
+        broker=broker,
+        config=cfg,
+        daily_closes_fn=lambda s: list(daily[s]),
+        quote_fn=lambda s: live[s],
+        now_fn=lambda: cur_now[0],
+    )
+    assert trader.tick()["action"] == "buy"
+
+    # Tiny dip below 5MA (-0.1%): 35,960 vs 5MA 35,992 -> within 0.5% buffer -> HOLD
+    live["449450"] = 35960.0
+    assert trader.tick()["action"] == "hold"
+
+    # Clear break below 5MA - 0.5%: 35,600 vs 5MA 35,920 (threshold ~35,740) -> SELL with normal slippage (-0.3%)
+    live["449450"] = 35600.0
+    r_sell = trader.tick()
+    assert r_sell["action"] == "sell"
+    # Verify non-urgent slippage (-0.3%, ~35,495) rather than urgent (-0.8%, ~35,315)
+    sell_order = broker.orders[-1]
+    assert sell_order.limit_price >= 35450.0
+
+
+def test_r7_pending_sell_fill_backfills_realized_pnl(tmp_path):
+    class PendingFillBroker:
+        def __init__(self):
+            self.positions = {"138540": Position(symbol="138540", quantity=10, avg_price=43540.0)}
+
+        def get_account(self):
+            return AccountState(cash=0.0, equity=443050.0, currency="KRW")
+
+        def get_positions(self):
+            return dict(self.positions)
+
+        def place_order(self, order):
+            order.order_id = "KR-PEND-PNL"
+            order.filled_price = 44305.0
+            order.status = OrderStatus.PENDING
+            return order
+
+    broker = PendingFillBroker()
+    universe = {"138540": "TIGER 현대차그룹+펀더멘털"}
+    daily = {"138540": [40000.0] * 15 + [44000, 44500, 45000, 45000, 45000]}
+    live = {"138540": 44000.0}  # Clearly below 5MA - 0.5%
+    cfg = KREtfConfig(
+        universe=universe,
+        strategy_mode="r7",
+        ma5_break_buffer_pct=0.5,
+        state_path=str(tmp_path / "pnl_fill.json"),
+        dry_run=False,
+        daily_cache_seconds=0,
+    )
+    trader = KREtfMomentumTrader(
+        broker=broker,
+        config=cfg,
+        daily_closes_fn=lambda s: list(daily[s]),
+        quote_fn=lambda s: live[s],
+        now_fn=lambda: datetime(2026, 12, 28, 9, 20, tzinfo=KST),
+    )
+
+    r_sell = trader.tick()
+    assert r_sell["action"] == "sell_pending"
+    assert trader.trade_log[0]["pnl"] is None
+
+    # Simulate broker fill on next tick
+    broker.positions.clear()
+    trader.tick()
+    entry = trader.trade_log[0]
+    assert entry["order_id"] == "KR-PEND-PNL"
+    assert entry["pnl"] == 7650.0
+    assert entry["return_pct"] == 1.76
+    assert not entry["reason"].startswith("[PENDING]")
+
+
+def test_kr_r8_vol_adj_entry_hard_sl_trailing_kofr_and_risk_on(tmp_path):
+    class PriceAwareBroker(FakeKRBroker):
+        def __init__(self, cash, price_map):
+            super().__init__(cash=cash)
+            self._pm = price_map
+
+        def place_order(self, order):
+            self.orders.append(order)
+            px = self._pm[order.symbol]
+            if order.side == Side.BUY:
+                self.cash -= order.quantity * px
+                self.positions[order.symbol] = Position(symbol=order.symbol, quantity=order.quantity, avg_price=px)
+            else:
+                pos = self.positions.pop(order.symbol)
+                self.cash += pos.quantity * px
+            order.order_id = f"KR-R8-{len(self.orders)}"
+            order.filled_price = px
+            order.status = OrderStatus.FILLED
+            return order
+
+    universe = {"138540": "TIGER 현대차그룹+펀더멘털", "449450": "PLUS K방산"}
+    # 138540: smooth uptrend far above 50MA (~10,400, live 12,000); 449450: downtrend below 50MA
+    daily = {
+        "138540": [10000.0] * 50 + [10000.0 + i * 100.0 for i in range(20)],  # ends 11,900
+        "449450": [10000.0 - i * 30.0 for i in range(70)],
+    }
+    live = {"138540": 12000.0, "449450": 7900.0, "423160": 100000.0}
+    cur_now = [datetime(2026, 12, 29, 9, 30, tzinfo=KST)]
+    broker = PriceAwareBroker(cash=800000.0, price_map=live)
+    cfg = KREtfConfig(
+        universe=universe,
+        strategy_mode="r8",
+        safe_symbol="423160",
+        r8_ma_days=50,
+        r8_rebalance_days=10,
+        r8_hard_sl_pct=8.0,
+        r8_trailing_stop_pct=10.0,
+        state_path=str(tmp_path / "kr_r8.json"),
+        dry_run=False,
+        daily_cache_seconds=0,
+    )
+    trader = KREtfMomentumTrader(
+        broker=broker,
+        config=cfg,
+        daily_closes_fn=lambda s: list(daily[s]),
+        quote_fn=lambda s: live[s],
+        now_fn=lambda: cur_now[0],
+    )
+
+    # 1) Default R8 enters TOP1 (138540)
+    r1 = trader.tick()
+    assert r1["action"] == "buy"
+    assert r1["symbol"] == "138540"
+
+    # 2) Drops -8.5% to 10,980 (still > 50MA ~10,400) -> R8_HARD_SL & same-day cooldown
+    live["138540"] = 10980.0
+    r2 = trader.tick()
+    assert r2["action"] == "sell"
+    assert "R8_HARD_SL" in trader.trade_log[0]["reason"]
+    assert trader.stop_cooldown_dates.get("138540") == "2026-12-29"
+
+    # 3) Same day next tick -> 138540 blocked by cooldown, parks in KOFR (423160)
+    r3 = trader.tick()
+    assert r3["action"] == "buy"
+    assert r3["symbol"] == "423160"
+
+    # 4) Next day -> cooldown expires -> sells KOFR (R8_RISK_ON) -> re-enters 138540 -> rallies -> -10.5% trailing stop
+    cur_now[0] = datetime(2026, 12, 30, 9, 30, tzinfo=KST)
+    live["138540"] = 12000.0
+    assert trader.tick()["symbol"] == "423160"  # sell KOFR
+    assert trader.tick()["symbol"] == "138540"  # buy 138540 @ 12,000
+
+    live["138540"] = 14000.0
+    assert trader.tick()["action"] == "hold"
+    assert trader.peak_price == 14000.0
+
+    live["138540"] = 12530.0  # -10.5% from 14,000
+    r_ts = trader.tick()
+    assert r_ts["action"] == "sell"
+    assert "R8_TRAILING_STOP" in trader.trade_log[0]["reason"]
+
+    # 5) Non-ETF symbol still blocked under R8
+    assert trader._execute_buy("005930", 800000.0, 70000.0, "test", "2026-12-30")["action"] == "blocked_non_etf"
+
+
+def test_kr_new_year_delayed_open_universe_swap_and_actual_fill_price(tmp_path):
+    from datetime import timedelta
+
+    # 1) 2027-01-04 (Monday, first KRX trading day of 2027) opens at 10:00 -> ETF window opens 10:05
+    assert is_krx_etf_trading_window(datetime(2027, 1, 4, 9, 30, tzinfo=KST)) is False
+    assert is_krx_etf_trading_window(datetime(2027, 1, 4, 10, 5, tzinfo=KST)) is True
+
+    # 2) Held ETF removed from universe via /qreview approve -> rotates out cleanly & records actual KIS fill price
+    class FillPriceBroker:
+        def __init__(self):
+            self.positions = {"138540": Position(symbol="138540", quantity=10, avg_price=45000.0)}
+            self.cash = 20000.0
+
+        def get_account(self):
+            return AccountState(cash=self.cash, equity=self.cash + 455000.0, currency="KRW")
+
+        def get_positions(self):
+            return dict(self.positions)
+
+        def invalidate_balance_cache(self):
+            self.positions.clear()
+            self.cash = 475500.0
+
+        def place_order(self, order):
+            order.order_id = f"KR-SWAP-{order.side.value}"
+            order.filled_price = order.limit_price  # discounted limit_px (45,500 * 0.997 = 45,365)
+            order.status = OrderStatus.PENDING
+            return order
+
+        def cancel_order(self, order_id):
+            raise RuntimeError("already executed")
+
+        def get_open_orders(self):
+            return []
+
+        def get_order_fill_price(self, order_id, trade_date=None):
+            return 45550.0  # Actual KRX match price (higher than 45,365 limit floor!)
+
+    daily = {"244580": [8000.0] * 50 + [8000.0 + i * 50.0 for i in range(20)]}
+    live = {"138540": 45500.0, "244580": 9000.0, "423160": 110000.0}
+    cur_now = [datetime(2026, 12, 30, 10, 0, tzinfo=KST)]
+    broker = FillPriceBroker()
+    cfg = KREtfConfig(
+        universe={"244580": "KODEX 바이오"},  # 138540 swapped out!
+        strategy_mode="r8",
+        state_path=str(tmp_path / "kr_swap.json"),
+        dry_run=False,
+        pending_order_timeout_seconds=60,
+        daily_cache_seconds=0,
+    )
+    trader = KREtfMomentumTrader(
+        broker=broker,
+        config=cfg,
+        daily_closes_fn=lambda s: list(daily.get(s, [40000.0] * 70)),
+        quote_fn=lambda s: live[s],
+        now_fn=lambda: cur_now[0],
+    )
+    trader.active_symbol = "138540"
+
+    r1 = trader.tick()
+    assert r1["action"] == "sell_pending"
+    assert r1["symbol"] == "138540"
+
+    # Simulate timeout race where order actually filled right as cancel was attempted -> uses actual 45,550 fill price!
+    cur_now[0] += timedelta(seconds=65)
+    r2 = trader.tick()
+    assert r2["action"] == "buy_pending"  # Freed from retired 138540 and rotated into new Top-1 244580!
+    assert r2["symbol"] == "244580"
+    sell_entry = next(e for e in trader.trade_log if e["order_id"] == "KR-SWAP-sell")
+    assert sell_entry["price"] == 45550.0
+    assert sell_entry["pnl"] == 5500.0
+
+
+

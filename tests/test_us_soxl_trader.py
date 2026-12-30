@@ -664,3 +664,557 @@ def test_us_1x_r8_start_date_regular_only_rotation_and_safe_fallback(tmp_path):
     r_new = trader.tick()
     assert r_new["action"] == "buy"
     assert r_new["symbol"] == "GLDM"
+
+
+def test_us_1x_r8_hard_sl_trailing_stop_and_same_day_cooldown(tmp_path):
+    # CIBR far above 50MA (50MA ~104, price 120) so a -9% drop (to 109.2) is still above 50MA!
+    cibr_hist = [100.0] * 50 + [100.0 + i * 1.0 for i in range(20)]  # ends at 119.0
+    daily_map = {"CIBR": cibr_hist}
+    prices = {"CIBR": 120.0, "SGOV": 100.0}
+    cur_now = [datetime(2026, 12, 28, 10, 0, tzinfo=ET)]
+
+    broker = USPaperBroker(
+        initial_cash_usd=1000.0,
+        fee_rate=0.0,
+        state_path=str(tmp_path / "r8_sl_paper.json"),
+        quote_fn=lambda s: USQuote(symbol=s, price=prices[s], bid=prices[s] - 0.01, ask=prices[s] + 0.01, session=detect_us_session(cur_now[0]), source="kis_us:NAS"),
+        now_fn=lambda: cur_now[0],
+    )
+    cfg = USSoxlConfig(
+        strategy_mode="us_1x_r8",
+        rotation_universe=["CIBR"],
+        safe_symbol="SGOV",
+        rotation_ma_days=50,
+        rotation_rebalance_days=10,
+        rotation_overheat_21d_pct=35.0,
+        r8_hard_sl_pct=8.0,
+        r8_trailing_stop_pct=10.0,
+        state_path=str(tmp_path / "r8_sl_state.json"),
+        dry_run=True,
+        regime_refresh_seconds=0,
+    )
+    trader = USSoxlSoxsTrader(
+        broker=broker,
+        config=cfg,
+        daily_closes_fn=lambda s: list(daily_map[s]),
+        now_fn=lambda: cur_now[0],
+    )
+
+    # 1) Enter CIBR @ $120
+    assert trader.tick()["symbol"] == "CIBR"
+
+    # 2) Drops -8.5% to $109.80 (still > 50MA ~$104) -> triggers R8_HARD_SL, sets same-day cooldown
+    prices["CIBR"] = 109.80
+    r_sl = trader.tick()
+    assert r_sl["action"] == "sell"
+    assert r_sl["symbol"] == "CIBR"
+    assert trader.stop_cooldown_dates.get("CIBR") == "2026-12-28"
+
+    # 3) Same day next tick -> CIBR is in cooldown, so must NOT re-buy CIBR; enters SGOV instead
+    r_next = trader.tick()
+    assert r_next["action"] == "buy"
+    assert r_next["symbol"] == "SGOV"
+
+    # 4) Next trading day -> cooldown expires -> exits SGOV, re-enters CIBR, rallies to $140, then drops -10.5% to $125.3 -> R8_TRAILING_STOP
+    cur_now[0] = datetime(2026, 12, 29, 10, 0, tzinfo=ET)
+    prices["CIBR"] = 120.0
+    assert trader.tick()["action"] == "sell"  # sell SGOV
+    assert trader.tick()["symbol"] == "CIBR"  # buy CIBR @ 120
+
+    prices["CIBR"] = 140.0
+    assert trader.tick()["action"] == "hold"
+    assert trader.peak_price == 140.0
+
+    prices["CIBR"] = 125.30  # -10.5% from 140 peak, still > avg 120 & > 50MA
+    r_ts = trader.tick()
+    assert r_ts["action"] == "sell"
+    assert r_ts["symbol"] == "CIBR"
+    assert "R8_TRAILING_STOP" in trader.trade_log[0]["reason"]
+
+
+def test_s4b_max_capital_usd_cap_protects_remaining_deposit(tmp_path):
+    """Account has $6,495 cash, but max_capital_usd=1500 caps each 1/4 tranche to $375."""
+    soxx = [100 + (i % 3) + i * 0.2 for i in range(25)]
+    prices = {"SOXL": 40.0, "SOXS": 36.0}
+    now_et = datetime(2026, 12, 29, 10, 0, tzinfo=ET)
+
+    def quote_fn(sym: str) -> USQuote:
+        return USQuote(symbol=sym, price=prices[sym], session=detect_us_session(now_et))
+
+    broker = USPaperBroker(
+        initial_cash_usd=6495.0,
+        fee_rate=0.0,
+        state_path=str(tmp_path / "cap_paper.json"),
+        quote_fn=quote_fn,
+        now_fn=lambda: now_et,
+    )
+    cfg = USSoxlConfig(
+        state_path=str(tmp_path / "cap_state.json"),
+        dry_run=True,
+        max_capital_usd=1500.0,
+        regime_refresh_seconds=0,
+    )
+    trader = USSoxlSoxsTrader(
+        broker=broker,
+        config=cfg,
+        daily_closes_fn=lambda sym: list(soxx),
+        now_fn=lambda: now_et,
+    )
+
+    # 1st tranche: 25% of $1,500 = $375 -> int(375 / 40) = 9 shares ($360), NOT 25% of $6,495!
+    r1 = trader.tick()
+    assert r1["action"] == "buy"
+    assert r1["symbol"] == "SOXL"
+    assert r1["quantity"] == 9
+    assert broker.get_account().cash == pytest.approx(6495.0 - 360.0)
+    assert trader.get_status()["rules"]["max_capital_usd"] == 1500.0
+
+
+def test_s4b_trailing_take_profit_rides_trend_and_exits_on_pullback(tmp_path):
+    """With tp_trailing_stop_pct=6.0, +4% activates trailing instead of selling; exits on -6% from peak."""
+    soxx = [100 + (i % 3) + i * 0.2 for i in range(25)]
+    prices = {"SOXL": 50.0, "SOXS": 20.0}
+    now_et = datetime(2026, 12, 29, 10, 0, tzinfo=ET)
+
+    def quote_fn(sym: str) -> USQuote:
+        return USQuote(symbol=sym, price=prices[sym], session=detect_us_session(now_et))
+
+    broker = USPaperBroker(
+        initial_cash_usd=1500.0,
+        fee_rate=0.0,
+        state_path=str(tmp_path / "trail_paper.json"),
+        quote_fn=quote_fn,
+        now_fn=lambda: now_et,
+    )
+    cfg = USSoxlConfig(
+        state_path=str(tmp_path / "trail_state.json"),
+        dry_run=True,
+        tp_pct=4.0,
+        tp_trailing_stop_pct=6.0,
+        regime_refresh_seconds=0,
+    )
+    trader = USSoxlSoxsTrader(
+        broker=broker,
+        config=cfg,
+        daily_closes_fn=lambda sym: list(soxx),
+        now_fn=lambda: now_et,
+    )
+
+    # 1) Enter SOXL @ $50
+    assert trader.tick()["action"] == "buy"
+    assert trader.tp_trail_active is False
+
+    # 2) Rises +5% ($52.50) -> activates trailing stop, does NOT sell yet
+    prices["SOXL"] = 52.50
+    r2 = trader.tick()
+    assert r2["action"] == "hold"
+    assert trader.tp_trail_active is True
+    assert trader.peak_price == 52.50
+
+    # 3) Rides trend up to +20% ($60.00) -> still holds, updates peak
+    prices["SOXL"] = 60.00
+    r3 = trader.tick()
+    assert r3["action"] == "hold"
+    assert trader.peak_price == 60.00
+
+    # 4) Pulls back -6.5% from $60 peak ($56.10) -> TRAILING_TAKE_PROFIT exit (+12.2% locked in!)
+    prices["SOXL"] = 56.10
+    r4 = trader.tick()
+    assert r4["action"] == "sell"
+    assert r4["symbol"] == "SOXL"
+    assert r4["return_pct"] == pytest.approx(12.2, abs=0.1)
+    assert "TRAILING_TAKE_PROFIT" in trader.trade_log[0]["reason"]
+    assert trader.tp_trail_active is False
+
+
+def test_s4b_intraday_5m_entry_filter_and_tp_cooldown(tmp_path):
+    """5m intraday filter blocks overbought spikes & falling knives; TP sets 30m cooldown."""
+    soxx = [100 + (i % 3) + i * 0.2 for i in range(25)]
+    prices = {"SOXL": 50.0, "SOXS": 20.0}
+    cur_now = [datetime(2026, 12, 29, 10, 0, tzinfo=ET)]
+    intraday = [50.0] * 20
+
+    def quote_fn(sym: str) -> USQuote:
+        return USQuote(symbol=sym, price=prices[sym], session=detect_us_session(cur_now[0]))
+
+    broker = USPaperBroker(
+        initial_cash_usd=1500.0,
+        fee_rate=0.0,
+        state_path=str(tmp_path / "intra_paper.json"),
+        quote_fn=quote_fn,
+        now_fn=lambda: cur_now[0],
+    )
+    cfg = USSoxlConfig(
+        state_path=str(tmp_path / "intra_state.json"),
+        dry_run=True,
+        tp_pct=4.0,
+        tp_trailing_stop_pct=6.0,
+        entry_intraday_filter=True,
+        entry_intraday_rsi_max=70.0,
+        cooldown_minutes_after_tp=30,
+        regime_refresh_seconds=0,
+    )
+    trader = USSoxlSoxsTrader(
+        broker=broker,
+        config=cfg,
+        daily_closes_fn=lambda sym: list(soxx),
+        intraday_closes_fn=lambda sym: list(intraday),
+        now_fn=lambda: cur_now[0],
+    )
+
+    # 1) Overbought 5m spike (straight up -> RSI ~100 > 70) -> skipped
+    intraday[:] = [40.0 + i * 0.6 for i in range(20)]
+    r_ob = trader.tick()
+    assert r_ob["action"] == "intraday_overbought_skip"
+
+    # 2) Falling knife (drops below 5m EMA5 and falling candle) -> skipped
+    intraday[:] = [50.0 + (i % 2) * 0.3 for i in range(18)] + [49.0, 47.5]
+    r_fk = trader.tick()
+    assert r_fk["action"] == "intraday_falling_skip"
+
+    # 3) Stabilized rebound (last >= EMA5, healthy RSI) -> enters BUY
+    intraday[:] = [50.0 + (i % 3) * 0.2 for i in range(18)] + [49.9, 50.3]
+    r_ok = trader.tick()
+    assert r_ok["action"] == "buy"
+    assert r_ok["symbol"] == "SOXL"
+
+    # 4) Rally +10% then pull back -6.5% -> TRAILING_TAKE_PROFIT + 30m cooldown active
+    prices["SOXL"] = 55.0
+    assert trader.tick()["action"] == "hold"
+    prices["SOXL"] = 51.40
+    r_tp = trader.tick()
+    assert r_tp["action"] == "sell"
+    assert trader.cooldown_until is not None
+
+    # 5) 10 minutes later -> still in 30m TP cooldown
+    cur_now[0] = cur_now[0] + timedelta(minutes=10)
+    assert trader.tick()["action"] == "cooldown"
+
+    # 6) 35 minutes later -> cooldown expired, re-enters
+    cur_now[0] = cur_now[0] + timedelta(minutes=25)
+    assert trader.tick()["action"] == "buy"
+
+
+def test_toss_broker_get_open_orders_parses_and_filters():
+    from stockbot.broker.tossinvest import TossInvestBroker
+
+    class _FakeClient:
+        market = "US"
+
+        def get(self, path, account=True):
+            assert path == "/api/v1/orders?status=OPEN"
+            assert account is True
+            return {
+                "result": {
+                    "orders": [
+                        {
+                            "orderId": "ORD-1",
+                            "symbol": "LABD",
+                            "side": "BUY",
+                            "quantity": "1",
+                            "filledQuantity": "0",
+                            "price": "5.00",
+                            "status": "OPEN",
+                        },
+                        {
+                            "orderId": "ORD-2",
+                            "symbol": "SOXL",
+                            "side": "SELL",
+                            "quantity": "5",
+                            "filledQuantity": "2",
+                            "price": "40.00",
+                            "status": "OPEN",
+                        },
+                    ]
+                }
+            }
+
+    broker = TossInvestBroker.__new__(TossInvestBroker)
+    broker._client = _FakeClient()
+    broker._quote_fn = None
+
+    all_open = broker.get_open_orders()
+    assert len(all_open) == 2
+    labd_open = broker.get_open_orders("labd")
+    assert len(labd_open) == 1
+    assert labd_open[0]["order_id"] == "ORD-1"
+    assert labd_open[0]["remaining_qty"] == 1.0
+    soxl_open = broker.get_open_orders("SOXL")
+    assert len(soxl_open) == 1
+    assert soxl_open[0]["remaining_qty"] == 3.0
+
+
+def test_us_holiday_calendar_blocks_new_year_and_daytime_eve():
+    from datetime import date
+    from stockbot.broker.kis_us import is_us_market_holiday
+
+    assert is_us_market_holiday(date(2026, 12, 31)) is False
+    assert is_us_market_holiday(date(2027, 1, 1)) is True
+    assert is_us_market_holiday(date(2027, 1, 18)) is True  # MLK Day
+    assert is_us_market_holiday(date(2027, 3, 26)) is True  # Good Friday 2027
+
+    # Dec 31 regular session is OPEN
+    assert detect_us_session(datetime(2026, 12, 31, 11, 0, tzinfo=ET)) == USMarketSession.REGULAR
+    # Dec 31 21:00 ET (= Jan 1 11:00 KST daytime for Jan 1 trading day) MUST be CLOSED
+    assert detect_us_session(datetime(2026, 12, 31, 21, 0, tzinfo=ET)) == USMarketSession.CLOSED
+    # Jan 1 11:00 ET regular hours MUST be CLOSED
+    assert detect_us_session(datetime(2027, 1, 1, 11, 0, tzinfo=ET)) == USMarketSession.CLOSED
+
+
+def test_kis_us_and_toss_shared_disk_token_prevents_duplicate_issuance(tmp_path):
+    from stockbot.tossinvest_client import TossInvestClient
+
+    # 1) KISUSBroker: Process B picks up token refreshed on disk by Process A without calling /oauth2/tokenP
+    kis_tok_path = str(tmp_path / "shared_kis_us.json")
+    kis_token_calls = [0]
+
+    def fake_kis_http(method, url, headers, body):
+        if url.endswith("/oauth2/tokenP"):
+            kis_token_calls[0] += 1
+            return 200, json.dumps({"access_token": f"KIS-TOK-{kis_token_calls[0]}", "expires_in": 86400})
+        return 200, json.dumps({"rt_cd": "0", "output": {"last": "40.0", "base": "39.0", "rate": "2.5", "tvol": "10"}})
+
+    reg_et = datetime(2026, 12, 30, 11, 0, tzinfo=ET)
+    b1 = KISUSBroker(app_key="k1", app_secret="s1", account_no="12345678-01", is_mock=False, token_cache_path=kis_tok_path, http_request_fn=fake_kis_http, now_fn=lambda: reg_et)
+    b2 = KISUSBroker(app_key="k1", app_secret="s1", account_no="12345678-01", is_mock=False, token_cache_path=kis_tok_path, http_request_fn=fake_kis_http, now_fn=lambda: reg_et)
+    # Force b1 & b2 into expired state simultaneously (simulating 23:28:30 KST tonight)
+    b1._token_expires_at = 0.0
+    b2._token_expires_at = 0.0
+    tok1 = b1._ensure_token()
+    tok2 = b2._ensure_token()
+    assert tok1 == tok2 == "KIS-TOK-1"
+    assert kis_token_calls[0] == 1
+
+    # 2) TossInvestClient: 2 instances share single OAuth2 token via disk cache without invalidating each other
+    toss_tok_path = str(tmp_path / "shared_toss.json")
+    toss_token_calls = [0]
+
+    c1 = TossInvestClient(client_id="cid", client_secret="csec", token_cache_path=toss_tok_path)
+    c2 = TossInvestClient(client_id="cid", client_secret="csec", token_cache_path=toss_tok_path)
+
+    def fake_raw_bytes(method, url, payload=None, content_type="application/json", headers=None):
+        if url.endswith("/oauth2/token"):
+            toss_token_calls[0] += 1
+            return {"access_token": f"TOSS-TOK-{toss_token_calls[0]}", "expires_in": 86400}
+        return {"result": []}
+
+    c1._raw_bytes = fake_raw_bytes  # type: ignore[method-assign]
+    c2._raw_bytes = fake_raw_bytes  # type: ignore[method-assign]
+    c1.ensure_token()
+    c2.ensure_token()
+    assert c1._access_token == c2._access_token == "TOSS-TOK-1"
+    assert toss_token_calls[0] == 1
+
+
+def test_toss_broker_openapi_v1_execution_market_filter_and_transition_gap():
+    from stockbot.broker.tossinvest import TossInvestBroker
+
+    posted = []
+
+    class _SpecClient:
+        market = "US"
+
+        def get(self, path, account=True):
+            if path == "/api/v1/holdings":
+                return {
+                    "result": {
+                        "items": [
+                            {"symbol": "005930", "name": "삼성전자", "marketCountry": "KR", "currency": "KRW", "quantity": "10", "averagePurchasePrice": "70000", "lastPrice": "72000"},
+                            {"symbol": "SOXL", "name": "SOXL", "marketCountry": "US", "currency": "USD", "quantity": "5.85", "averagePurchasePrice": "38.35", "lastPrice": "39.10"},
+                        ]
+                    }
+                }
+            if path == "/api/v1/orders?status=OPEN":
+                return {
+                    "result": {
+                        "orders": [
+                            {
+                                "orderId": "TOSS-OPEN-1",
+                                "symbol": "SOXL",
+                                "side": "BUY",
+                                "quantity": "10",
+                                "price": "38.50",
+                                "status": "PARTIAL_FILLED",
+                                "execution": {"filledQuantity": "4", "averageFilledPrice": "38.45"},
+                            }
+                        ]
+                    }
+                }
+            if path == "/api/v1/orders/TOSS-OPEN-1":
+                return {
+                    "result": {
+                        "orderId": "TOSS-OPEN-1",
+                        "status": "FILLED",
+                        "execution": {"filledQuantity": "10", "averageFilledPrice": "38.42"},
+                    }
+                }
+            return {}
+
+        def post(self, path, body=None, account=True):
+            posted.append((path, body))
+            return {"result": {"orderId": "TOSS-NEW-1", "clientOrderId": body.get("clientOrderId")}}
+
+    broker = TossInvestBroker.__new__(TossInvestBroker)
+    broker._client = _SpecClient()
+    broker._quote_fn = None
+
+    # Filters out KR holdings when market="US" and preserves fractional US quantity
+    pos = broker.get_positions()
+    assert "005930" not in pos
+    assert pos["SOXL"].quantity == pytest.approx(5.85)
+
+    # Reads nested execution.filledQuantity (10 - 4 = 6 remaining)
+    open_orders = broker.get_open_orders("SOXL")
+    assert len(open_orders) == 1
+    assert open_orders[0]["remaining_qty"] == pytest.approx(6.0)
+    assert broker.get_order_fill_price("TOSS-OPEN-1") == pytest.approx(38.42)
+
+    # Sends clientOrderId and sets filled_price fallback from limit_price when OrderResponse has only orderId
+    res = broker.place_order(Order(symbol="SOXL", side=Side.BUY, quantity=3, order_type=OrderType.LIMIT, limit_price=38.50))
+    assert res.status == OrderStatus.PENDING
+    assert res.order_id == "TOSS-NEW-1"
+    assert res.filled_price == pytest.approx(38.50)
+    assert posted[-1][1]["clientOrderId"].startswith("sb-")
+
+    # Toss 03:50~04:00 ET daytime transition gap check
+    assert broker.is_toss_daytime_transition_gap(datetime(2026, 12, 30, 3, 55, tzinfo=ET)) is True
+    assert broker.is_toss_daytime_transition_gap(datetime(2026, 12, 30, 3, 45, tzinfo=ET)) is False
+
+
+def test_s4b_trailing_tp_profit_floor_and_realized_pnl_budget_isolation(tmp_path):
+    """Touching +4.2% then reversing must exit at +0.5% floor (not -2.2% loss); realized loss reduces bot budget cap."""
+    soxx = [100 + (i % 3) + i * 0.2 for i in range(25)]
+    prices = {"SOXL": 50.0, "SOXS": 20.0}
+    cur_now = [datetime(2026, 12, 30, 10, 0, tzinfo=ET)]
+
+    broker = USPaperBroker(
+        initial_cash_usd=3000.0,  # Shared $3,000 Toss account across 2 bots
+        fee_rate=0.0,
+        state_path=str(tmp_path / "floor_paper.json"),
+        quote_fn=lambda s: USQuote(symbol=s, price=prices[s], session=USMarketSession.REGULAR),
+        now_fn=lambda: cur_now[0],
+    )
+    cfg = USSoxlConfig(
+        state_path=str(tmp_path / "floor_state.json"),
+        dry_run=True,
+        max_capital_usd=1500.0,
+        tp_pct=4.0,
+        tp_trailing_stop_pct=6.0,
+        regime_refresh_seconds=0,
+    )
+    trader = USSoxlSoxsTrader(broker=broker, config=cfg, daily_closes_fn=lambda _: list(soxx), now_fn=lambda: cur_now[0])
+
+    # Enter 1/4 tranche @ $50 ($375 -> 7 shares)
+    r1 = trader.tick()
+    assert r1["action"] == "buy"
+    assert r1["quantity"] == 7
+
+    # Rises +4.2% ($52.10) -> activates trailing TP
+    prices["SOXL"] = 52.10
+    assert trader.tick()["action"] == "hold"
+    assert trader.tp_trail_active is True
+
+    # Reverses down to $50.20 (+0.40% <= +0.50% floor, whereas -6% from $52.10 would be $48.97 = -2.06% loss!)
+    prices["SOXL"] = 50.20
+    r_exit = trader.tick()
+    assert r_exit["action"] == "sell"
+    assert r_exit["pnl_usd"] > 0
+    assert "TRAILING_TP_PROFIT_FLOOR" in trader.trade_log[0]["reason"]
+
+    # Simulate a -$300 realized SL on this bot: next entry must size off ($1,500 - $300 = $1,200 -> $300/tranche), never stealing sibling bot's $1,500!
+    trader.realized_pnl_usd = -300.0
+    prices["SOXL"] = 50.0
+    r_re = trader.tick()
+    assert r_re["action"] == "buy"
+    assert r_re["quantity"] == 6  # $1,200 / 4 = $300 -> 6 shares @ $50 (not 7!)
+
+
+def test_us_r8_retired_universe_position_rotates_out_and_timeout_fill_race_keeps_cooldown(tmp_path):
+    from stockbot.models import AccountState, Position
+
+    # 1) CIBR was held as active_symbol, then removed from rotation_universe via /qreview approve -> must sell CIBR cleanly
+    soxx_hist = [100.0 + i * 0.4 for i in range(70)]
+    cibr_hist = [100.0 + i * 0.3 for i in range(70)]
+    prices = {"SOXX": soxx_hist[-1], "CIBR": 120.0, "SGOV": 100.0}
+    cur_now = [datetime(2026, 12, 30, 10, 0, tzinfo=ET)]
+
+    paper = USPaperBroker(
+        initial_cash_usd=100.0,
+        fee_rate=0.0,
+        state_path=str(tmp_path / "swap_paper.json"),
+        quote_fn=lambda s: USQuote(symbol=s, price=prices[s], bid=prices[s] - 0.01, ask=prices[s] + 0.01, session=USMarketSession.REGULAR, source="kis_us:NAS"),
+        now_fn=lambda: cur_now[0],
+    )
+    paper._positions["CIBR"] = Position(symbol="CIBR", quantity=5, avg_price=118.0)
+    cfg = USSoxlConfig(
+        strategy_mode="us_1x_r8",
+        rotation_universe=["SOXX"],  # CIBR swapped out!
+        safe_symbol="SGOV",
+        state_path=str(tmp_path / "swap_state.json"),
+        dry_run=True,
+        regime_refresh_seconds=0,
+    )
+    trader = USSoxlSoxsTrader(
+        broker=paper,
+        config=cfg,
+        daily_closes_fn=lambda s: list(soxx_hist if s == "SOXX" else cibr_hist),
+        now_fn=lambda: cur_now[0],
+    )
+    trader.active_symbol = "CIBR"
+    r_swap = trader.tick()
+    assert r_swap["action"] == "sell"
+    assert r_swap["symbol"] == "CIBR"
+    assert "R8_UNIVERSE_SWAP_OUT" in trader.trade_log[0]["reason"]
+
+    # 2) Timeout cancel race on SL sell: cancel fails (409 already-filled), open_orders=[], fresh positions={} -> records sell_filled + cooldown!
+    pos_map = {"SOXS": Position(symbol="SOXS", quantity=10, avg_price=25.0)}
+
+    class RaceFillBroker:
+        def get_account(self):
+            return AccountState(cash=250.0, equity=250.0, currency="USD")
+
+        def get_positions(self, force_refresh=False):
+            if force_refresh:
+                pos_map.clear()
+            return dict(pos_map)
+
+        def get_quote(self, sym):
+            return USQuote(symbol=sym, price=22.5, bid=22.49, ask=22.51, session=USMarketSession.REGULAR, source="kis_us:AMS")
+
+        def place_order(self, order):
+            order.order_id = "RACE-SL-1"
+            order.filled_price = order.limit_price
+            order.status = OrderStatus.PENDING
+            return order
+
+        def cancel_order(self, order_id, **kwargs):
+            raise RuntimeError("HTTP 409: already-filled")
+
+        def get_open_orders(self, symbol=None):
+            return []
+
+        def get_order_fill_price(self, order_id):
+            return 22.48
+
+    soxx_bear = [120 - i * 0.2 + (i % 3) * 1.2 for i in range(25)]
+    soxx_bear[-1] = 115.0
+    t_race = USSoxlSoxsTrader(
+        broker=RaceFillBroker(),
+        config=USSoxlConfig(state_path=str(tmp_path / "race.json"), dry_run=False, pending_order_timeout_seconds=90, regime_refresh_seconds=0),
+        daily_closes_fn=lambda _: soxx_bear,
+        now_fn=lambda: cur_now[0],
+    )
+    assert t_race.tick()["action"] == "sell_pending"
+    cur_now[0] = cur_now[0] + timedelta(seconds=95)
+    r_after = t_race.tick()
+    # Cooldown WAS preserved, so instead of immediately re-buying SOXS, it enters post-SL cooldown!
+    assert r_after["action"] == "cooldown"
+    assert t_race.cooldown_until is not None
+    assert t_race.trade_log[0]["side"] == "sell_filled"
+    assert t_race.trade_log[0]["price"] == pytest.approx(22.48)
+
+
+
+
+
+

@@ -16,12 +16,14 @@ env/
 .env.*
 !.env.example
 !.env.us.example
-.kis_token_cache.json
-.kis_us_token_cache.json
+.kis_token_cache.json*
+.kis_us_token_cache.json*
+.toss_token_cache.json*
 .stockbot_scans.json
 .stockbot_daily_cache.json
 .stockbot_daystate.json
-data/*_state.json
+data/*.json
+data/*.log
 
 # ---- IDE / OS ----
 .idea/

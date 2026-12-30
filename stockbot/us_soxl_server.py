@@ -53,10 +53,16 @@ def load_us_env(path: Optional[str] = None) -> None:
 
 
 class USSoxlRuntime:
-    def __init__(self, trader: USSoxlSoxsTrader, poll_seconds: int = 60) -> None:
+    def __init__(self, trader: USSoxlSoxsTrader, poll_seconds: int = 60, bot_label: str = "") -> None:
         self.log = get_logger()
         self.trader = trader
         self.poll_seconds = max(10, int(poll_seconds))
+        if not bot_label:
+            mode = trader.cfg.strategy_mode
+            pair = "R8" if mode == "us_1x_r8" else f"{trader.cfg.bull_symbol}/{trader.cfg.bear_symbol}"
+            tag = "DRY" if trader.cfg.dry_run else "LIVE"
+            bot_label = f"{pair}:{tag}"
+        self.bot_label = bot_label
         self._stop_evt = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self.last_error: Optional[str] = None
@@ -95,8 +101,8 @@ class USSoxlRuntime:
                 self.log.warning("US SOXL/SOXS tick error (#%d): %s", self.consecutive_errors, exc)
                 if self.consecutive_errors >= 3:
                     self.trader._notify_error_throttled(
-                        "us_tick_err",
-                        f"⚠️ [US BOT] 연속 {self.consecutive_errors}회 틱 오류 발생:\n{str(exc)[:200]}",
+                        f"us_tick_err:{self.bot_label}",
+                        f"⚠️ [US BOT {self.bot_label}] 연속 {self.consecutive_errors}회 틱 오류 발생:\n{str(exc)[:200]}",
                         cooldown_sec=900,
                     )
             self._stop_evt.wait(self.poll_seconds)
@@ -202,24 +208,102 @@ def create_server(runtime: USSoxlRuntime, host: str = "127.0.0.1", port: int = 8
     return server
 
 
-def build_trader_from_env() -> USSoxlSoxsTrader:
-    load_us_env()
-    cfg = USSoxlConfig.from_env()
-    if cfg.dry_run:
-        quote_fn = None
+def _build_quote_fn(broker_kind: str, shared_toss_broker: Optional[Any] = None) -> Optional[Any]:
+    """Build 3-tier US live quote function: KIS (bid/ask) -> Toss API -> Yahoo."""
+    log = get_logger()
+    quote_source = os.getenv("US_QUOTE_SOURCE", broker_kind).strip().lower()
+
+    kis_q = None
+    if quote_source == "kis":
+        if not os.getenv("US_KIS_APP_KEY", "").strip():
+            # Load only KIS quote credentials from .env.us without overwriting bot settings
+            if os.path.exists(".env.us"):
+                with open(".env.us", "r", encoding="utf-8") as f:
+                    for raw in f:
+                        line = raw.strip()
+                        if not line or line.startswith("#") or "=" not in line:
+                            continue
+                        k, v = line.split("=", 1)
+                        k = k.strip()
+                        if k in ("US_KIS_APP_KEY", "US_KIS_APP_SECRET", "US_KIS_ACCOUNT_NO", "US_KIS_ACCOUNT_PRDT_CD", "US_KIS_IS_MOCK", "US_KIS_TOKEN_CACHE_PATH"):
+                            v = v.strip().strip('"').strip("'").split(" #", 1)[0].strip()
+                            os.environ.setdefault(k, v)
         if os.getenv("US_KIS_APP_KEY", "").strip() and os.getenv("US_KIS_APP_SECRET", "").strip():
             is_mock_q = os.getenv("US_KIS_IS_MOCK", "false").strip().lower() in ("1", "true", "yes", "on")
             kis_q = KISUSBroker(
                 is_mock=is_mock_q,
                 token_cache_path=os.getenv("US_KIS_TOKEN_CACHE_PATH", ".kis_us_token_cache.json"),
             )
-            quote_fn = kis_q.get_quote
+
+    toss_q = shared_toss_broker
+    if toss_q is None and (broker_kind in ("toss", "tossinvest") or quote_source in ("toss", "tossinvest")):
+        if not os.getenv("TOSSEST_CLIENT_ID"):
+            load_us_env(".env")
+        if os.getenv("TOSSEST_CLIENT_ID", "").strip() and os.getenv("TOSSEST_CLIENT_SECRET", "").strip():
+            from .broker.tossinvest import TossInvestBroker
+
+            toss_q = TossInvestBroker(market="US")
+
+    if kis_q is None and toss_q is None:
+        return None
+
+    from .broker.kis_us import fetch_yahoo_us_quote
+
+    def _quote(sym: str) -> Any:
+        if kis_q is not None:
+            try:
+                q = kis_q.get_quote(sym)
+                if q and q.price > 0:
+                    return q
+            except Exception as exc:
+                log.warning("KIS quote failed for %s -> fallback: %s", sym, exc)
+        if toss_q is not None:
+            try:
+                return toss_q.get_toss_quote(sym)
+            except Exception as exc:
+                log.warning("Toss quote failed for %s -> Yahoo fallback: %s", sym, exc)
+        return fetch_yahoo_us_quote(sym)
+
+    return _quote
+
+
+def _inherit_keys_from_file(path: str, allowed_keys: tuple[str, ...]) -> None:
+    if not path or not os.path.exists(path):
+        return
+    with open(path, "r", encoding="utf-8") as f:
+        for raw in f:
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k = k.strip()
+            if k not in allowed_keys:
+                continue
+            v = v.strip().strip('"').strip("'").split(" #", 1)[0].strip()
+            if v and not os.getenv(k, "").strip():
+                os.environ[k] = v
+
+
+def build_trader_from_env() -> USSoxlSoxsTrader:
+    load_us_env()
+    _inherit_keys_from_file(".env.us", ("US_TELEGRAM_BOT_TOKEN", "US_TELEGRAM_CHAT_ID"))
+    cfg = USSoxlConfig.from_env()
+    broker_kind = os.getenv("US_BROKER", "kis").strip().lower()
+    if cfg.dry_run:
+        quote_fn = _build_quote_fn(broker_kind)
         broker: Any = USPaperBroker(
             initial_cash_usd=float(os.getenv("US_INITIAL_CASH_USD", "10000")),
             fee_rate=float(os.getenv("US_PAPER_FEE_RATE", "0.0007")),
             state_path=os.getenv("US_PAPER_STATE_PATH", "data/us_soxl_paper_state.json"),
             quote_fn=quote_fn,
         )
+    elif broker_kind in ("toss", "tossinvest"):
+        if not os.getenv("TOSSEST_CLIENT_ID"):
+            load_us_env(".env")
+        from .broker.tossinvest import TossInvestBroker
+
+        broker = TossInvestBroker(market="US")
+        broker._quote_fn = _build_quote_fn(broker_kind, shared_toss_broker=broker)
     else:
         is_mock = os.getenv("US_KIS_IS_MOCK", "true").strip().lower() in ("1", "true", "yes", "on")
         broker = KISUSBroker(
@@ -235,8 +319,10 @@ def main() -> None:
     host = os.getenv("US_HOST", "127.0.0.1")
     port = int(os.getenv("US_PORT", "8502"))
     poll = int(os.getenv("US_POLL_SECONDS", "60"))
-
-    runtime = USSoxlRuntime(trader=trader, poll_seconds=poll)
+    mode = trader.cfg.strategy_mode
+    pair = "R8" if mode == "us_1x_r8" else f"{trader.cfg.bull_symbol}/{trader.cfg.bear_symbol}"
+    tag = "DRY" if trader.cfg.dry_run else "LIVE"
+    runtime = USSoxlRuntime(trader=trader, poll_seconds=poll, bot_label=f"{pair}:{port}:{tag}")
     runtime.start()
     server = create_server(runtime, host=host, port=port)
 

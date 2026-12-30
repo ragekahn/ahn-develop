@@ -40,6 +40,7 @@ from .broker.kis_us import (
     USQuote,
     detect_us_session,
     fetch_yahoo_daily_closes,
+    fetch_yahoo_daily_closes_with_dates,
 )
 from .http_utils import urlopen as _urlopen
 from .logger import get_logger
@@ -59,6 +60,28 @@ def _calc_ema_last(vals: List[float], period: int) -> float:
     for v in vals[1:]:
         ema = float(v) * k + ema * (1.0 - k)
     return round(ema, 4)
+
+
+def fetch_yahoo_intraday_closes(
+    symbol: str, interval: str = "5m", range_str: str = "2d", timeout: float = 10.0
+) -> List[float]:
+    """Fetch recent intraday (default 5-minute, incl. pre/post) closes from Yahoo Finance."""
+    url = (
+        f"https://query1.finance.yahoo.com/v8/finance/chart/{urllib.parse.quote(symbol)}"
+        f"?range={range_str}&interval={interval}&includePrePost=true"
+    )
+    req = urllib.request.Request(url, headers={"User-Agent": _USER_AGENT})
+    with _urlopen(req, timeout=timeout) as resp:
+        payload = json.loads(resp.read().decode("utf-8"))
+    res = (payload.get("chart") or {}).get("result") or []
+    if not res:
+        raise RuntimeError(f"Intraday bars empty for {symbol}")
+    closes = [
+        float(c)
+        for c in (((res[0].get("indicators") or {}).get("quote") or [{}])[0].get("close") or [])
+        if c is not None and c > 0
+    ]
+    return closes
 
 
 def fetch_live_proxy_snapshot(symbol: str = "BTC-USD", timeout: float = 12.0) -> Dict[str, Any]:
@@ -125,6 +148,8 @@ class USSoxlConfig:
     rotation_ma_days: int = 50
     rotation_rebalance_days: int = 10
     rotation_overheat_21d_pct: float = 35.0
+    r8_hard_sl_pct: float = 8.0
+    r8_trailing_stop_pct: float = 10.0
     start_date: str = ""  # Optional YYYY-MM-DD (ET) before which trading waits
     live_proxy_symbol: str = "BTC-USD"
     ai_model: str = "Gemini Carbon (Low)"
@@ -137,12 +162,16 @@ class USSoxlConfig:
     rsi_overbought: float = 72.0
     rsi_oversold: float = 30.0
     tp_pct: float = 4.0
+    tp_trailing_stop_pct: float = 0.0  # >0: activate trailing stop after +tp_pct instead of fixed TP
     dca_step_pct: float = 5.0
     max_tranches_bull: int = 4
     max_tranches_bear: int = 3
     hard_sl_bull_pct: float = 10.0
     hard_sl_bear_pct: float = 8.0
     cooldown_minutes_after_sl: int = 120
+    cooldown_minutes_after_tp: int = 0
+    entry_intraday_filter: bool = False
+    entry_intraday_rsi_max: float = 70.0
     pending_order_timeout_seconds: int = 90
     max_spread_pct: float = 0.40
     allow_daytime: bool = True
@@ -151,6 +180,7 @@ class USSoxlConfig:
     regime_refresh_seconds: int = 1800
     state_path: str = "data/us_soxl_state.json"
     dry_run: bool = True
+    max_capital_usd: float = 0.0  # Optional per-bot USD budget cap (0 = unlimited)
     telegram_bot_token: str = ""
     telegram_chat_id: str = ""
 
@@ -178,6 +208,8 @@ class USSoxlConfig:
             rotation_ma_days=int(os.getenv("US_ROTATION_MA_DAYS", "50")),
             rotation_rebalance_days=int(os.getenv("US_ROTATION_REBALANCE_DAYS", "10")),
             rotation_overheat_21d_pct=float(os.getenv("US_ROTATION_OVERHEAT_21D_PCT", "35.0")),
+            r8_hard_sl_pct=float(os.getenv("US_R8_HARD_SL_PCT", "8.0")),
+            r8_trailing_stop_pct=float(os.getenv("US_R8_TRAILING_STOP_PCT", "10.0")),
             start_date=os.getenv("US_START_DATE", "").strip(),
             live_proxy_symbol=os.getenv("US_LIVE_PROXY_SYMBOL", "BTC-USD").strip().upper(),
             ai_model=os.getenv("US_AI_MODEL", "Gemini Carbon (Low)").strip(),
@@ -190,12 +222,16 @@ class USSoxlConfig:
             rsi_overbought=float(os.getenv("US_RSI_OVERBOUGHT", "72.0")),
             rsi_oversold=float(os.getenv("US_RSI_OVERSOLD", "30.0")),
             tp_pct=float(os.getenv("US_TP_PCT", "4.0")),
+            tp_trailing_stop_pct=float(os.getenv("US_TP_TRAILING_STOP_PCT", "0.0") or "0.0"),
             dca_step_pct=float(os.getenv("US_DCA_STEP_PCT", "5.0")),
             max_tranches_bull=int(os.getenv("US_MAX_TRANCHES_BULL", "4")),
             max_tranches_bear=int(os.getenv("US_MAX_TRANCHES_BEAR", "3")),
             hard_sl_bull_pct=float(os.getenv("US_HARD_SL_BULL_PCT", "10.0")),
             hard_sl_bear_pct=float(os.getenv("US_HARD_SL_BEAR_PCT", "8.0")),
             cooldown_minutes_after_sl=int(os.getenv("US_COOLDOWN_MINUTES_AFTER_SL", "120")),
+            cooldown_minutes_after_tp=int(os.getenv("US_COOLDOWN_MINUTES_AFTER_TP", "0") or "0"),
+            entry_intraday_filter=_bool("US_ENTRY_INTRADAY_FILTER", False),
+            entry_intraday_rsi_max=float(os.getenv("US_ENTRY_INTRADAY_RSI_MAX", "70.0") or "70.0"),
             pending_order_timeout_seconds=int(os.getenv("US_PENDING_ORDER_TIMEOUT_SECONDS", "90")),
             max_spread_pct=float(os.getenv("US_MAX_SPREAD_PCT", "0.40")),
             allow_daytime=_bool("US_ALLOW_DAYTIME", True),
@@ -204,6 +240,7 @@ class USSoxlConfig:
             regime_refresh_seconds=int(os.getenv("US_REGIME_REFRESH_SECONDS", "1800")),
             state_path=os.getenv("US_STATE_PATH", "data/us_soxl_state.json").strip(),
             dry_run=_bool("US_DRY_RUN", True),
+            max_capital_usd=float(os.getenv("US_MAX_CAPITAL_USD", "0") or "0"),
             telegram_bot_token=os.getenv("US_TELEGRAM_BOT_TOKEN", "").strip(),
             telegram_chat_id=os.getenv("US_TELEGRAM_CHAT_ID", "").strip(),
         )
@@ -250,6 +287,7 @@ class USSoxlSoxsTrader:
         broker: Any,
         config: Optional[USSoxlConfig] = None,
         daily_closes_fn: Optional[Callable[[str], List[float]]] = None,
+        intraday_closes_fn: Optional[Callable[[str], List[float]]] = None,
         live_proxy_fn: Optional[Callable[[str], Dict[str, Any]]] = None,
         ai_eval_fn: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
         now_fn: Optional[Callable[[], datetime]] = None,
@@ -258,7 +296,10 @@ class USSoxlSoxsTrader:
         self.broker = broker
         self.cfg = config or USSoxlConfig.from_env()
         default_range = "6mo" if self.cfg.strategy_mode == "us_1x_r8" else "3mo"
+        self._default_daily_range = default_range
+        self._uses_default_daily = daily_closes_fn is None
         self._daily_closes_fn = daily_closes_fn or (lambda sym: fetch_yahoo_daily_closes(sym, range_str=default_range))
+        self._intraday_closes_fn = intraday_closes_fn or (lambda sym: fetch_yahoo_intraday_closes(sym, interval="5m", range_str="2d"))
         self._live_proxy_fn = live_proxy_fn or fetch_live_proxy_snapshot
         self._ai_eval_fn = ai_eval_fn
         self._now_fn = now_fn or (lambda: datetime.now(_ET))
@@ -267,8 +308,12 @@ class USSoxlSoxsTrader:
         # Persisted trading state
         self.tranches: int = 0
         self.last_buy_price: float = 0.0
+        self.peak_price: float = 0.0
+        self.tp_trail_active: bool = False
+        self.realized_pnl_usd: float = 0.0
         self.active_symbol: Optional[str] = None
         self.held_dates: List[str] = []
+        self.stop_cooldown_dates: Dict[str, str] = {}
         self.cooldown_until: Optional[str] = None
         self.pending_order: Optional[Dict[str, Any]] = None
         self.unfilled_retry_count: int = 0
@@ -281,7 +326,7 @@ class USSoxlSoxsTrader:
         # Cached daily regime & live AI momentum decision
         self._regime: Optional[RegimeSnapshot] = None
         self._regime_fetched_ts: float = 0.0
-        self._rotation_daily_cache: Dict[str, tuple[float, List[float]]] = {}
+        self._rotation_daily_cache: Dict[str, tuple[float, List[float], Optional[str]]] = {}
         self._ai_decision: Optional[Dict[str, Any]] = None
         self._ai_fetched_ts: float = 0.0
         self._last_proxy: Optional[Dict[str, Any]] = None
@@ -298,13 +343,29 @@ class USSoxlSoxsTrader:
                 data = json.load(f)
             self.tranches = int(data.get("tranches", 0))
             self.last_buy_price = float(data.get("last_buy_price", 0.0))
+            self.peak_price = float(data.get("peak_price", 0.0))
+            self.tp_trail_active = bool(data.get("tp_trail_active", False))
             self.active_symbol = data.get("active_symbol")
             self.held_dates = list(data.get("held_dates", []))[-60:]
+            self.stop_cooldown_dates = dict(data.get("stop_cooldown_dates") or {})
             self.cooldown_until = data.get("cooldown_until")
             self.pending_order = data.get("pending_order")
             self.unfilled_retry_count = int(data.get("unfilled_retry_count", 0))
             self.paused = bool(data.get("paused", False))
             self.trade_log = list(data.get("trade_log", []))[-200:]
+            if "realized_pnl_usd" in data and data["realized_pnl_usd"] is not None:
+                self.realized_pnl_usd = float(data["realized_pnl_usd"])
+            else:
+                self.realized_pnl_usd = round(
+                    sum(
+                        float(t["pnl_usd"])
+                        for t in self.trade_log
+                        if isinstance(t, dict)
+                        and t.get("pnl_usd") is not None
+                        and not str(t.get("reason") or "").startswith("[PENDING]")
+                    ),
+                    4,
+                )
             self.last_event = str(data.get("last_event", "Restored"))
         except Exception as exc:
             self.log.warning("Failed to load US SOXL state: %s", exc)
@@ -315,8 +376,12 @@ class USSoxlSoxsTrader:
         payload = {
             "tranches": self.tranches,
             "last_buy_price": round(self.last_buy_price, 4),
+            "peak_price": round(self.peak_price, 4),
+            "tp_trail_active": self.tp_trail_active,
+            "realized_pnl_usd": round(self.realized_pnl_usd, 4),
             "active_symbol": self.active_symbol,
             "held_dates": self.held_dates[-60:],
+            "stop_cooldown_dates": self.stop_cooldown_dates,
             "cooldown_until": self.cooldown_until,
             "pending_order": self.pending_order,
             "unfilled_retry_count": self.unfilled_retry_count,
@@ -341,6 +406,9 @@ class USSoxlSoxsTrader:
             self.active_symbol = None
             self.tranches = 0
             self.last_buy_price = 0.0
+            self.peak_price = 0.0
+            self.tp_trail_active = False
+            self.realized_pnl_usd = 0.0
             self.cooldown_until = None
             self.pending_order = None
             self.unfilled_retry_count = 0
@@ -604,6 +672,8 @@ class USSoxlSoxsTrader:
         pnl_usd: Optional[float] = None,
         return_pct: Optional[float] = None,
     ) -> None:
+        if pnl_usd is not None and side in ("sell", "sell_filled") and not reason.startswith("[PENDING]"):
+            self.realized_pnl_usd = round(self.realized_pnl_usd + float(pnl_usd), 4)
         entry = {
             "timestamp": self._now_fn().astimezone(_KST).isoformat(),
             "symbol": symbol,
@@ -629,8 +699,14 @@ class USSoxlSoxsTrader:
             syms = list(self.cfg.rotation_universe)
             if self.cfg.safe_symbol and self.cfg.safe_symbol not in syms:
                 syms.append(self.cfg.safe_symbol)
+            # Keep tracking active_symbol even after a quarterly universe swap so held shares are never orphaned
+            if self.active_symbol and self.active_symbol not in syms:
+                syms.append(self.active_symbol)
             return syms
-        return [self.cfg.bull_symbol, self.cfg.bear_symbol]
+        syms = [self.cfg.bull_symbol, self.cfg.bear_symbol]
+        if self.active_symbol and self.active_symbol not in syms:
+            syms.append(self.active_symbol)
+        return syms
 
     # -- Core Evaluation Tick --------------------------------------------
     def tick(self) -> Dict[str, Any]:
@@ -659,6 +735,16 @@ class USSoxlSoxsTrader:
                 self._save_state()
                 return {"action": "closed", "session": session.value}
 
+            if (
+                not self.cfg.dry_run
+                and session == USMarketSession.US_DAYTIME
+                and getattr(self.broker, "is_toss_broker", False)
+                and hasattr(self.broker, "is_toss_daytime_transition_gap")
+                and self.broker.is_toss_daytime_transition_gap(now)
+            ):
+                self.last_event = "Toss US day-market transition window (03:50~04:00 ET)"
+                return {"action": "closed", "session": session.value, "reason": "toss_daytime_transition"}
+
             account = self.broker.get_account()
             positions = self.broker.get_positions()
 
@@ -669,6 +755,9 @@ class USSoxlSoxsTrader:
                 if pend_res is not None:
                     self._save_state()
                     return pend_res
+                # Pending order just filled -> refresh account & positions snapshot for remainder of tick
+                account = self.broker.get_account()
+                positions = self.broker.get_positions()
 
             # Filter only managed symbols for the active strategy
             managed = self._managed_symbols()
@@ -679,11 +768,18 @@ class USSoxlSoxsTrader:
             if len(held_syms) > 1:
                 self.log.warning("US_SOXL_TRADER holding multiple managed symbols simultaneously: %s", held_syms)
 
+            # Prune expired per-symbol stop cooldowns from prior ET dates
+            self.stop_cooldown_dates = {
+                s: d for s, d in self.stop_cooldown_dates.items() if d == today_et
+            }
+
             # Sync internal tranche/held_dates state if broker position changed externally
             if not held_syms:
                 self.active_symbol = None
                 self.tranches = 0
                 self.last_buy_price = 0.0
+                self.peak_price = 0.0
+                self.tp_trail_active = False
                 self.held_dates = []
             else:
                 sym = held_syms[0]
@@ -692,11 +788,15 @@ class USSoxlSoxsTrader:
                     self.active_symbol = sym
                     self.tranches = 1
                     self.last_buy_price = pos.avg_price
+                    self.peak_price = pos.avg_price
+                    self.tp_trail_active = False
                     self.held_dates = [today_et]
                 else:
                     if self.tranches <= 0:
                         self.tranches = 1
                         self.last_buy_price = pos.avg_price
+                    if self.peak_price <= 0:
+                        self.peak_price = pos.avg_price
                     if today_et not in self.held_dates:
                         self.held_dates.append(today_et)
 
@@ -774,11 +874,44 @@ class USSoxlSoxsTrader:
                         "regime": regime.regime,
                     }
 
-                # 1a. Take Profit (+4.0%)
-                if ret_pct >= self.cfg.tp_pct:
+                # 1a. Take Profit: fixed (+tp_pct) OR trailing stop after +tp_pct
+                if self.peak_price <= 0:
+                    self.peak_price = max(pos.avg_price, px)
+                elif px > self.peak_price:
+                    self.peak_price = px
+                dd_from_peak = ((px / self.peak_price) - 1.0) * 100.0 if self.peak_price > 0 else 0.0
+
+                if self.cfg.tp_trailing_stop_pct > 0:
+                    if ret_pct >= self.cfg.tp_pct:
+                        self.tp_trail_active = True
+                    if self.tp_trail_active:
+                        tp_floor_pct = min(0.5, self.cfg.tp_pct * 0.25)
+                        if dd_from_peak <= -self.cfg.tp_trailing_stop_pct:
+                            res = self._execute_sell(
+                                sym, pos, px, session,
+                                f"TRAILING_TAKE_PROFIT (고점 ${self.peak_price:.2f} 대비 {dd_from_peak:+.2f}% <= -{self.cfg.tp_trailing_stop_pct:.1f}%, 수익률 {ret_pct:+.2f}%)",
+                                cooldown_minutes=self.cfg.cooldown_minutes_after_tp,
+                                now=now,
+                                bid_price=quote.bid,
+                            )
+                            self._save_state()
+                            return res
+                        if ret_pct <= tp_floor_pct:
+                            res = self._execute_sell(
+                                sym, pos, px, session,
+                                f"TRAILING_TP_PROFIT_FLOOR (익절활성 +{self.cfg.tp_pct:.1f}% 도달 후 반락 -> 수익보존 {ret_pct:+.2f}% <= +{tp_floor_pct:.2f}%, 고점 ${self.peak_price:.2f})",
+                                cooldown_minutes=self.cfg.cooldown_minutes_after_tp,
+                                now=now,
+                                bid_price=quote.bid,
+                            )
+                            self._save_state()
+                            return res
+                elif ret_pct >= self.cfg.tp_pct:
                     res = self._execute_sell(
                         sym, pos, px, session,
                         f"TAKE_PROFIT ({ret_pct:+.2f}% >= +{self.cfg.tp_pct:.1f}%)",
+                        cooldown_minutes=self.cfg.cooldown_minutes_after_tp,
+                        now=now,
                         bid_price=quote.bid,
                     )
                     self._save_state()
@@ -851,6 +984,11 @@ class USSoxlSoxsTrader:
                 self._save_state()
                 return skip_res
 
+            intraday_skip = self._check_intraday_entry_filter(target)
+            if intraday_skip is not None:
+                self._save_state()
+                return intraday_skip
+
             max_t = self._max_tranches_for(target)
             res = self._execute_buy(
                 target,
@@ -868,7 +1006,12 @@ class USSoxlSoxsTrader:
     def _check_entry_quote_safety(
         self, sym: str, quote: USQuote, session: USMarketSession, label: str
     ) -> Optional[Dict[str, Any]]:
-        if not self.cfg.dry_run and session != USMarketSession.REGULAR and quote.source.startswith("yahoo"):
+        if (
+            not self.cfg.dry_run
+            and session != USMarketSession.REGULAR
+            and quote.source.startswith("yahoo")
+            and not getattr(self.broker, "allow_yahoo_extended_quotes", False)
+        ):
             self.last_event = f"{label} skipped ({sym} stale Yahoo fallback in {session.value})"
             return {"action": "stale_quote_skip", "symbol": sym, "source": quote.source}
         if quote.spread_pct > self.cfg.max_spread_pct:
@@ -876,28 +1019,88 @@ class USSoxlSoxsTrader:
             return {"action": "spread_skip", "symbol": sym, "spread_pct": quote.spread_pct}
         return None
 
+    def _check_intraday_entry_filter(self, sym: str) -> Optional[Dict[str, Any]]:
+        """Guard 1st entry against 5m RSI overbought spikes and falling-knife candles."""
+        if not self.cfg.entry_intraday_filter:
+            return None
+        try:
+            closes = self._intraday_closes_fn(sym)
+        except Exception as exc:
+            self.log.warning("US 5m intraday filter fetch failed for %s (allowing entry): %s", sym, exc)
+            return None
+        if len(closes) < 16:
+            return None
+        rsi_5m = compute_rsi(closes[-60:], 14)
+        ema5_5m = _calc_ema_last(closes[-30:], 5)
+        last_px = float(closes[-1])
+        prev_px = float(closes[-2])
+        if rsi_5m > self.cfg.entry_intraday_rsi_max:
+            self.last_event = (
+                f"Entry wait ({sym} 5분봉 과열 RSI {rsi_5m:.1f} > {self.cfg.entry_intraday_rsi_max:.0f})"
+            )
+            return {"action": "intraday_overbought_skip", "symbol": sym, "rsi_5m": rsi_5m}
+        if last_px < ema5_5m and last_px < prev_px:
+            self.last_event = (
+                f"Entry wait ({sym} 5분봉 하락 칼날: ${last_px:.2f} < EMA5 ${ema5_5m:.2f}, RSI {rsi_5m:.1f})"
+            )
+            return {
+                "action": "intraday_falling_skip",
+                "symbol": sym,
+                "price_5m": last_px,
+                "ema5_5m": ema5_5m,
+                "rsi_5m": rsi_5m,
+            }
+        return None
+
     # -- US 1x R8 Volatility-Adjusted Dual-Momentum Rotation -------------
-    def _get_rotation_daily_closes(self, symbol: str) -> List[float]:
+    def _get_rotation_daily_closes_and_last_date(
+        self, symbol: str
+    ) -> tuple[List[float], Optional[str]]:
         now_ts = time.time()
         cached = self._rotation_daily_cache.get(symbol)
         if cached and (now_ts - cached[0]) < self.cfg.regime_refresh_seconds:
-            return cached[1]
-        closes = self._daily_closes_fn(symbol)
-        self._rotation_daily_cache[symbol] = (now_ts, closes)
+            return cached[1], cached[2]
+        if self._uses_default_daily:
+            pairs = fetch_yahoo_daily_closes_with_dates(symbol, range_str=self._default_daily_range)
+            closes = [c for _, c in pairs]
+            last_dt = pairs[-1][0] if pairs else None
+        else:
+            closes = self._daily_closes_fn(symbol)
+            last_dt = None
+        self._rotation_daily_cache[symbol] = (now_ts, closes, last_dt)
+        return closes, last_dt
+
+    def _get_rotation_daily_closes(self, symbol: str) -> List[float]:
+        closes, _ = self._get_rotation_daily_closes_and_last_date(symbol)
         return closes
 
-    def score_us_1x_r8(self) -> List[Dict[str, Any]]:
+    def score_us_1x_r8(self, today_et: Optional[str] = None) -> List[Dict[str, Any]]:
         """Score the balanced 1x US sector ETF universe using vol-adjusted 1m+3m momentum."""
         rankings: List[Dict[str, Any]] = []
         ma_n = max(10, int(self.cfg.rotation_ma_days))
-        for sym in self.cfg.rotation_universe:
+        ref_today = today_et or self._now_fn().astimezone(_ET).strftime("%Y-%m-%d")
+        active_univ = list(self.cfg.rotation_universe)
+        eval_syms = list(active_univ)
+        if (
+            self.active_symbol
+            and self.active_symbol not in eval_syms
+            and self.active_symbol != self.cfg.safe_symbol
+        ):
+            eval_syms.append(self.active_symbol)
+        for sym in eval_syms:
+            in_universe = sym in active_univ
             try:
-                hist = self._get_rotation_daily_closes(sym)
+                hist, last_dt = self._get_rotation_daily_closes_and_last_date(sym)
                 quote: USQuote = self.broker.get_quote(sym)
                 live_px = quote.price
-                if live_px <= 0 or len(hist) < max(ma_n, 64):
+                if live_px <= 0:
                     continue
-                series = list(hist[:-1]) + [live_px]
+                if last_dt is None or last_dt == ref_today:
+                    series = list(hist[:-1]) + [live_px]
+                else:
+                    series = list(hist) + [live_px]
+                if len(series) < max(ma_n, 64):
+                    continue
                 ma_val = sum(series[-ma_n:]) / ma_n
                 r21 = ((live_px / series[-22]) - 1.0) * 100.0
                 r63 = ((live_px / series[-64]) - 1.0) * 100.0
@@ -910,6 +1113,8 @@ class USSoxlSoxsTrader:
                 score = (blend_mom / 100.0) / vol20
 
                 reasons: List[str] = []
+                if not in_universe:
+                    reasons.append("유니버스 교체 제외(청산 대상)")
                 if live_px < ma_val:
                     reasons.append(f"{ma_n}MA 이탈(${live_px:.2f}<${ma_val:.2f})")
                 if blend_mom <= 0:
@@ -934,7 +1139,7 @@ class USSoxlSoxsTrader:
             except Exception as exc:
                 self.log.warning("US 1x R8 score failed for %s: %s", sym, exc)
         rankings.sort(key=lambda x: (x["eligible"], x["score"]), reverse=True)
-        self.last_rankings = rankings
+        self.last_rankings = [r for r in rankings if r["symbol"] in active_univ]
         return rankings
 
     def _tick_us_1x_r8(
@@ -946,9 +1151,12 @@ class USSoxlSoxsTrader:
         positions: Dict[str, Position],
         held_syms: List[str],
     ) -> Dict[str, Any]:
-        rankings = self.score_us_1x_r8()
+        rankings = self.score_us_1x_r8(today_et=today_et)
         rank_map = {r["symbol"]: r for r in rankings}
-        eligible = [r for r in rankings if r["eligible"]]
+        eligible = [
+            r for r in rankings
+            if r["eligible"] and self.stop_cooldown_dates.get(r["symbol"]) != today_et
+        ]
         top1 = eligible[0] if eligible else None
         safe_sym = self.cfg.safe_symbol
 
@@ -974,7 +1182,18 @@ class USSoxlSoxsTrader:
                 self._save_state()
                 return {"action": "hold_safe", "session": session.value, "symbol": sym, "price": q.price}
 
-            # Holding an offensive sector ETF
+            # Holding an offensive sector ETF (including any retired symbol after quarterly universe swap)
+            if sym not in self.cfg.rotation_universe:
+                q_out = self.broker.get_quote(sym)
+                next_dest = top1["symbol"] if top1 is not None else (safe_sym or "CASH")
+                res = self._execute_sell(
+                    sym, pos, q_out.price, session,
+                    f"R8_UNIVERSE_SWAP_OUT ({sym} 유니버스 제외 -> {next_dest} 교체 청산)",
+                    bid_price=q_out.bid,
+                )
+                self._save_state()
+                return res
+
             sc = rank_map.get(sym)
             if sc is None:
                 self.last_event = f"HOLD {sym}: score unavailable, skipping exit evaluation"
@@ -985,19 +1204,49 @@ class USSoxlSoxsTrader:
             bid = float(sc["bid"])
             ma_val = float(sc["ma50"])
             ret_pct = ((px - pos.avg_price) / pos.avg_price * 100.0) if pos.avg_price > 0 else 0.0
+            if self.peak_price <= 0:
+                self.peak_price = max(pos.avg_price, px)
+            elif px > self.peak_price:
+                self.peak_price = px
+            dd_from_peak = ((px / self.peak_price) - 1.0) * 100.0 if self.peak_price > 0 else 0.0
 
-            # 1a. Immediate exit on 50MA trend break
+            # 1a. Hard Stop-Loss (protects against sharp drawdowns when far above 50MA)
+            if self.cfg.r8_hard_sl_pct > 0 and ret_pct <= -self.cfg.r8_hard_sl_pct:
+                res = self._execute_sell(
+                    sym, pos, px, session,
+                    f"R8_HARD_SL (평단 ${pos.avg_price:.2f} 대비 {ret_pct:+.2f}% <= -{self.cfg.r8_hard_sl_pct:.1f}%)",
+                    bid_price=bid,
+                    is_urgent_exit=True,
+                    cooldown_today=today_et,
+                )
+                self._save_state()
+                return res
+
+            # 1b. Trailing Stop from peak price
+            if self.cfg.r8_trailing_stop_pct > 0 and dd_from_peak <= -self.cfg.r8_trailing_stop_pct:
+                res = self._execute_sell(
+                    sym, pos, px, session,
+                    f"R8_TRAILING_STOP (고점 ${self.peak_price:.2f} 대비 {dd_from_peak:+.2f}% <= -{self.cfg.r8_trailing_stop_pct:.1f}%)",
+                    bid_price=bid,
+                    is_urgent_exit=True,
+                    cooldown_today=today_et,
+                )
+                self._save_state()
+                return res
+
+            # 1c. Immediate exit on 50MA trend break
             if px < ma_val:
                 res = self._execute_sell(
                     sym, pos, px, session,
                     f"R8_MA{self.cfg.rotation_ma_days}_BREAK (${px:.2f} < MA{self.cfg.rotation_ma_days} ${ma_val:.2f})",
                     bid_price=bid,
                     is_urgent_exit=True,
+                    cooldown_today=today_et,
                 )
                 self._save_state()
                 return res
 
-            # 1b. Periodic rotation after holding >= rotation_rebalance_days (default 10 trading days)
+            # 1d. Periodic rotation after holding >= rotation_rebalance_days (default 10 trading days)
             if len(self.held_dates) >= self.cfg.rotation_rebalance_days:
                 if top1 is None:
                     res = self._execute_sell(
@@ -1018,7 +1267,7 @@ class USSoxlSoxsTrader:
 
             self.last_event = (
                 f"HOLD {sym} {int(pos.quantity)}주 @ ${px:.2f} (평단 ${pos.avg_price:.2f}, {ret_pct:+.2f}%, "
-                f"MA{self.cfg.rotation_ma_days} ${ma_val:.2f}, {len(self.held_dates)}/{self.cfg.rotation_rebalance_days}일차)"
+                f"고점대비 {dd_from_peak:+.2f}%, MA{self.cfg.rotation_ma_days} ${ma_val:.2f}, {len(self.held_dates)}/{self.cfg.rotation_rebalance_days}일차)"
             )
             self._save_state()
             return {
@@ -1027,6 +1276,7 @@ class USSoxlSoxsTrader:
                 "symbol": sym,
                 "price": px,
                 "return_pct": round(ret_pct, 2),
+                "dd_from_peak_pct": round(dd_from_peak, 2),
                 "held_days": len(self.held_dates),
                 "score": sc["score"],
             }
@@ -1201,6 +1451,78 @@ class USSoxlSoxsTrader:
             self.log.warning("US open-order check failed (%s): %s", order_id, exc)
             return None
 
+    def _query_actual_fill_price(self, order_id: str) -> Optional[float]:
+        if not order_id or not hasattr(self.broker, "get_order_fill_price"):
+            return None
+        try:
+            px = self.broker.get_order_fill_price(order_id)
+            return float(px) if (px is not None and float(px) > 0) else None
+        except Exception as exc:
+            self.log.debug("US get_order_fill_price fallback (%s): %s", order_id, exc)
+            return None
+
+    def _complete_pending_buy_fill(
+        self,
+        po: Dict[str, Any],
+        positions: Dict[str, Position],
+        sym: str,
+        order_id: str,
+        prev_qty: float,
+        cur_qty: float,
+    ) -> None:
+        actual_px = self._query_actual_fill_price(order_id)
+        if actual_px and actual_px > 0:
+            fill_px = actual_px
+        elif sym in positions and prev_qty <= 1e-9 and positions[sym].avg_price > 0:
+            fill_px = positions[sym].avg_price
+        else:
+            fill_px = float(po.get("price", 0.0))
+        self.active_symbol = sym
+        self.tranches = int(po.get("target_tranches", self.tranches + 1))
+        self.last_buy_price = fill_px
+        self.tp_trail_active = False
+        self.pending_order = None
+        self.unfilled_retry_count = 0
+        self.last_event = f"Pending BUY filled: {sym} (qty {prev_qty:.0f}->{cur_qty:.0f}, {self.tranches}차)"
+
+    def _complete_pending_sell_fill(
+        self,
+        po: Dict[str, Any],
+        now: datetime,
+        session: USMarketSession,
+        sym: str,
+        order_id: str,
+        ordered_qty: float,
+        cur_qty: float,
+    ) -> None:
+        avg_px = float(po.get("avg_price", 0.0))
+        actual_px = self._query_actual_fill_price(order_id)
+        fill_px = actual_px if (actual_px and actual_px > 0) else float(po.get("price", 0.0))
+        if avg_px > 0 and ordered_qty > 0:
+            pnl_usd = (fill_px - avg_px) * ordered_qty
+            ret_pct = (fill_px - avg_px) / avg_px * 100.0
+            self._record_trade(
+                sym, "sell_filled", ordered_qty, fill_px,
+                str(po.get("reason") or "FILLED"), session, order_id,
+                pnl_usd=pnl_usd, return_pct=ret_pct,
+            )
+        if cur_qty <= 1e-9:
+            self.active_symbol = None
+            self.tranches = 0
+            self.last_buy_price = 0.0
+            self.peak_price = 0.0
+            self.tp_trail_active = False
+        if po.get("cooldown_today"):
+            self.stop_cooldown_dates[sym] = str(po["cooldown_today"])
+        cd_mins = int(po.get("cooldown_minutes") or 0)
+        if cd_mins > 0:
+            self.cooldown_until = (now + timedelta(minutes=cd_mins)).isoformat()
+        elif po.get("set_cooldown") and self.cfg.cooldown_minutes_after_sl > 0:
+            self.cooldown_until = (now + timedelta(minutes=self.cfg.cooldown_minutes_after_sl)).isoformat()
+        self.pending_order = None
+        self.unfilled_retry_count = 0
+        self.last_event = f"Pending SELL filled: {sym} (flat)"
+
     def _reconcile_pending_order(
         self, now: datetime, positions: Dict[str, Position], session: USMarketSession
     ) -> Optional[Dict[str, Any]]:
@@ -1219,37 +1541,13 @@ class USSoxlSoxsTrader:
         if side == "buy":
             target_qty = prev_qty + ordered_qty
             if ordered_qty > 0 and cur_qty >= target_qty - 1e-9:
-                fill_px = positions[sym].avg_price if (sym in positions and prev_qty <= 1e-9 and positions[sym].avg_price > 0) else float(po.get("price", 0.0))
-                self.active_symbol = sym
-                self.tranches = int(po.get("target_tranches", self.tranches + 1))
-                self.last_buy_price = fill_px
-                self.pending_order = None
-                self.unfilled_retry_count = 0
-                self.last_event = f"Pending BUY filled: {sym} (qty {prev_qty:.0f}->{cur_qty:.0f}, {self.tranches}차)"
+                self._complete_pending_buy_fill(po, positions, sym, order_id, prev_qty, cur_qty)
                 return None
             remaining_qty = max(1, int(round(target_qty - cur_qty)))
         elif side == "sell":
             target_qty = max(0.0, prev_qty - ordered_qty)
             if cur_qty <= target_qty + 1e-9:
-                avg_px = float(po.get("avg_price", 0.0))
-                fill_px = float(po.get("price", 0.0))
-                if avg_px > 0 and ordered_qty > 0:
-                    pnl_usd = (fill_px - avg_px) * ordered_qty
-                    ret_pct = (fill_px - avg_px) / avg_px * 100.0
-                    self._record_trade(
-                        sym, "sell_filled", ordered_qty, fill_px,
-                        str(po.get("reason") or "FILLED"), session, order_id,
-                        pnl_usd=pnl_usd, return_pct=ret_pct,
-                    )
-                if cur_qty <= 1e-9:
-                    self.active_symbol = None
-                    self.tranches = 0
-                    self.last_buy_price = 0.0
-                if po.get("set_cooldown") and self.cfg.cooldown_minutes_after_sl > 0:
-                    self.cooldown_until = (now + timedelta(minutes=self.cfg.cooldown_minutes_after_sl)).isoformat()
-                self.pending_order = None
-                self.unfilled_retry_count = 0
-                self.last_event = f"Pending SELL filled: {sym} (flat)"
+                self._complete_pending_sell_fill(po, now, session, sym, order_id, ordered_qty, cur_qty)
                 return None
             remaining_qty = max(1, int(round(cur_qty - target_qty)))
         else:
@@ -1271,6 +1569,7 @@ class USSoxlSoxsTrader:
             if broker_rem is not None and broker_rem > 0:
                 remaining_qty = max(1, int(round(broker_rem)))
 
+            cancel_failed_gone = False
             cancel_ok = True
             if order_id and (broker_rem is None or broker_rem > 0):
                 try:
@@ -1288,10 +1587,29 @@ class USSoxlSoxsTrader:
                             cooldown_sec=300,
                         )
                         return {"action": "pending_cancel_failed", "symbol": sym, "order_id": order_id, "error": str(exc)}
-                    # Broker confirmed order is no longer open (already filled or cancelled)
+                    # Broker confirmed order is no longer open (likely filled right before cancel!)
                     cancel_ok = True
+                    cancel_failed_gone = True
 
             if cancel_ok:
+                # Re-fetch fresh positions if cancel failed because order disappeared or broker_rem == 0
+                if cancel_failed_gone or (broker_rem is not None and broker_rem <= 0):
+                    try:
+                        sig = inspect.signature(self.broker.get_positions)
+                        if "force_refresh" in sig.parameters:
+                            positions = self.broker.get_positions(force_refresh=True)
+                        else:
+                            positions = self.broker.get_positions()
+                        cur_qty = positions[sym].quantity if sym in positions else 0.0
+                    except Exception:
+                        pass
+                    if side == "buy" and ordered_qty > 0 and cur_qty >= target_qty - 1e-9:
+                        self._complete_pending_buy_fill(po, positions, sym, order_id, prev_qty, cur_qty)
+                        return None
+                    if side == "sell" and cur_qty <= target_qty + 1e-9:
+                        self._complete_pending_sell_fill(po, now, session, sym, order_id, ordered_qty, cur_qty)
+                        return None
+
                 # Reconcile partial fill if some shares filled before cancellation
                 if side == "buy" and cur_qty > prev_qty:
                     self.active_symbol = sym
@@ -1352,16 +1670,36 @@ class USSoxlSoxsTrader:
             limit_px = round(ask_price * (1.0 + buf), 2)
         else:
             limit_px = round(price * (1.0 + max(buf, 0.003)), 2)
-        alloc = min(cash, equity / max(1, max_tranches))
+
+        all_positions = self.broker.get_positions()
+        eff_cash = cash
+        eff_equity = equity
+        if self.cfg.max_capital_usd > 0:
+            # Adjust per-bot budget ceiling by this bot's own realized PnL so shared-account bots never eat each other's cash
+            bot_budget_cap = max(0.0, self.cfg.max_capital_usd + self.realized_pnl_usd)
+            managed_cost = 0.0
+            managed_mv = 0.0
+            for msym in self._managed_symbols():
+                mpos = all_positions.get(msym)
+                if mpos and mpos.quantity > 0:
+                    mpx = price if msym == symbol else (mpos.current_price or mpos.avg_price)
+                    managed_cost += mpos.quantity * (mpos.avg_price or mpx)
+                    managed_mv += mpos.quantity * mpx
+            budget_rem = max(0.0, bot_budget_cap - managed_cost)
+            eff_cash = min(cash, budget_rem)
+            sub_equity = (budget_rem + managed_mv) if managed_cost > 0 else bot_budget_cap
+            eff_equity = min(equity, sub_equity, bot_budget_cap)
+
+        alloc = min(eff_cash, eff_equity / max(1, max_tranches))
         effective_alloc = alloc if self.cfg.dry_run else (alloc * 0.995)
         qty = int(effective_alloc / limit_px) if limit_px > 0 else 0
-        if qty <= 0 and limit_px > 0 and cash >= limit_px * 1.002:
+        if qty <= 0 and limit_px > 0 and eff_cash >= limit_px * 1.002:
             qty = 1
         if qty <= 0:
-            self.last_event = f"Skip BUY {symbol}: insufficient cash (${cash:.2f}) for 1 share @ ${limit_px:.2f}"
-            return {"action": "insufficient_cash", "symbol": symbol, "cash": cash, "price": price}
+            self.last_event = f"Skip BUY {symbol}: insufficient budget/cash (${eff_cash:.2f}) for 1 share @ ${limit_px:.2f}"
+            return {"action": "insufficient_cash", "symbol": symbol, "cash": eff_cash, "price": price}
 
-        prev_pos = self.broker.get_positions().get(symbol)
+        prev_pos = all_positions.get(symbol)
         prev_qty = float(prev_pos.quantity) if prev_pos else 0.0
         order = Order(
             symbol=symbol,
@@ -1376,6 +1714,7 @@ class USSoxlSoxsTrader:
             self.active_symbol = symbol
             self.tranches += 1
             self.last_buy_price = fill_px
+            self.tp_trail_active = False
             self.unfilled_retry_count = 0
             self._record_trade(symbol, "buy", result.quantity, fill_px, reason, session, result.order_id or "")
             return {
@@ -1423,9 +1762,11 @@ class USSoxlSoxsTrader:
         session: USMarketSession,
         reason: str,
         set_cooldown: bool = False,
+        cooldown_minutes: int = 0,
         now: Optional[datetime] = None,
         bid_price: float = 0.0,
         is_urgent_exit: bool = False,
+        cooldown_today: Optional[str] = None,
     ) -> Dict[str, Any]:
         qty = int(pos.quantity)
         buf = self._limit_offset_pct(is_urgent_exit=is_urgent_exit)
@@ -1450,10 +1791,17 @@ class USSoxlSoxsTrader:
             self.active_symbol = None
             self.tranches = 0
             self.last_buy_price = 0.0
+            self.peak_price = 0.0
+            self.tp_trail_active = False
             self.unfilled_retry_count = 0
-            if set_cooldown and self.cfg.cooldown_minutes_after_sl > 0:
+            if cooldown_today:
+                self.stop_cooldown_dates[symbol] = cooldown_today
+            eff_cd_mins = cooldown_minutes if cooldown_minutes > 0 else (
+                self.cfg.cooldown_minutes_after_sl if set_cooldown else 0
+            )
+            if eff_cd_mins > 0:
                 ref = now or self._now_fn()
-                self.cooldown_until = (ref + timedelta(minutes=self.cfg.cooldown_minutes_after_sl)).isoformat()
+                self.cooldown_until = (ref + timedelta(minutes=eff_cd_mins)).isoformat()
             self._record_trade(
                 symbol, "sell", qty, fill_px, reason, session, result.order_id or "", pnl_usd=pnl_usd, return_pct=ret_pct
             )
@@ -1477,6 +1825,10 @@ class USSoxlSoxsTrader:
                 "avg_price": pos.avg_price,
                 "prev_qty": float(pos.quantity),
                 "set_cooldown": set_cooldown,
+                "cooldown_minutes": cooldown_minutes if cooldown_minutes > 0 else (
+                    self.cfg.cooldown_minutes_after_sl if set_cooldown else 0
+                ),
+                "cooldown_today": cooldown_today,
                 "is_daytime": session == USMarketSession.US_DAYTIME,
                 "reason": reason,
                 "placed_at": (now or self._now_fn()).isoformat(),
@@ -1557,6 +1909,7 @@ class USSoxlSoxsTrader:
                     "tranches": self.tranches if sym == self.active_symbol else 0,
                     "max_tranches": self._max_tranches_for(sym),
                     "last_buy_price": self.last_buy_price if sym == self.active_symbol else 0.0,
+                    "peak_price": round(self.peak_price, 4) if sym == self.active_symbol else 0.0,
                 })
             return {
                 "dry_run": self.cfg.dry_run,
@@ -1575,6 +1928,7 @@ class USSoxlSoxsTrader:
                 "live_proxy": self._last_proxy,
                 "ai_decision": self._ai_decision,
                 "cooldown_until": self.cooldown_until,
+                "tp_trail_active": self.tp_trail_active,
                 "pending_order": self.pending_order,
                 "last_event": self.last_event,
                 "last_tick_at": self.last_tick_at,
@@ -1594,6 +1948,8 @@ class USSoxlSoxsTrader:
                     "rotation_ma_days": self.cfg.rotation_ma_days if self.cfg.strategy_mode == "us_1x_r8" else None,
                     "rotation_rebalance_days": self.cfg.rotation_rebalance_days if self.cfg.strategy_mode == "us_1x_r8" else None,
                     "rotation_overheat_21d_pct": self.cfg.rotation_overheat_21d_pct if self.cfg.strategy_mode == "us_1x_r8" else None,
+                    "r8_hard_sl_pct": self.cfg.r8_hard_sl_pct if self.cfg.strategy_mode == "us_1x_r8" else None,
+                    "r8_trailing_stop_pct": self.cfg.r8_trailing_stop_pct if self.cfg.strategy_mode == "us_1x_r8" else None,
                     "bull_symbol": self.cfg.bull_symbol,
                     "bear_symbol": self.cfg.bear_symbol,
                     "regime_symbol": self.cfg.regime_symbol,
@@ -1601,6 +1957,7 @@ class USSoxlSoxsTrader:
                     "rsi_overbought": self.cfg.rsi_overbought,
                     "rsi_oversold": self.cfg.rsi_oversold,
                     "tp_pct": self.cfg.tp_pct,
+                    "tp_trailing_stop_pct": self.cfg.tp_trailing_stop_pct if self.cfg.tp_trailing_stop_pct > 0 else None,
                     "dca_step_pct": self.cfg.dca_step_pct,
                     "max_tranches_bull": self.cfg.max_tranches_bull,
                     "max_tranches_bear": self.cfg.max_tranches_bear,
@@ -1608,6 +1965,10 @@ class USSoxlSoxsTrader:
                     "hard_sl_bear_pct": self.cfg.hard_sl_bear_pct,
                     "max_spread_pct": self.cfg.max_spread_pct,
                     "allow_daytime": self.cfg.allow_daytime,
+                    "max_capital_usd": self.cfg.max_capital_usd if self.cfg.max_capital_usd > 0 else None,
+                    "entry_intraday_filter": self.cfg.entry_intraday_filter,
+                    "entry_intraday_rsi_max": self.cfg.entry_intraday_rsi_max if self.cfg.entry_intraday_filter else None,
+                    "cooldown_minutes_after_tp": self.cfg.cooldown_minutes_after_tp if self.cfg.cooldown_minutes_after_tp > 0 else None,
                 },
                 "trade_log": self.trade_log[:30],
             }

@@ -29,10 +29,15 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
-from datetime import datetime, time as dtime
+from datetime import date, datetime, time as dtime, timedelta
 from enum import Enum
 from typing import Any, Callable, Dict, List, Optional
 from zoneinfo import ZoneInfo
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX
+    fcntl = None  # type: ignore[assignment]
 
 from ..http_utils import urlopen as _urlopen
 from ..logger import get_logger
@@ -82,6 +87,8 @@ SYMBOL_EXCHANGE_MAP: Dict[str, tuple[str, str, str]] = {
     "URA": ("AMEX", "AMS", "BAA"),
     "XLE": ("AMEX", "AMS", "BAA"),
     "XBI": ("AMEX", "AMS", "BAA"),
+    "LABU": ("AMEX", "AMS", "BAA"),
+    "LABD": ("AMEX", "AMS", "BAA"),
     "IGV": ("AMEX", "AMS", "BAA"),
     "XLC": ("AMEX", "AMS", "BAA"),
     "XLI": ("AMEX", "AMS", "BAA"),
@@ -131,17 +138,84 @@ class USQuote:
         return 0.0
 
 
-def detect_us_session(now: Optional[datetime] = None) -> USMarketSession:
-    """Detect current US trading session (DST-aware via America/New_York).
+def _easter_sunday(year: int) -> date:
+    """Return Gregorian Easter Sunday for *year* (Anonymous Gregorian algorithm)."""
+    a = year % 19
+    b = year // 100
+    c = year % 100
+    d = b // 4
+    e = b % 4
+    f = (b + 8) // 25
+    g = (b - f + 1) // 3
+    h = (19 * a + b - d - g + 15) % 30
+    i = c // 4
+    k = c % 4
+    l = (32 + 2 * e + 2 * i - h - k) % 7
+    m = (a + 11 * h + 22 * l) // 451
+    month = (h + l - 7 * m + 114) // 31
+    day = ((h + l - 7 * m + 114) % 31) + 1
+    return date(year, month, day)
 
-    Schedule in ET (Mon-Fri):
+
+def _nth_weekday(year: int, month: int, weekday: int, n: int) -> date:
+    first = date(year, month, 1)
+    offset = (weekday - first.weekday()) % 7
+    return first + timedelta(days=offset + 7 * (n - 1))
+
+
+def _last_weekday(year: int, month: int, weekday: int) -> date:
+    nxt = date(year + 1, 1, 1) if month == 12 else date(year, month + 1, 1)
+    last = nxt - timedelta(days=1)
+    offset = (last.weekday() - weekday) % 7
+    return last - timedelta(days=offset)
+
+
+def _observed_fixed_holiday(year: int, month: int, day: int, allow_prev_year_friday: bool = False) -> Optional[date]:
+    dt = date(year, month, day)
+    if dt.weekday() == 5:  # Saturday -> Friday (NYSE skips New Year's Day Saturday Dec-31 closure)
+        if month == 1 and day == 1 and not allow_prev_year_friday:
+            return None
+        return dt - timedelta(days=1)
+    if dt.weekday() == 6:  # Sunday -> Monday
+        return dt + timedelta(days=1)
+    return dt
+
+
+def is_us_market_holiday(d: date) -> bool:
+    """Return True if *d* (US Eastern calendar date) is an official NYSE/NASDAQ full-day holiday."""
+    if isinstance(d, datetime):
+        d = d.date()
+    y = d.year
+    holidays = {
+        _nth_weekday(y, 1, 0, 3),  # Martin Luther King, Jr. Day (3rd Mon Jan)
+        _nth_weekday(y, 2, 0, 3),  # Presidents' Day (3rd Mon Feb)
+        _easter_sunday(y) - timedelta(days=2),  # Good Friday
+        _last_weekday(y, 5, 0),  # Memorial Day (Last Mon May)
+        _nth_weekday(y, 9, 0, 1),  # Labor Day (1st Mon Sep)
+        _nth_weekday(y, 11, 3, 4),  # Thanksgiving Day (4th Thu Nov)
+    }
+    for fixed in (
+        _observed_fixed_holiday(y, 1, 1),
+        _observed_fixed_holiday(y, 6, 19) if y >= 2022 else None,
+        _observed_fixed_holiday(y, 7, 4),
+        _observed_fixed_holiday(y, 12, 25),
+    ):
+        if fixed is not None:
+            holidays.add(fixed)
+    return d in holidays
+
+
+def detect_us_session(now: Optional[datetime] = None) -> USMarketSession:
+    """Detect current US trading session (DST- & NYSE-holiday-aware via America/New_York).
+
+    Schedule in ET (Mon-Fri non-holidays):
       - 04:00 <= t < 09:30 : PRE_MARKET
       - 09:30 <= t < 16:00 : REGULAR
       - 16:00 <= t < 19:00 : AFTER_MARKET (KIS supported after-market)
       - 19:00 <= t < 20:00 : CLOSED (brief transition before daytime market)
-      - 20:00 <= t < 24:00 (Sun-Thu ET == Mon-Fri KST 10:00~14:00) : US_DAYTIME
+      - 20:00 <= t < 24:00 (Sun-Thu ET == Mon-Fri KST 10:00~14:00) : US_DAYTIME (for next ET trading date)
       - 00:00 <= t < 04:00 (Mon-Fri ET == Mon-Fri KST 14:00~18:00) : US_DAYTIME
-      - Friday >= 19:00 ET through Sunday < 20:00 ET : CLOSED (weekend)
+      - Weekends & US market holidays (e.g. Jan 1 New Year's Day) : CLOSED
     """
     if now is None:
         now_et = datetime.now(_ET)
@@ -150,18 +224,16 @@ def detect_us_session(now: Optional[datetime] = None) -> USMarketSession:
     else:
         now_et = now.astimezone(_ET)
 
-    wd = now_et.weekday()  # 0=Mon .. 5=Sat, 6=Sun
     t = now_et.time()
-
-    # Saturday is always closed
-    if wd == 5:
+    if dtime(19, 0) <= t < dtime(20, 0):
         return USMarketSession.CLOSED
-    # Sunday is closed until 20:00 ET (Monday morning KST daytime open)
-    if wd == 6:
-        return USMarketSession.US_DAYTIME if t >= dtime(20, 0) else USMarketSession.CLOSED
 
-    # Monday - Friday ET
-    if dtime(0, 0) <= t < dtime(4, 0):
+    # 20:00~24:00 ET opens the NEXT US trading date's daytime market
+    eff_date = now_et.date() + timedelta(days=1) if t >= dtime(20, 0) else now_et.date()
+    if eff_date.weekday() >= 5 or is_us_market_holiday(eff_date):
+        return USMarketSession.CLOSED
+
+    if t >= dtime(20, 0) or dtime(0, 0) <= t < dtime(4, 0):
         return USMarketSession.US_DAYTIME
     if dtime(4, 0) <= t < dtime(9, 30):
         return USMarketSession.PRE_MARKET
@@ -169,12 +241,7 @@ def detect_us_session(now: Optional[datetime] = None) -> USMarketSession:
         return USMarketSession.REGULAR
     if dtime(16, 0) <= t < dtime(19, 0):
         return USMarketSession.AFTER_MARKET
-    if dtime(19, 0) <= t < dtime(20, 0):
-        return USMarketSession.CLOSED
-    # 20:00 ~ 24:00 ET: Mon-Thu opens next KST day's daytime market; Fri >= 20:00 is weekend
-    if wd == 4:
-        return USMarketSession.CLOSED
-    return USMarketSession.US_DAYTIME
+    return USMarketSession.CLOSED
 
 
 def fetch_yahoo_us_quote(
@@ -204,7 +271,12 @@ def fetch_yahoo_us_quote(
             break
 
     reg_price = _to_float(meta.get("regularMarketPrice"), 0.0)
-    prev_close = _to_float(meta.get("chartPreviousClose") or meta.get("previousClose"), 0.0)
+    prev_close = _to_float(
+        meta.get("previousClose")
+        or meta.get("regularMarketPreviousClose")
+        or meta.get("chartPreviousClose"),
+        0.0,
+    )
     session = detect_us_session(now)
     # Use latest pre/post bar close during extended sessions if available
     price = latest_bar_close if (session != USMarketSession.REGULAR and latest_bar_close > 0) else (reg_price or latest_bar_close)
@@ -226,8 +298,10 @@ def fetch_yahoo_us_quote(
     )
 
 
-def fetch_yahoo_daily_closes(symbol: str, range_str: str = "3mo", timeout: float = 12.0) -> List[float]:
-    """Fetch daily close series for regime indicators (e.g., SOXX 20MA & RSI14)."""
+def fetch_yahoo_daily_closes_with_dates(
+    symbol: str, range_str: str = "3mo", timeout: float = 12.0
+) -> List[tuple[str, float]]:
+    """Fetch US daily (YYYY-MM-DD ET, close) pairs via Yahoo v8 chart API."""
     url = (
         f"https://query1.finance.yahoo.com/v8/finance/chart/{urllib.parse.quote(symbol)}"
         f"?range={range_str}&interval=1d"
@@ -238,8 +312,20 @@ def fetch_yahoo_daily_closes(symbol: str, range_str: str = "3mo", timeout: float
     res = (payload.get("chart") or {}).get("result") or []
     if not res:
         raise RuntimeError(f"Yahoo daily bars empty for {symbol}")
-    closes = ((res[0].get("indicators") or {}).get("quote") or [{}])[0].get("close") or []
-    return [float(c) for c in closes if c is not None and c > 0]
+    item = res[0]
+    timestamps = item.get("timestamp") or []
+    closes = ((item.get("indicators") or {}).get("quote") or [{}])[0].get("close") or []
+    out: List[tuple[str, float]] = []
+    for ts, c in zip(timestamps, closes):
+        if c is not None and c > 0:
+            day_et = datetime.fromtimestamp(float(ts), tz=_ET).strftime("%Y-%m-%d")
+            out.append((day_et, float(c)))
+    return out
+
+
+def fetch_yahoo_daily_closes(symbol: str, range_str: str = "3mo", timeout: float = 12.0) -> List[float]:
+    """Fetch daily close series for regime indicators (e.g., SOXX 20MA & RSI14)."""
+    return [c for _, c in fetch_yahoo_daily_closes_with_dates(symbol, range_str=range_str, timeout=timeout)]
 
 
 class KISUSBroker(Broker):
@@ -297,8 +383,12 @@ class KISUSBroker(Broker):
         self._min_interval = 1.05 if self._is_mock else 0.10
         self._access_token: Optional[str] = None
         self._token_expires_at: float = 0.0
+        self._cache_mtime: float = 0.0
         self._order_meta: Dict[str, Dict[str, Any]] = {}
         self._bp_symbol: str = (os.getenv("US_BULL_SYMBOL") or os.getenv("US_BEAR_SYMBOL") or "BITI").strip().upper()
+        self._allow_integrated_margin: bool = (
+            os.getenv("US_KIS_ALLOW_INTEGRATED_MARGIN", "false").strip().lower() in ("1", "true", "yes", "on")
+        )
         self._balance_cache_ttl: float = 3.0
         self._last_balance_ts: float = 0.0
         self._last_account: Optional[AccountState] = None
@@ -309,18 +399,41 @@ class KISUSBroker(Broker):
         digest = hashlib.sha256(self._app_key.encode("utf-8")).hexdigest()[:12]
         return f"us:{'mock' if self._is_mock else 'live'}:{digest}"
 
-    def _load_cached_token(self) -> None:
+    def _read_disk_token(self) -> tuple[Optional[str], float, float]:
         if not self._token_cache_path or not self._app_key or not os.path.exists(self._token_cache_path):
-            return
+            return None, 0.0, 0.0
         try:
+            mtime = os.path.getmtime(self._token_cache_path)
             with open(self._token_cache_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
             entry = data.get(self._cache_key()) if isinstance(data, dict) else None
             if isinstance(entry, dict) and float(entry.get("expires_at", 0.0)) > time.time() + 120:
-                self._access_token = str(entry["access_token"])
-                self._token_expires_at = float(entry["expires_at"])
+                return str(entry["access_token"]), float(entry["expires_at"]), mtime
         except Exception:
             pass
+        return None, 0.0, 0.0
+
+    def _load_cached_token(self) -> None:
+        tok, exp, mtime = self._read_disk_token()
+        if tok:
+            self._access_token = tok
+            self._token_expires_at = exp
+            self._cache_mtime = mtime
+
+    def _sync_cached_token_if_updated(self) -> None:
+        if not self._token_cache_path or not self._app_key or not os.path.exists(self._token_cache_path):
+            return
+        try:
+            mtime = os.path.getmtime(self._token_cache_path)
+        except OSError:
+            return
+        if self._access_token and mtime <= self._cache_mtime:
+            return
+        tok, exp, mtime_read = self._read_disk_token()
+        if tok:
+            self._access_token = tok
+            self._token_expires_at = exp
+            self._cache_mtime = mtime_read
 
     def _save_cached_token(self) -> None:
         if not self._token_cache_path or not self._access_token:
@@ -335,8 +448,10 @@ class KISUSBroker(Broker):
             data[self._cache_key()] = {
                 "access_token": self._access_token,
                 "expires_at": self._token_expires_at,
+                "updated_at": time.time(),
             }
             atomic_write_json(self._token_cache_path, data, chmod_mode=0o600)
+            self._cache_mtime = os.path.getmtime(self._token_cache_path)
         except Exception:
             pass
 
@@ -355,33 +470,60 @@ class KISUSBroker(Broker):
 
     def _ensure_token(self, force_refresh: bool = False) -> str:
         with self._lock:
-            if not force_refresh and self._access_token and time.time() < self._token_expires_at - 120:
-                return self._access_token
+            if not force_refresh:
+                self._sync_cached_token_if_updated()
+                if self._access_token and time.time() < self._token_expires_at - 120:
+                    return self._access_token
             if not self._app_key or not self._app_secret:
                 raise KISAPIError("US_KIS_APP_KEY / US_KIS_APP_SECRET are not configured")
-            url = f"{self._base_url}/oauth2/tokenP"
-            body = json.dumps({
-                "grant_type": "client_credentials",
-                "appkey": self._app_key,
-                "appsecret": self._app_secret,
-            }).encode("utf-8")
-            status, text = self._http_request_fn(
-                "POST", url, {"Content-Type": "application/json; charset=utf-8"}, body
-            )
-            if status != 200:
-                raise KISAPIError(f"US KIS token HTTP {status}: {text[:200]}")
+
+            rejected_token = self._access_token if force_refresh else None
+            lock_fp = None
             try:
-                data = json.loads(text)
-            except Exception as exc:
-                raise KISAPIError(f"US KIS token invalid JSON: {text[:200]}") from exc
-            token = data.get("access_token")
-            if not token:
-                raise KISAPIError(f"US KIS token missing: {text[:200]}")
-            expires_in = _to_int(data.get("expires_in"), 86400)
-            self._access_token = str(token)
-            self._token_expires_at = time.time() + expires_in
-            self._save_cached_token()
-            return self._access_token
+                if fcntl is not None and self._token_cache_path:
+                    lock_path = f"{os.path.abspath(self._token_cache_path)}.lock"
+                    os.makedirs(os.path.dirname(lock_path) or ".", exist_ok=True)
+                    lock_fp = open(lock_path, "a+", encoding="utf-8")
+                    fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX)
+
+                # Re-check disk token under cross-process lock to avoid KIS EGW00133 (1-per-minute limit)
+                disk_tok, disk_exp, disk_mtime = self._read_disk_token()
+                if disk_tok and disk_tok != rejected_token:
+                    self._access_token = disk_tok
+                    self._token_expires_at = disk_exp
+                    self._cache_mtime = disk_mtime
+                    return self._access_token
+
+                url = f"{self._base_url}/oauth2/tokenP"
+                body = json.dumps({
+                    "grant_type": "client_credentials",
+                    "appkey": self._app_key,
+                    "appsecret": self._app_secret,
+                }).encode("utf-8")
+                status, text = self._http_request_fn(
+                    "POST", url, {"Content-Type": "application/json; charset=utf-8"}, body
+                )
+                if status != 200:
+                    raise KISAPIError(f"US KIS token HTTP {status}: {text[:200]}")
+                try:
+                    data = json.loads(text)
+                except Exception as exc:
+                    raise KISAPIError(f"US KIS token invalid JSON: {text[:200]}") from exc
+                token = data.get("access_token")
+                if not token:
+                    raise KISAPIError(f"US KIS token missing: {text[:200]}")
+                expires_in = _to_int(data.get("expires_in"), 86400)
+                self._access_token = str(token)
+                self._token_expires_at = time.time() + expires_in
+                self._save_cached_token()
+                return self._access_token
+            finally:
+                if lock_fp is not None:
+                    try:
+                        if fcntl is not None:
+                            fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
+                    finally:
+                        lock_fp.close()
 
     def _request(
         self,
@@ -433,8 +575,6 @@ class KISUSBroker(Broker):
             msg_cd = str(data.get("msg_cd") or "")
             if (status == 401 or msg_cd == "EGW00123") and not token_refreshed:
                 with self._lock:
-                    self._access_token = None
-                    self._token_expires_at = 0.0
                     self._ensure_token(force_refresh=True)
                 token_refreshed = True
                 continue
@@ -566,7 +706,10 @@ class KISUSBroker(Broker):
             bp_out = bp.get("output") or {}
             raw_psbl = bp_out.get("ovrs_ord_psbl_amt")
             raw_frcr = bp_out.get("ord_psbl_frcr_amt")
-            if raw_psbl is not None and str(raw_psbl).strip() != "":
+            # Prefer pure USD buying power (ord_psbl_frcr_amt) by default so domestic KRW is not pulled via integrated margin
+            if not self._allow_integrated_margin and raw_frcr is not None and str(raw_frcr).strip() != "":
+                cash = _to_float(raw_frcr, cash)
+            elif raw_psbl is not None and str(raw_psbl).strip() != "":
                 cash = _to_float(raw_psbl, cash)
             elif raw_frcr is not None and str(raw_frcr).strip() != "":
                 cash = _to_float(raw_frcr, cash)

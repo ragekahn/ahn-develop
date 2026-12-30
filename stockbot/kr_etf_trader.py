@@ -23,6 +23,7 @@ R7 Rules (2-year backtest: +121.7%, 2025 +110.0%, 2026 +5.6%):
 from __future__ import annotations
 
 import json
+import math
 import os
 import threading
 import time
@@ -84,8 +85,15 @@ def fetch_kr_etf_daily_closes(symbol: str, range_str: str = "3mo", timeout: floa
     return [c for _, c in fetch_kr_etf_daily_closes_with_dates(symbol, range_str=range_str, timeout=timeout)]
 
 
+def is_krx_new_year_opening_day(now_kst: datetime) -> bool:
+    """Return True on the first KRX weekday after Jan 1 (연초 개장식 10:00 KST 지연 개장일)."""
+    if now_kst.month != 1 or now_kst.weekday() >= 5:
+        return False
+    return now_kst.day == 2 or (now_kst.day in (3, 4) and now_kst.weekday() == 0)
+
+
 def is_krx_etf_trading_window(now: Optional[datetime] = None) -> bool:
-    """Return True during KRX regular trading window (Mon-Fri 09:05 ~ 15:19 KST)."""
+    """Return True during KRX regular trading window (Mon-Fri 09:05 ~ 15:19 KST; 10:05 on New Year opening day)."""
     if now is None:
         now_kst = datetime.now(_KST)
     elif now.tzinfo is None:
@@ -95,15 +103,29 @@ def is_krx_etf_trading_window(now: Optional[datetime] = None) -> bool:
     if now_kst.weekday() >= 5:
         return False
     t = now_kst.time()
-    return dtime(9, 5) <= t <= dtime(15, 19)
+    open_t = dtime(10, 5) if is_krx_new_year_opening_day(now_kst) else dtime(9, 5)
+    return open_t <= t <= dtime(15, 19)
+
+
+DEFAULT_SAFE_SYMBOL = "423160"
+DEFAULT_SAFE_NAME = "KODEX KOFR금리액티브(합성)"
 
 
 @dataclass
 class KREtfConfig:
     universe: Dict[str, str] = field(default_factory=lambda: dict(DEFAULT_ETF_UNIVERSE))
+    strategy_mode: str = "r8"  # "r8" (1m+3m vol-adj momentum, 50MA, 10d, KOFR safe) or legacy "r7"
+    safe_symbol: str = DEFAULT_SAFE_SYMBOL
+    safe_name: str = DEFAULT_SAFE_NAME
+    r8_ma_days: int = 50
+    r8_rebalance_days: int = 10
+    r8_overheat_21d_pct: float = 35.0
+    r8_hard_sl_pct: float = 8.0
+    r8_trailing_stop_pct: float = 10.0
     momentum_days: int = 5
     fast_ma_days: int = 5
     slow_ma_days: int = 20
+    ma5_break_buffer_pct: float = 0.5
     trailing_stop_pct: float = 5.0
     overheat_5d_pct: float = 30.0
     rebalance_trading_days: int = 3
@@ -142,11 +164,25 @@ class KREtfConfig:
         if not universe:
             universe = dict(DEFAULT_ETF_UNIVERSE)
 
+        raw_mode = os.getenv("KR_ETF_STRATEGY_MODE", "r8").strip().lower()
+        strategy_mode = raw_mode if raw_mode in ("r8", "r7") else "r8"
+        safe_sym = os.getenv("KR_ETF_SAFE_SYMBOL", DEFAULT_SAFE_SYMBOL).strip()
+        safe_name = os.getenv("KR_ETF_SAFE_NAME", DEFAULT_SAFE_NAME).strip() or DEFAULT_SAFE_NAME
+
         return cls(
             universe=universe,
+            strategy_mode=strategy_mode,
+            safe_symbol=safe_sym,
+            safe_name=safe_name,
+            r8_ma_days=int(os.getenv("KR_ETF_R8_MA_DAYS", "50")),
+            r8_rebalance_days=int(os.getenv("KR_ETF_R8_REBAL_DAYS", "10")),
+            r8_overheat_21d_pct=float(os.getenv("KR_ETF_R8_OVERHEAT_21D_PCT", "35.0")),
+            r8_hard_sl_pct=float(os.getenv("KR_ETF_R8_HARD_SL_PCT", "8.0")),
+            r8_trailing_stop_pct=float(os.getenv("KR_ETF_R8_TRAILING_STOP_PCT", "10.0")),
             momentum_days=int(os.getenv("KR_ETF_MOM_DAYS", "5")),
             fast_ma_days=int(os.getenv("KR_ETF_FAST_MA", "5")),
             slow_ma_days=int(os.getenv("KR_ETF_SLOW_MA", "20")),
+            ma5_break_buffer_pct=float(os.getenv("KR_ETF_MA5_BREAK_BUFFER_PCT", "0.5")),
             trailing_stop_pct=float(os.getenv("KR_ETF_TRAIL_STOP_PCT", "5.0")),
             overheat_5d_pct=float(os.getenv("KR_ETF_OVERHEAT_5D_PCT", "30.0")),
             rebalance_trading_days=int(os.getenv("KR_ETF_REBAL_DAYS", "3")),
@@ -295,6 +331,22 @@ class KREtfMomentumTrader:
         px = float(q.get("price", 0.0) or 0.0)
         return px if px > 0 else 0.0
 
+    def _symbol_name(self, symbol: str) -> str:
+        if symbol in self.cfg.universe:
+            return self.cfg.universe[symbol]
+        if self.cfg.safe_symbol and symbol == self.cfg.safe_symbol:
+            return self.cfg.safe_name or symbol
+        return symbol
+
+    def _allowed_symbols(self) -> Dict[str, str]:
+        allowed = dict(self.cfg.universe)
+        if self.cfg.strategy_mode == "r8" and self.cfg.safe_symbol:
+            allowed[self.cfg.safe_symbol] = self.cfg.safe_name or self.cfg.safe_symbol
+        # Keep active_symbol managed across quarterly universe swaps so held ETFs are never orphaned
+        if self.active_symbol and self.active_symbol not in allowed:
+            allowed[self.active_symbol] = self._symbol_name(self.active_symbol)
+        return allowed
+
     def _get_daily_closes_and_last_date(
         self, symbol: str, force: bool = False
     ) -> tuple[List[float], Optional[str]]:
@@ -303,7 +355,8 @@ class KREtfMomentumTrader:
         if not force and cached and (now_ts - cached[0]) < self.cfg.daily_cache_seconds:
             return cached[1], cached[2]
         if self._uses_default_daily:
-            pairs = fetch_kr_etf_daily_closes_with_dates(symbol)
+            range_str = "6mo" if self.cfg.strategy_mode == "r8" else "3mo"
+            pairs = fetch_kr_etf_daily_closes_with_dates(symbol, range_str=range_str)
             closes = [c for _, c in pairs]
             last_dt = pairs[-1][0] if pairs else None
         else:
@@ -365,6 +418,60 @@ class KREtfMomentumTrader:
         self.last_rankings = [asdict(s) for s in scores]
         return scores
 
+    def score_universe_r8(self, force_daily: bool = False, today_str: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Score KR 8 sector ETFs using US-R8 vol-adjusted 1m+3m momentum & 50MA filter."""
+        rankings: List[Dict[str, Any]] = []
+        ref_today = today_str or self._now_fn().astimezone(_KST).strftime("%Y-%m-%d")
+        ma_n = max(10, int(self.cfg.r8_ma_days))
+        for sym, name in self.cfg.universe.items():
+            try:
+                hist, last_dt = self._get_daily_closes_and_last_date(sym, force=force_daily)
+                live_px = self._get_live_price(sym)
+                if live_px <= 0:
+                    continue
+                if last_dt is None or last_dt == ref_today:
+                    series = list(hist[:-1]) + [live_px]
+                else:
+                    series = list(hist) + [live_px]
+                if len(series) < max(ma_n, 64):
+                    continue
+                ma_val = sum(series[-ma_n:]) / ma_n
+                r21 = ((live_px / series[-22]) - 1.0) * 100.0
+                r63 = ((live_px / series[-64]) - 1.0) * 100.0
+                blend_mom = 0.5 * r21 + 0.5 * r63
+                drets = [(series[j] / series[j - 1]) - 1.0 for j in range(len(series) - 20, len(series))]
+                mean_r = sum(drets) / len(drets)
+                var_r = sum((x - mean_r) ** 2 for x in drets) / max(1, len(drets) - 1)
+                vol20 = max(0.08, math.sqrt(var_r) * math.sqrt(252.0))
+                score = (blend_mom / 100.0) / vol20
+
+                reasons: List[str] = []
+                if live_px < ma_val:
+                    reasons.append(f"{ma_n}MA 이탈({live_px:,.0f}<{ma_val:,.0f})")
+                if blend_mom <= 0:
+                    reasons.append(f"복합모멘텀 음수({blend_mom:+.1f}%)")
+                if self.cfg.r8_overheat_21d_pct > 0 and r21 >= self.cfg.r8_overheat_21d_pct:
+                    reasons.append(f"단기과열(21d {r21:+.1f}%>={self.cfg.r8_overheat_21d_pct:.0f}%)")
+                eligible = len(reasons) == 0
+                rankings.append({
+                    "symbol": sym,
+                    "name": name,
+                    "price": round(live_px, 2),
+                    "ma50": round(ma_val, 2),
+                    "ret21_pct": round(r21, 2),
+                    "ret63_pct": round(r63, 2),
+                    "blend_mom_pct": round(blend_mom, 2),
+                    "vol20_pct": round(vol20 * 100.0, 1),
+                    "score": round(score, 4),
+                    "eligible": eligible,
+                    "reason": "적격" if eligible else ", ".join(reasons),
+                })
+            except Exception as exc:
+                self.log.warning("KR ETF R8 score failed for %s (%s): %s", sym, name, exc)
+        rankings.sort(key=lambda x: (x["eligible"], x["score"]), reverse=True)
+        self.last_rankings = rankings
+        return rankings
+
     def _record_trade(
         self,
         symbol: str,
@@ -376,7 +483,8 @@ class KREtfMomentumTrader:
         pnl: Optional[float] = None,
         return_pct: Optional[float] = None,
     ) -> None:
-        name = self.cfg.universe.get(symbol, symbol)
+        name = self._symbol_name(symbol)
+        tag = "KR ETF R8" if self.cfg.strategy_mode == "r8" else "KR ETF R7"
         entry = {
             "timestamp": self._now_fn().astimezone(_KST).isoformat(),
             "symbol": symbol,
@@ -391,11 +499,12 @@ class KREtfMomentumTrader:
         }
         self.trade_log.insert(0, entry)
         self.trade_log = self.trade_log[:200]
-        self.last_event = f"[KR ETF R7] {side.upper()} {name}({symbol}) {qty}주 @ {price:,.0f}원 ({reason})"
+        self.last_event = f"[{tag}] {side.upper()} {name}({symbol}) {qty}주 @ {price:,.0f}원 ({reason})"
         self.log.info(self.last_event)
         prefix = "[DRY-RUN] " if self.cfg.dry_run else ""
         pnl_txt = f" | 손익 {pnl:+,.0f}원 ({return_pct:+.2f}%)" if pnl is not None and return_pct is not None else ""
-        self._notify(f"{prefix}[국내 ETF R7] {side.upper()} {name}({symbol}) {qty}주 @ {price:,.0f}원{pnl_txt}\n사유: {reason}")
+        kr_tag = "국내 ETF R8" if self.cfg.strategy_mode == "r8" else "국내 ETF R7"
+        self._notify(f"{prefix}[{kr_tag}] {side.upper()} {name}({symbol}) {qty}주 @ {price:,.0f}원{pnl_txt}\n사유: {reason}")
 
     # -- Core Tick -------------------------------------------------------
     def tick(self) -> Dict[str, Any]:
@@ -436,15 +545,14 @@ class KREtfMomentumTrader:
                 if pend_res is not None:
                     self._save_state()
                     return pend_res
+                # Pending order just filled -> refresh account & positions snapshot for remainder of tick
+                account = self.broker.get_account()
+                positions = self.broker.get_positions()
 
-            scores = self.score_universe(today_str=today_str)
-            score_map = {s.symbol: s for s in scores}
-            eligible = [s for s in scores if s.eligible and self.stop_cooldown_dates.get(s.symbol) != today_str]
-            top1 = eligible[0] if eligible else None
-
-            held_etfs = [s for s in self.cfg.universe if s in positions and positions[s].quantity > 0]
+            allowed = self._allowed_symbols()
+            held_etfs = [s for s in allowed if s in positions and positions[s].quantity > 0]
             if len(held_etfs) > 1:
-                self.log.warning("KR ETF R7 holding multiple whitelisted ETFs: %s", held_etfs)
+                self.log.warning("KR ETF holding multiple whitelisted ETFs: %s", held_etfs)
 
             # Sync internal state with broker
             if not held_etfs:
@@ -464,10 +572,29 @@ class KREtfMomentumTrader:
                 elif today_str not in self.held_dates:
                     self.held_dates.append(today_str)
 
+            # R8 strategy mode (default)
+            if self.cfg.strategy_mode == "r8":
+                return self._tick_r8(today_str, account, positions, held_etfs)
+
+            scores = self.score_universe(today_str=today_str)
+            score_map = {s.symbol: s for s in scores}
+            eligible = [s for s in scores if s.eligible and self.stop_cooldown_dates.get(s.symbol) != today_str]
+            top1 = eligible[0] if eligible else None
+
             # 1) Manage held ETF position
             if held_etfs:
                 sym = held_etfs[0]
                 pos = positions[sym]
+                if sym not in self.cfg.universe:
+                    px_out = self._get_live_price(sym) or pos.avg_price
+                    next_dest = top1.name if top1 is not None else "현금"
+                    res = self._execute_sell(
+                        sym, pos, px_out,
+                        f"UNIVERSE_SWAP_OUT ({sym} 유니버스 제외 -> {next_dest} 교체 청산)",
+                        urgent=False,
+                    )
+                    self._save_state()
+                    return res
                 sc = score_map.get(sym)
                 px = sc.price if sc else self._get_live_price(sym)
                 if px <= 0:
@@ -490,12 +617,14 @@ class KREtfMomentumTrader:
                     self._save_state()
                     return res
 
-                # 1b. 5MA trend break
-                if sc and px < sc.ma5:
+                # 1b. 5MA trend break (with anti-whipsaw buffer & normal slippage)
+                ma5_buf = max(0.0, float(self.cfg.ma5_break_buffer_pct))
+                ma5_exit_px = sc.ma5 * (1.0 - ma5_buf / 100.0) if sc else 0.0
+                if sc and px < ma5_exit_px:
                     res = self._execute_sell(
                         sym, pos, px,
-                        f"MA5_BREAK (현재가 {px:,.0f}원 < 5MA {sc.ma5:,.0f}원)",
-                        urgent=True,
+                        f"MA5_BREAK (현재가 {px:,.0f}원 < 5MA-{ma5_buf:.1f}% {ma5_exit_px:,.0f}원, 5MA {sc.ma5:,.0f}원)",
+                        urgent=False,
                         cooldown_today=today_str,
                     )
                     self._save_state()
@@ -543,6 +672,262 @@ class KREtfMomentumTrader:
             self._save_state()
             return res
 
+    def _tick_r8(
+        self,
+        today_str: str,
+        account: Any,
+        positions: Dict[str, Position],
+        held_etfs: List[str],
+    ) -> Dict[str, Any]:
+        rankings = self.score_universe_r8(today_str=today_str)
+        rank_map = {r["symbol"]: r for r in rankings}
+        eligible = [
+            r for r in rankings
+            if r["eligible"] and self.stop_cooldown_dates.get(r["symbol"]) != today_str
+        ]
+        top1 = eligible[0] if eligible else None
+        safe_sym = self.cfg.safe_symbol
+
+        # 1) Manage held ETF position
+        if held_etfs:
+            sym = held_etfs[0]
+            pos = positions[sym]
+            is_safe = bool(safe_sym and sym == safe_sym)
+
+            if is_safe:
+                if top1 is not None:
+                    px = self._get_live_price(sym) or pos.avg_price
+                    res = self._execute_sell(
+                        sym, pos, px,
+                        f"R8_RISK_ON ({self._symbol_name(sym)} -> {top1['name']} score={top1['score']:.2f}, 1m={top1['ret21_pct']:+.1f}%/3m={top1['ret63_pct']:+.1f}%)",
+                        urgent=False,
+                    )
+                    self._save_state()
+                    return res
+                px = self._get_live_price(sym) or pos.avg_price
+                self.last_event = f"HOLD SAFE {self._symbol_name(sym)}({sym}) {int(pos.quantity)}주 @ {px:,.0f}원 (적격 공격 ETF 없음 -> 안전자산 대기)"
+                self._save_state()
+                return {"action": "hold_safe", "symbol": sym, "price": px}
+
+            if sym not in self.cfg.universe:
+                px_out = self._get_live_price(sym) or pos.avg_price
+                next_dest = top1["name"] if top1 is not None else (self._symbol_name(safe_sym) if safe_sym else "현금")
+                res = self._execute_sell(
+                    sym, pos, px_out,
+                    f"R8_UNIVERSE_SWAP_OUT ({sym} 유니버스 제외 -> {next_dest} 교체 청산)",
+                    urgent=False,
+                )
+                self._save_state()
+                return res
+
+            sc = rank_map.get(sym)
+            px = float(sc["price"]) if sc else self._get_live_price(sym)
+            if px <= 0:
+                self.last_event = f"HOLD {sym}: live quote unavailable, skipping exit evaluation"
+                self._save_state()
+                return {"action": "quote_unavailable", "symbol": sym}
+            if px > self.peak_price:
+                self.peak_price = px
+            dd_from_peak = ((px / self.peak_price) - 1.0) * 100.0 if self.peak_price > 0 else 0.0
+            ret_pct = ((px - pos.avg_price) / pos.avg_price * 100.0) if pos.avg_price > 0 else 0.0
+
+            # 1a. Hard Stop-Loss (-8.0%)
+            if self.cfg.r8_hard_sl_pct > 0 and ret_pct <= -self.cfg.r8_hard_sl_pct:
+                res = self._execute_sell(
+                    sym, pos, px,
+                    f"R8_HARD_SL (평단 {pos.avg_price:,.0f}원 대비 {ret_pct:+.2f}% <= -{self.cfg.r8_hard_sl_pct:.1f}%)",
+                    urgent=True,
+                    cooldown_today=today_str,
+                )
+                self._save_state()
+                return res
+
+            # 1b. Trailing Stop (-10.0% from peak)
+            if self.cfg.r8_trailing_stop_pct > 0 and dd_from_peak <= -self.cfg.r8_trailing_stop_pct:
+                res = self._execute_sell(
+                    sym, pos, px,
+                    f"R8_TRAILING_STOP (고점 {self.peak_price:,.0f}원 대비 {dd_from_peak:+.2f}% <= -{self.cfg.r8_trailing_stop_pct:.1f}%)",
+                    urgent=True,
+                    cooldown_today=today_str,
+                )
+                self._save_state()
+                return res
+
+            # 1c. 50MA trend break
+            if sc is not None and px < float(sc["ma50"]):
+                res = self._execute_sell(
+                    sym, pos, px,
+                    f"R8_MA{self.cfg.r8_ma_days}_BREAK (현재가 {px:,.0f}원 < {self.cfg.r8_ma_days}MA {sc['ma50']:,.0f}원)",
+                    urgent=False,
+                    cooldown_today=today_str,
+                )
+                self._save_state()
+                return res
+
+            # 1d. 10-trading-day periodic rotation
+            if len(self.held_dates) >= self.cfg.r8_rebalance_days:
+                if top1 is None:
+                    res = self._execute_sell(
+                        sym, pos, px,
+                        f"R8_RISK_OFF ({len(self.held_dates)}거래일 보유, 적격 공격 ETF 없음 -> {self._symbol_name(safe_sym) if safe_sym else '현금'})",
+                        urgent=False,
+                    )
+                    self._save_state()
+                    return res
+                if top1["symbol"] != sym:
+                    cur_sc = float(sc["score"]) if sc else 0.0
+                    res = self._execute_sell(
+                        sym, pos, px,
+                        f"R8_ROTATE_OUT ({len(self.held_dates)}거래일 보유 -> 새 1등 {top1['name']} score={top1['score']:.2f} vs {self._symbol_name(sym)} {cur_sc:.2f})",
+                        urgent=False,
+                    )
+                    self._save_state()
+                    return res
+
+            name = self._symbol_name(sym)
+            ma_txt = f", MA{self.cfg.r8_ma_days} {sc['ma50']:,.0f}원" if sc else ""
+            self.last_event = (
+                f"HOLD {name}({sym}) {int(pos.quantity)}주 @ {px:,.0f}원 "
+                f"(평단 {pos.avg_price:,.0f}원, {ret_pct:+.2f}%, 고점대비 {dd_from_peak:+.2f}%{ma_txt}, {len(self.held_dates)}/{self.cfg.r8_rebalance_days}일차)"
+            )
+            self._save_state()
+            return {
+                "action": "hold",
+                "symbol": sym,
+                "name": name,
+                "price": px,
+                "return_pct": round(ret_pct, 2),
+                "dd_from_peak_pct": round(dd_from_peak, 2),
+                "held_days": len(self.held_dates),
+                "score": sc["score"] if sc else None,
+            }
+
+        # 2) Flat -> Enter Top-1 eligible ETF, or KOFR safe ETF if none eligible
+        if top1 is not None:
+            res = self._execute_buy(
+                top1["symbol"],
+                account.cash,
+                float(top1["price"]),
+                f"R8 TOP1 진입 | score={top1['score']:.2f} (1m {top1['ret21_pct']:+.1f}% / 3m {top1['ret63_pct']:+.1f}%, vol {top1['vol20_pct']:.0f}%)",
+                today_str,
+            )
+            self._save_state()
+            return res
+
+        if safe_sym:
+            safe_px = self._get_live_price(safe_sym)
+            if safe_px > 0:
+                res = self._execute_buy(
+                    safe_sym,
+                    account.cash,
+                    safe_px,
+                    f"R8 SAFE 진입 (적격 공격 ETF 없음 -> {self._symbol_name(safe_sym)} 안전자산 대피)",
+                    today_str,
+                )
+                self._save_state()
+                return res
+
+        self.last_event = "R8 적격 ETF 없음 -> 100% 현금 관망"
+        self._save_state()
+        return {"action": "cash_wait", "eligible_count": 0}
+
+    def _update_trade_log_on_fill(
+        self,
+        order_id: str,
+        side: str,
+        fill_px: float,
+        pnl: Optional[float] = None,
+        return_pct: Optional[float] = None,
+    ) -> None:
+        if not order_id:
+            return
+        for entry in self.trade_log:
+            if str(entry.get("order_id") or "") == order_id and entry.get("side") == side:
+                if fill_px > 0:
+                    entry["price"] = round(fill_px, 2)
+                reason = str(entry.get("reason") or "")
+                if reason.startswith("[PENDING] "):
+                    entry["reason"] = reason[len("[PENDING] "):]
+                if pnl is not None:
+                    entry["pnl"] = round(pnl, 0)
+                if return_pct is not None:
+                    entry["return_pct"] = round(return_pct, 2)
+                return
+
+    def _query_actual_fill_price(self, order_id: str, trade_ymd: Optional[str] = None) -> Optional[float]:
+        if not order_id or not hasattr(self.broker, "get_order_fill_price"):
+            return None
+        try:
+            px = self.broker.get_order_fill_price(order_id, trade_date=trade_ymd)
+            return float(px) if (px is not None and float(px) > 0) else None
+        except TypeError:
+            try:
+                px = self.broker.get_order_fill_price(order_id)
+                return float(px) if (px is not None and float(px) > 0) else None
+            except Exception:
+                return None
+        except Exception as exc:
+            self.log.debug("KR ETF get_order_fill_price fallback (%s): %s", order_id, exc)
+            return None
+
+    def _complete_pending_buy_fill(
+        self,
+        po: Dict[str, Any],
+        positions: Dict[str, Position],
+        sym: str,
+        order_id: str,
+        cur_qty: int,
+        today_str: str,
+    ) -> None:
+        actual_px = self._query_actual_fill_price(order_id, trade_ymd=today_str.replace("-", ""))
+        if actual_px and actual_px > 0:
+            fill_px = actual_px
+        elif sym in positions and positions[sym].avg_price > 0:
+            fill_px = positions[sym].avg_price
+        else:
+            fill_px = float(po.get("price", 0.0))
+        self.active_symbol = sym
+        self.peak_price = max(fill_px, self._get_live_price(sym))
+        self.entry_date = today_str
+        self.held_dates = [today_str]
+        self._update_trade_log_on_fill(order_id, "buy", fill_px)
+        self.pending_order = None
+        self.last_event = f"Pending BUY filled: {sym} ({cur_qty}주 @ {fill_px:,.0f}원)"
+
+    def _complete_pending_sell_fill(
+        self,
+        po: Dict[str, Any],
+        sym: str,
+        order_id: str,
+        ordered_qty: int,
+        cur_qty: int,
+        today_str: str,
+    ) -> None:
+        avg_px = float(po.get("avg_price", 0.0))
+        actual_px = self._query_actual_fill_price(order_id, trade_ymd=today_str.replace("-", ""))
+        fill_px = actual_px if (actual_px and actual_px > 0) else (float(po.get("price", 0.0)) or self._get_live_price(sym))
+        pnl: Optional[float] = None
+        ret_pct: Optional[float] = None
+        if avg_px > 0 and fill_px > 0 and ordered_qty > 0:
+            pnl = (fill_px - avg_px) * ordered_qty
+            ret_pct = ((fill_px - avg_px) / avg_px) * 100.0
+        self._update_trade_log_on_fill(order_id, "sell", fill_px, pnl=pnl, return_pct=ret_pct)
+        if cur_qty <= 0:
+            self.active_symbol = None
+            self.peak_price = 0.0
+            self.entry_date = None
+            self.held_dates = []
+        if po.get("cooldown_today"):
+            self.stop_cooldown_dates[sym] = str(po["cooldown_today"])
+        self.pending_order = None
+        name = self._symbol_name(sym)
+        if pnl is not None and ret_pct is not None:
+            kr_tag = "국내 ETF R8" if self.cfg.strategy_mode == "r8" else "국내 ETF R7"
+            self.last_event = f"Pending SELL filled: {name}({sym}) {ordered_qty}주 @ {fill_px:,.0f}원 (손익 {pnl:+,.0f}원 / {ret_pct:+.2f}%)"
+            self._notify(f"[{kr_tag}] 체결완료 SELL {name}({sym}) {ordered_qty}주 @ {fill_px:,.0f}원 | 손익 {pnl:+,.0f}원 ({ret_pct:+.2f}%)")
+        else:
+            self.last_event = f"Pending SELL filled: {sym}"
+
     def _reconcile_pending_order(
         self, now: datetime, positions: Dict[str, Position], today_str: str
     ) -> Optional[Dict[str, Any]]:
@@ -557,24 +942,10 @@ class KREtfMomentumTrader:
         cur_qty = int(positions[sym].quantity) if sym in positions else 0
 
         if side == "buy" and ordered_qty > 0 and cur_qty >= prev_qty + ordered_qty:
-            fill_px = positions[sym].avg_price if (sym in positions and positions[sym].avg_price > 0) else float(po.get("price", 0.0))
-            self.active_symbol = sym
-            self.peak_price = max(fill_px, self._get_live_price(sym))
-            self.entry_date = today_str
-            self.held_dates = [today_str]
-            self.pending_order = None
-            self.last_event = f"Pending BUY filled: {sym} ({cur_qty}주)"
+            self._complete_pending_buy_fill(po, positions, sym, order_id, cur_qty, today_str)
             return None
         if side == "sell" and cur_qty <= max(0, prev_qty - ordered_qty):
-            if cur_qty <= 0:
-                self.active_symbol = None
-                self.peak_price = 0.0
-                self.entry_date = None
-                self.held_dates = []
-            if po.get("cooldown_today"):
-                self.stop_cooldown_dates[sym] = str(po["cooldown_today"])
-            self.pending_order = None
-            self.last_event = f"Pending SELL filled: {sym}"
+            self._complete_pending_sell_fill(po, sym, order_id, ordered_qty, cur_qty, today_str)
             return None
 
         elapsed = 0.0
@@ -587,6 +958,7 @@ class KREtfMomentumTrader:
             elapsed = float(self.cfg.pending_order_timeout_seconds)
 
         if elapsed >= self.cfg.pending_order_timeout_seconds:
+            cancel_failed_gone = False
             if order_id and hasattr(self.broker, "cancel_order"):
                 try:
                     self.broker.cancel_order(order_id)
@@ -598,8 +970,23 @@ class KREtfMomentumTrader:
                             if still:
                                 self.last_event = f"Cancel failed for {side.upper()} {sym} #{order_id} (lock kept)"
                                 return {"action": "pending_cancel_failed", "symbol": sym, "order_id": order_id}
+                            cancel_failed_gone = True
                         except Exception:
                             return {"action": "pending_cancel_failed", "symbol": sym, "order_id": order_id}
+            if cancel_failed_gone:
+                try:
+                    if hasattr(self.broker, "invalidate_balance_cache"):
+                        self.broker.invalidate_balance_cache()
+                    positions = self.broker.get_positions()
+                    cur_qty = int(positions[sym].quantity) if sym in positions else 0
+                except Exception:
+                    pass
+                if side == "buy" and ordered_qty > 0 and cur_qty >= prev_qty + ordered_qty:
+                    self._complete_pending_buy_fill(po, positions, sym, order_id, cur_qty, today_str)
+                    return None
+                if side == "sell" and cur_qty <= max(0, prev_qty - ordered_qty):
+                    self._complete_pending_sell_fill(po, sym, order_id, ordered_qty, cur_qty, today_str)
+                    return None
             # Reconcile partial buy if any shares filled before cancel
             if side == "buy" and cur_qty > prev_qty:
                 self.active_symbol = sym
@@ -628,8 +1015,8 @@ class KREtfMomentumTrader:
         return float(px)
 
     def _execute_buy(self, symbol: str, cash: float, price: float, reason: str, today_str: str) -> Dict[str, Any]:
-        # Hard compliance guard: NEVER buy anything outside the 8-ETF whitelist
-        if symbol not in self.cfg.universe:
+        # Hard compliance guard: NEVER buy anything outside the whitelisted ETFs (+ KOFR safe ETF in R8)
+        if symbol not in self._allowed_symbols():
             self.last_event = f"BLOCKED non-ETF symbol {symbol}"
             return {"action": "blocked_non_etf", "symbol": symbol}
 
@@ -721,6 +1108,7 @@ class KREtfMomentumTrader:
             lower_limit=float(q.get("lower_limit", 0.0) or 0.0),
         )
         order = Order(symbol=symbol, side=Side.SELL, quantity=qty, order_type=OrderType.LIMIT, limit_price=limit_px)
+        setattr(order, "_reference_price", float(price))
         result = self.broker.place_order(order)
         if result.status == OrderStatus.FILLED:
             fill_px = result.filled_price or price
@@ -743,6 +1131,7 @@ class KREtfMomentumTrader:
                 "quantity": qty,
                 "prev_qty": int(pos.quantity),
                 "price": fill_px,
+                "avg_price": float(pos.avg_price),
                 "cooldown_today": cooldown_today,
                 "placed_at": self._now_fn().astimezone(_KST).isoformat(),
             }
@@ -763,7 +1152,7 @@ class KREtfMomentumTrader:
                 self.pending_order = None
             positions = self.broker.get_positions()
             results = []
-            for sym in self.cfg.universe:
+            for sym in self._allowed_symbols():
                 pos = positions.get(sym)
                 if pos and pos.quantity > 0:
                     px = self._get_live_price(sym) or pos.avg_price
@@ -776,14 +1165,15 @@ class KREtfMomentumTrader:
             now = self._now_fn().astimezone(_KST)
             account = self.broker.get_account()
             positions = self.broker.get_positions()
+            allowed = self._allowed_symbols()
             pos_list = []
             for sym, pos in positions.items():
-                px = self._get_live_price(sym) if sym in self.cfg.universe else pos.avg_price
+                px = self._get_live_price(sym) if sym in allowed else pos.avg_price
                 ret_pct = ((px - pos.avg_price) / pos.avg_price * 100.0) if pos.avg_price > 0 else 0.0
                 pos_list.append({
                     "symbol": sym,
-                    "name": self.cfg.universe.get(sym, sym),
-                    "is_whitelisted_etf": sym in self.cfg.universe,
+                    "name": self._symbol_name(sym),
+                    "is_whitelisted_etf": sym in allowed,
                     "quantity": pos.quantity,
                     "avg_price": round(pos.avg_price, 2),
                     "current_price": round(px, 2),
@@ -793,8 +1183,13 @@ class KREtfMomentumTrader:
                     "peak_price": self.peak_price if sym == self.active_symbol else 0.0,
                     "held_days": len(self.held_dates) if sym == self.active_symbol else 0,
                 })
+            is_r8 = self.cfg.strategy_mode == "r8"
             return {
-                "strategy": "KR ETF R7 Momentum Swing (8 Regular ETFs Only)",
+                "strategy": (
+                    "KR ETF R8 Balanced Sector Vol-Adjusted Momentum Rotation (8 ETFs + KOFR)"
+                    if is_r8
+                    else "KR ETF R7 Momentum Swing (8 Regular ETFs Only)"
+                ),
                 "dry_run": self.cfg.dry_run,
                 "paused": self.paused,
                 "trading_window_open": is_krx_etf_trading_window(now),
@@ -805,14 +1200,29 @@ class KREtfMomentumTrader:
                 "rankings": self.last_rankings,
                 "last_event": self.last_event,
                 "last_tick_at": self.last_tick_at,
-                "rules": {
-                    "whitelist_count": len(self.cfg.universe),
-                    "momentum_days": self.cfg.momentum_days,
-                    "fast_ma_days": self.cfg.fast_ma_days,
-                    "slow_ma_days": self.cfg.slow_ma_days,
-                    "trailing_stop_pct": self.cfg.trailing_stop_pct,
-                    "overheat_5d_pct": self.cfg.overheat_5d_pct,
-                    "rebalance_trading_days": self.cfg.rebalance_trading_days,
-                },
+                "rules": (
+                    {
+                        "strategy_mode": "r8",
+                        "whitelist_count": len(self.cfg.universe),
+                        "safe_symbol": self.cfg.safe_symbol or None,
+                        "r8_ma_days": self.cfg.r8_ma_days,
+                        "r8_rebalance_days": self.cfg.r8_rebalance_days,
+                        "r8_overheat_21d_pct": self.cfg.r8_overheat_21d_pct,
+                        "r8_hard_sl_pct": self.cfg.r8_hard_sl_pct,
+                        "r8_trailing_stop_pct": self.cfg.r8_trailing_stop_pct,
+                    }
+                    if is_r8
+                    else {
+                        "strategy_mode": "r7",
+                        "whitelist_count": len(self.cfg.universe),
+                        "momentum_days": self.cfg.momentum_days,
+                        "fast_ma_days": self.cfg.fast_ma_days,
+                        "slow_ma_days": self.cfg.slow_ma_days,
+                        "ma5_break_buffer_pct": self.cfg.ma5_break_buffer_pct,
+                        "trailing_stop_pct": self.cfg.trailing_stop_pct,
+                        "overheat_5d_pct": self.cfg.overheat_5d_pct,
+                        "rebalance_trading_days": self.cfg.rebalance_trading_days,
+                    }
+                ),
                 "trade_log": self.trade_log[:30],
             }

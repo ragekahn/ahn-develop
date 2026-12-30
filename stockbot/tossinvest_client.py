@@ -12,16 +12,24 @@ Authentication & Headers:
 from __future__ import annotations
 
 import gzip
+import hashlib
 import json
 import os
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from typing import Any, Dict, List, Optional
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX
+    fcntl = None  # type: ignore[assignment]
+
 from .http_utils import default_user_agent, urlopen as _urlopen
 from .logger import get_logger
+from .state_utils import atomic_write_json
 
 _USER_AGENT = default_user_agent("stockbot")
 
@@ -43,6 +51,7 @@ class TossInvestClient:
         market: str = "KR",
         account_seq: Optional[int] = None,
         timeout: float = 20.0,
+        token_cache_path: Optional[str] = None,
     ) -> None:
         self.log = get_logger()
         self._client_id = client_id or os.getenv("TOSSEST_CLIENT_ID", "").strip()
@@ -51,6 +60,12 @@ class TossInvestClient:
         self._base_url = (base_url or env_base or self.DEFAULT_BASE_URL).rstrip("/")
         self._market = (market or os.getenv("TOSSEST_MARKET", "KR") or "KR").upper()
         self._timeout = timeout
+        if token_cache_path is None:
+            raw_cache = os.getenv("TOSSEST_TOKEN_CACHE_PATH", ".toss_token_cache.json").strip()
+        else:
+            raw_cache = token_cache_path.strip()
+        self._token_cache_path = os.path.expanduser(raw_cache) if raw_cache else ""
+        self._lock = threading.RLock()
 
         if account_seq is None:
             env_seq = os.getenv("TOSSEST_ACCOUNT_SEQ", "").strip()
@@ -58,14 +73,16 @@ class TossInvestClient:
                 account_seq = int(env_seq)
         self._explicit_account_seq = account_seq
 
-        # token state
+        # token state (Toss allows ONLY 1 active token per client_id; re-issuance invalidates prior token)
         self._access_token: Optional[str] = None
         self._token_expires_at: float = 0.0
+        self._cache_mtime: float = 0.0
 
         # account state
         self._account_seq: Optional[int] = account_seq
         self._account_no: Optional[str] = None
         self._account_type: Optional[str] = None
+        self._sync_disk_token()
 
     # -- public introspection -------------------------------------------
     @property
@@ -82,40 +99,127 @@ class TossInvestClient:
     def account_no(self) -> Optional[str]:
         return self._account_no
 
-    # -- auth -----------------------------------------------------------
-    def _fetch_token(self) -> None:
-        if not self._client_id or not self._client_secret:
-            raise TossInvestAPIError(
-                "TOSSEST_CLIENT_ID and TOSSEST_CLIENT_SECRET are required"
-            )
-        url = f"{self._base_url}/oauth2/token"
-        form_data = urllib.parse.urlencode(
-            {
-                "grant_type": "client_credentials",
-                "client_id": self._client_id,
-                "client_secret": self._client_secret,
-            }
-        ).encode("utf-8")
-        data = self._raw_bytes(
-            "POST",
-            url,
-            payload=form_data,
-            content_type="application/x-www-form-urlencoded",
-        )
-        if not isinstance(data, dict) or "access_token" not in data:
-            raise TossInvestAPIError(f"unexpected /oauth2/token response: {data!r}")
-        self._access_token = data["access_token"]
+    # -- auth (file-locked single-token cache across processes) ---------
+    def _cache_key(self) -> str:
+        raw = f"{self._base_url}:{self._client_id}"
+        digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
+        return f"toss:{digest}"
+
+    def _read_disk_token(self) -> tuple[Optional[str], float, float]:
+        if not self._token_cache_path or not self._client_id or not os.path.exists(self._token_cache_path):
+            return None, 0.0, 0.0
         try:
-            expires_in = float(data.get("expires_in", 3600))
-        except (TypeError, ValueError):
-            expires_in = 3600.0
-        self._token_expires_at = time.time() + max(expires_in - 30, 10)
-        self.log.debug("TossInvest access token acquired (expires_in=%.0fs)", expires_in)
+            mtime = os.path.getmtime(self._token_cache_path)
+            with open(self._token_cache_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            entry = data.get(self._cache_key()) if isinstance(data, dict) else None
+            if isinstance(entry, dict):
+                tok = str(entry.get("access_token") or "")
+                exp = float(entry.get("expires_at") or 0.0)
+                if tok and time.time() < exp:
+                    return tok, exp, mtime
+        except Exception:
+            pass
+        return None, 0.0, 0.0
+
+    def _sync_disk_token(self) -> None:
+        if not self._token_cache_path or not self._client_id or not os.path.exists(self._token_cache_path):
+            return
+        try:
+            mtime = os.path.getmtime(self._token_cache_path)
+        except OSError:
+            return
+        if self._access_token and mtime <= self._cache_mtime:
+            return
+        tok, exp, mtime_read = self._read_disk_token()
+        if tok:
+            self._access_token = tok
+            self._token_expires_at = exp
+            self._cache_mtime = mtime_read
+
+    def _save_disk_token(self) -> None:
+        if not self._token_cache_path or not self._access_token or not self._client_id:
+            return
+        try:
+            existing: Dict[str, Any] = {}
+            if os.path.exists(self._token_cache_path):
+                try:
+                    with open(self._token_cache_path, "r", encoding="utf-8") as f:
+                        loaded = json.load(f)
+                    if isinstance(loaded, dict):
+                        existing = loaded
+                except Exception:
+                    existing = {}
+            existing[self._cache_key()] = {
+                "access_token": self._access_token,
+                "expires_at": self._token_expires_at,
+                "updated_at": time.time(),
+            }
+            atomic_write_json(self._token_cache_path, existing, chmod_mode=0o600)
+            self._cache_mtime = os.path.getmtime(self._token_cache_path)
+        except Exception as exc:
+            self.log.debug("Could not persist TossInvest token cache: %s", exc)
+
+    def _fetch_token(self, rejected_token: Optional[str] = None) -> None:
+        with self._lock:
+            if not self._client_id or not self._client_secret:
+                raise TossInvestAPIError(
+                    "TOSSEST_CLIENT_ID and TOSSEST_CLIENT_SECRET are required"
+                )
+            lock_fp = None
+            try:
+                if fcntl is not None and self._token_cache_path:
+                    lock_path = f"{os.path.abspath(self._token_cache_path)}.lock"
+                    os.makedirs(os.path.dirname(lock_path) or ".", exist_ok=True)
+                    lock_fp = open(lock_path, "a+", encoding="utf-8")
+                    fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX)
+
+                # Re-check shared disk token under lock so sibling bot tokens are never invalidated
+                disk_tok, disk_exp, disk_mtime = self._read_disk_token()
+                if disk_tok and disk_tok != rejected_token:
+                    self._access_token = disk_tok
+                    self._token_expires_at = disk_exp
+                    self._cache_mtime = disk_mtime
+                    return
+
+                url = f"{self._base_url}/oauth2/token"
+                form_data = urllib.parse.urlencode(
+                    {
+                        "grant_type": "client_credentials",
+                        "client_id": self._client_id,
+                        "client_secret": self._client_secret,
+                    }
+                ).encode("utf-8")
+                data = self._raw_bytes(
+                    "POST",
+                    url,
+                    payload=form_data,
+                    content_type="application/x-www-form-urlencoded",
+                )
+                if not isinstance(data, dict) or "access_token" not in data:
+                    raise TossInvestAPIError(f"unexpected /oauth2/token response: {data!r}")
+                self._access_token = str(data["access_token"])
+                try:
+                    expires_in = float(data.get("expires_in", 3600))
+                except (TypeError, ValueError):
+                    expires_in = 3600.0
+                self._token_expires_at = time.time() + max(expires_in - 60, 10)
+                self._save_disk_token()
+                self.log.debug("TossInvest access token acquired (expires_in=%.0fs)", expires_in)
+            finally:
+                if lock_fp is not None:
+                    try:
+                        if fcntl is not None:
+                            fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
+                    finally:
+                        lock_fp.close()
 
     def ensure_token(self) -> None:
-        if self._access_token and time.time() < self._token_expires_at:
-            return
-        self._fetch_token()
+        with self._lock:
+            self._sync_disk_token()
+            if self._access_token and time.time() < self._token_expires_at:
+                return
+            self._fetch_token()
 
     # -- account resolution --------------------------------------------
     def ensure_account(self) -> None:
@@ -171,8 +275,9 @@ class TossInvestClient:
             return self._raw(method, url, body=body, headers=headers)
         except TossInvestAPIError as exc:
             if "HTTP 401" in str(exc) and self._access_token is not None:
-                self.log.warning("TossInvest 401, re-acquiring token and retrying")
-                self._fetch_token()
+                bad_tok = self._access_token
+                self.log.warning("TossInvest 401, syncing/re-acquiring token and retrying")
+                self._fetch_token(rejected_token=bad_tok)
                 headers = self._headers(market=market, account=account)
                 return self._raw(method, url, body=body, headers=headers)
             raise
