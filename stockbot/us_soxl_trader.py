@@ -139,7 +139,7 @@ DEFAULT_US_ROTATION_UNIVERSE: List[str] = [
 
 @dataclass
 class USSoxlConfig:
-    strategy_mode: str = "s4b"  # "s4b" | "trend_flip" | "ai_momentum" | "us_1x_r8"
+    strategy_mode: str = "s4b"  # "s4b" | "trend_flip" | "ai_momentum" | "us_1x_r8" | "h1_r8_hybrid"
     bull_symbol: str = "SOXL"
     bear_symbol: str = "SOXS"
     regime_symbol: str = "SOXX"
@@ -150,6 +150,15 @@ class USSoxlConfig:
     rotation_overheat_21d_pct: float = 35.0
     r8_hard_sl_pct: float = 8.0
     r8_trailing_stop_pct: float = 10.0
+    r8_ma_close_based: bool = False
+    r8_ma_exit_buf_pct: float = 0.0
+    r8_ma_entry_buf_pct: float = 0.0
+    h1_fast_ma_period: int = 10
+    h1_mid_ma_period: int = 20
+    h1_slow_ma_period: int = 60
+    h1_hard_sl_pct: float = 12.0
+    h1_nml_exit: bool = False
+    after_market_sl_only: bool = True
     start_date: str = ""  # Optional YYYY-MM-DD (ET) before which trading waits
     live_proxy_symbol: str = "BTC-USD"
     ai_model: str = "Gemini Carbon (Low)"
@@ -183,6 +192,39 @@ class USSoxlConfig:
     max_capital_usd: float = 0.0  # Optional per-bot USD budget cap (0 = unlimited)
     telegram_bot_token: str = ""
     telegram_chat_id: str = ""
+    # V2 WTI Oil $80 x Trend Dynamic Beta Regime Filter (opt-in; default False preserves legacy behavior)
+    oil_filter_enabled: bool = False
+    oil_symbol: str = "CL=F"
+    oil_fallback_symbol: str = "USO"
+    oil_high_enter: float = 81.0
+    oil_high_exit: float = 79.0
+    oil_sma_days: int = 3
+    oil_fast_ma_period: int = 20
+    oil_slow_ma_period: int = 60
+    oil_pre_spike_floor: float = 68.0
+    oil_pre_spike_roc20_pct: float = 15.0
+    oil_stage2_scale: float = 0.85
+    oil_stage3_scale: float = 0.75
+    oil_stage4_scale: float = 0.50
+    oil_high_extra_universe: List[str] = field(default_factory=list)
+    oil_low_return_days: int = 5
+    oil_high_max_beta: float = 1.15
+    oil_hedge_min_corr: float = 0.15
+    # V2 Multi-Factor Quant Play (Smart R8+, opt-in; default False preserves legacy R8 behavior)
+    quant_play_enabled: bool = False
+    quant_benchmark_symbol: str = "SPY"
+    quant_er_weight: float = 0.20
+    quant_hysteresis_ratio: float = 1.15
+    quant_overheat_21d_pct: float = 45.0
+    quant_vol_scaled_stops: bool = True
+    quant_beat_safe_hurdle: bool = True
+    # Peer 2-bot rebalancing drift alert (opt-in; e.g. Bot #1 monitors Bot #2 on 50:50 target +/-10%p band)
+    peer_rebal_url: str = ""
+    peer_rebal_label: str = "Bot #2"
+    peer_rebal_target_pct: float = 50.0
+    peer_rebal_drift_pct: float = 10.0
+    peer_rebal_cooldown_hours: float = 24.0
+    peer_rebal_check_minutes: float = 10.0
 
     @classmethod
     def from_env(cls) -> "USSoxlConfig":
@@ -198,6 +240,8 @@ class USSoxlConfig:
             if raw_univ
             else list(DEFAULT_US_ROTATION_UNIVERSE)
         )
+        raw_oil_extra = os.getenv("US_OIL_HIGH_EXTRA_UNIVERSE", "").strip()
+        oil_extra_univ = [s.strip().upper() for s in raw_oil_extra.split(",") if s.strip()] if raw_oil_extra else []
         return cls(
             strategy_mode=os.getenv("US_STRATEGY_MODE", "s4b").strip().lower(),
             bull_symbol=os.getenv("US_BULL_SYMBOL", "SOXL").strip().upper(),
@@ -210,6 +254,15 @@ class USSoxlConfig:
             rotation_overheat_21d_pct=float(os.getenv("US_ROTATION_OVERHEAT_21D_PCT", "35.0")),
             r8_hard_sl_pct=float(os.getenv("US_R8_HARD_SL_PCT", "8.0")),
             r8_trailing_stop_pct=float(os.getenv("US_R8_TRAILING_STOP_PCT", "10.0")),
+            r8_ma_close_based=_bool("US_R8_MA_CLOSE_BASED", False),
+            r8_ma_exit_buf_pct=float(os.getenv("US_R8_MA_EXIT_BUF_PCT", "0.0") or "0.0"),
+            r8_ma_entry_buf_pct=float(os.getenv("US_R8_MA_ENTRY_BUF_PCT", "0.0") or "0.0"),
+            h1_fast_ma_period=int(os.getenv("US_H1_FAST_MA_PERIOD", "10")),
+            h1_mid_ma_period=int(os.getenv("US_H1_MID_MA_PERIOD", "20")),
+            h1_slow_ma_period=int(os.getenv("US_H1_SLOW_MA_PERIOD", "60")),
+            h1_hard_sl_pct=float(os.getenv("US_H1_HARD_SL_PCT", "12.0")),
+            h1_nml_exit=_bool("US_H1_NML_EXIT", False),
+            after_market_sl_only=_bool("US_AFTER_MARKET_SL_ONLY", True),
             start_date=os.getenv("US_START_DATE", "").strip(),
             live_proxy_symbol=os.getenv("US_LIVE_PROXY_SYMBOL", "BTC-USD").strip().upper(),
             ai_model=os.getenv("US_AI_MODEL", "Gemini Carbon (Low)").strip(),
@@ -243,6 +296,36 @@ class USSoxlConfig:
             max_capital_usd=float(os.getenv("US_MAX_CAPITAL_USD", "0") or "0"),
             telegram_bot_token=os.getenv("US_TELEGRAM_BOT_TOKEN", "").strip(),
             telegram_chat_id=os.getenv("US_TELEGRAM_CHAT_ID", "").strip(),
+            oil_filter_enabled=_bool("US_OIL_FILTER_ENABLED", False),
+            oil_symbol=os.getenv("US_OIL_SYMBOL", "CL=F").strip().upper(),
+            oil_fallback_symbol=os.getenv("US_OIL_FALLBACK_SYMBOL", "USO").strip().upper(),
+            oil_high_enter=float(os.getenv("US_OIL_HIGH_ENTER", "81.0") or "81.0"),
+            oil_high_exit=float(os.getenv("US_OIL_HIGH_EXIT", "79.0") or "79.0"),
+            oil_sma_days=int(os.getenv("US_OIL_SMA_DAYS", "3") or "3"),
+            oil_fast_ma_period=int(os.getenv("US_OIL_FAST_MA", "20") or "20"),
+            oil_slow_ma_period=int(os.getenv("US_OIL_SLOW_MA", "60") or "60"),
+            oil_pre_spike_floor=float(os.getenv("US_OIL_PRE_SPIKE_FLOOR", "68.0") or "68.0"),
+            oil_pre_spike_roc20_pct=float(os.getenv("US_OIL_PRE_SPIKE_ROC20_PCT", "15.0") or "15.0"),
+            oil_stage2_scale=float(os.getenv("US_OIL_STAGE2_SCALE", "0.85") or "0.85"),
+            oil_stage3_scale=float(os.getenv("US_OIL_STAGE3_SCALE", "0.75") or "0.75"),
+            oil_stage4_scale=float(os.getenv("US_OIL_STAGE4_SCALE", "0.50") or "0.50"),
+            oil_high_extra_universe=oil_extra_univ,
+            oil_low_return_days=int(os.getenv("US_OIL_LOW_RETURN_DAYS", "5") or "5"),
+            oil_high_max_beta=float(os.getenv("US_OIL_HIGH_MAX_BETA", "1.15") or "1.15"),
+            oil_hedge_min_corr=float(os.getenv("US_OIL_HEDGE_MIN_CORR", "0.15") or "0.15"),
+            quant_play_enabled=_bool("US_QUANT_PLAY_ENABLED", False),
+            quant_benchmark_symbol=os.getenv("US_QUANT_BENCHMARK_SYMBOL", "SPY").strip().upper(),
+            quant_er_weight=float(os.getenv("US_QUANT_ER_WEIGHT", "0.20") or "0.20"),
+            quant_hysteresis_ratio=float(os.getenv("US_QUANT_HYSTERESIS_RATIO", "1.15") or "1.15"),
+            quant_overheat_21d_pct=float(os.getenv("US_QUANT_OVERHEAT_21D_PCT", "45.0") or "45.0"),
+            quant_vol_scaled_stops=_bool("US_QUANT_VOL_SCALED_STOPS", True),
+            quant_beat_safe_hurdle=_bool("US_QUANT_BEAT_SAFE_HURDLE", True),
+            peer_rebal_url=os.getenv("US_PEER_REBAL_URL", "").strip(),
+            peer_rebal_label=os.getenv("US_PEER_REBAL_LABEL", "Bot #2").strip() or "Bot #2",
+            peer_rebal_target_pct=float(os.getenv("US_PEER_REBAL_TARGET_PCT", "50.0") or "50.0"),
+            peer_rebal_drift_pct=float(os.getenv("US_PEER_REBAL_DRIFT_PCT", "10.0") or "10.0"),
+            peer_rebal_cooldown_hours=float(os.getenv("US_PEER_REBAL_COOLDOWN_HOURS", "24.0") or "24.0"),
+            peer_rebal_check_minutes=float(os.getenv("US_PEER_REBAL_CHECK_MINUTES", "10.0") or "10.0"),
         )
 
 
@@ -291,11 +374,17 @@ class USSoxlSoxsTrader:
         live_proxy_fn: Optional[Callable[[str], Dict[str, Any]]] = None,
         ai_eval_fn: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
         now_fn: Optional[Callable[[], datetime]] = None,
+        peer_status_fn: Optional[Callable[[str], Dict[str, Any]]] = None,
     ) -> None:
         self.log = get_logger()
         self.broker = broker
         self.cfg = config or USSoxlConfig.from_env()
-        default_range = "6mo" if self.cfg.strategy_mode == "us_1x_r8" else "3mo"
+        if self.cfg.quant_play_enabled or self.cfg.oil_filter_enabled:
+            default_range = "1y"
+        elif self.cfg.strategy_mode in ("us_1x_r8", "h1_r8_hybrid"):
+            default_range = "6mo"
+        else:
+            default_range = "3mo"
         self._default_daily_range = default_range
         self._uses_default_daily = daily_closes_fn is None
         self._daily_closes_fn = daily_closes_fn or (lambda sym: fetch_yahoo_daily_closes(sym, range_str=default_range))
@@ -303,12 +392,15 @@ class USSoxlSoxsTrader:
         self._live_proxy_fn = live_proxy_fn or fetch_live_proxy_snapshot
         self._ai_eval_fn = ai_eval_fn
         self._now_fn = now_fn or (lambda: datetime.now(_ET))
+        self._peer_status_fn = peer_status_fn or self._fetch_peer_status
         self._lock = threading.RLock()
 
         # Persisted trading state
         self.tranches: int = 0
         self.last_buy_price: float = 0.0
         self.peak_price: float = 0.0
+        self.r8_close_peak: float = 0.0
+        self.oil_high_regime: bool = False
         self.tp_trail_active: bool = False
         self.realized_pnl_usd: float = 0.0
         self.active_symbol: Optional[str] = None
@@ -327,10 +419,15 @@ class USSoxlSoxsTrader:
         self._regime: Optional[RegimeSnapshot] = None
         self._regime_fetched_ts: float = 0.0
         self._rotation_daily_cache: Dict[str, tuple[float, List[float], Optional[str]]] = {}
+        self._rotation_daily_dates_cache: Dict[str, List[str]] = {}
+        self._oil_snapshot: Optional[Dict[str, Any]] = None
         self._ai_decision: Optional[Dict[str, Any]] = None
         self._ai_fetched_ts: float = 0.0
         self._last_proxy: Optional[Dict[str, Any]] = None
         self._last_alert_ts: Dict[str, float] = {}
+        self.last_peer_rebal_alert_ts: float = 0.0
+        self._peer_rebal_checked_ts: float = 0.0
+        self._peer_rebal_snapshot: Optional[Dict[str, Any]] = None
 
         self._load_state()
 
@@ -344,6 +441,8 @@ class USSoxlSoxsTrader:
             self.tranches = int(data.get("tranches", 0))
             self.last_buy_price = float(data.get("last_buy_price", 0.0))
             self.peak_price = float(data.get("peak_price", 0.0))
+            self.r8_close_peak = float(data.get("r8_close_peak", 0.0))
+            self.oil_high_regime = bool(data.get("oil_high_regime", False))
             self.tp_trail_active = bool(data.get("tp_trail_active", False))
             self.active_symbol = data.get("active_symbol")
             self.held_dates = list(data.get("held_dates", []))[-60:]
@@ -367,6 +466,7 @@ class USSoxlSoxsTrader:
                     4,
                 )
             self.last_event = str(data.get("last_event", "Restored"))
+            self.last_peer_rebal_alert_ts = float(data.get("last_peer_rebal_alert_ts", 0.0) or 0.0)
         except Exception as exc:
             self.log.warning("Failed to load US SOXL state: %s", exc)
 
@@ -377,6 +477,8 @@ class USSoxlSoxsTrader:
             "tranches": self.tranches,
             "last_buy_price": round(self.last_buy_price, 4),
             "peak_price": round(self.peak_price, 4),
+            "r8_close_peak": round(self.r8_close_peak, 4),
+            "oil_high_regime": self.oil_high_regime,
             "tp_trail_active": self.tp_trail_active,
             "realized_pnl_usd": round(self.realized_pnl_usd, 4),
             "active_symbol": self.active_symbol,
@@ -388,6 +490,7 @@ class USSoxlSoxsTrader:
             "paused": self.paused,
             "last_event": self.last_event,
             "last_tick_at": self.last_tick_at,
+            "last_peer_rebal_alert_ts": round(self.last_peer_rebal_alert_ts, 2),
             "trade_log": self.trade_log[-200:],
         }
         atomic_write_json(self.cfg.state_path, payload)
@@ -407,6 +510,9 @@ class USSoxlSoxsTrader:
             self.tranches = 0
             self.last_buy_price = 0.0
             self.peak_price = 0.0
+            self.r8_close_peak = 0.0
+            self.oil_high_regime = False
+            self._oil_snapshot = None
             self.tp_trail_active = False
             self.realized_pnl_usd = 0.0
             self.cooldown_until = None
@@ -448,6 +554,113 @@ class USSoxlSoxsTrader:
         if now_ts - last >= cooldown_sec:
             self._last_alert_ts[key] = now_ts
             self._notify(text)
+
+    @staticmethod
+    def _fetch_peer_status(url: str) -> Dict[str, Any]:
+        req = urllib.request.Request(url, headers={"User-Agent": _USER_AGENT})
+        with _urlopen(req, timeout=4) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    def _compute_own_bot_equity(
+        self,
+        account: Any,
+        positions: Dict[str, Position],
+        quote_prices: Optional[Dict[str, float]] = None,
+    ) -> float:
+        """Return this bot's isolated USD equity (safe for both dry-run and live shared-account bots)."""
+        if self.cfg.max_capital_usd > 0 and not self.cfg.dry_run:
+            managed_unrl = 0.0
+            for sym in self._managed_symbols():
+                pos = positions.get(sym)
+                if not pos or pos.quantity < 1.0:
+                    continue
+                cur_px = (quote_prices or {}).get(sym, 0.0)
+                if cur_px <= 0:
+                    cur_px = pos.current_price or pos.avg_price
+                    if cur_px <= 0:
+                        try:
+                            cur_px = self.broker.get_quote(sym).price
+                        except Exception:
+                            cur_px = pos.avg_price
+                managed_unrl += (cur_px - pos.avg_price) * pos.quantity
+            return round(max(0.0, self.cfg.max_capital_usd + self.realized_pnl_usd + managed_unrl), 2)
+        return round(float(account.equity), 2)
+
+    def check_peer_rebalance(self, force: bool = False) -> Optional[Dict[str, Any]]:
+        """Check 2-bot equity weight drift against peer bot and send a throttled Telegram rebalancing alert."""
+        if not self.cfg.peer_rebal_url:
+            return None
+        now_ts = time.time()
+        min_interval = max(1.0, float(self.cfg.peer_rebal_check_minutes)) * 60.0
+        if not force and self._peer_rebal_snapshot is not None and (now_ts - self._peer_rebal_checked_ts) < min_interval:
+            return self._peer_rebal_snapshot
+        try:
+            account = self.broker.get_account()
+            positions = self.broker.get_positions()
+            self_eq = self._compute_own_bot_equity(account, positions)
+            peer = self._peer_status_fn(self.cfg.peer_rebal_url) or {}
+            peer_eq = float(peer.get("bot_equity_usd") if peer.get("bot_equity_usd") is not None else (peer.get("equity_usd") or 0.0))
+            total_eq = self_eq + peer_eq
+            if total_eq <= 0:
+                return self._peer_rebal_snapshot
+
+            target_pct = max(5.0, min(95.0, float(self.cfg.peer_rebal_target_pct)))
+            drift_limit = max(1.0, float(self.cfg.peer_rebal_drift_pct))
+            self_pct = (self_eq / total_eq) * 100.0
+            peer_pct = 100.0 - self_pct
+            drift_pct = self_pct - target_pct
+            needs_rebalance = abs(drift_pct) >= drift_limit
+
+            target_self_usd = total_eq * (target_pct / 100.0)
+            target_peer_usd = total_eq - target_self_usd
+            transfer_usd = self_eq - target_self_usd  # >0: self -> peer, <0: peer -> self
+
+            snap: Dict[str, Any] = {
+                "checked_at": self._now_fn().astimezone(_KST).isoformat(),
+                "peer_label": self.cfg.peer_rebal_label,
+                "self_equity_usd": round(self_eq, 2),
+                "peer_equity_usd": round(peer_eq, 2),
+                "total_equity_usd": round(total_eq, 2),
+                "self_weight_pct": round(self_pct, 2),
+                "peer_weight_pct": round(peer_pct, 2),
+                "target_pct": round(target_pct, 1),
+                "drift_pct": round(drift_pct, 2),
+                "drift_limit_pct": round(drift_limit, 1),
+                "needs_rebalance": needs_rebalance,
+                "suggested_self_capital_usd": round(target_self_usd, 0),
+                "suggested_peer_capital_usd": round(target_peer_usd, 0),
+                "transfer_self_to_peer_usd": round(transfer_usd, 2),
+            }
+            self._peer_rebal_snapshot = snap
+            self._peer_rebal_checked_ts = now_ts
+
+            cooldown_sec = max(1.0, float(self.cfg.peer_rebal_cooldown_hours)) * 3600.0
+            if needs_rebalance and (now_ts - self.last_peer_rebal_alert_ts) >= cooldown_sec:
+                direction = (
+                    f"1번({self.cfg.bull_symbol}) → 2번({self.cfg.peer_rebal_label})"
+                    if transfer_usd > 0
+                    else f"2번({self.cfg.peer_rebal_label}) → 1번({self.cfg.bull_symbol})"
+                )
+                prefix = "[DRY-RUN] " if self.cfg.dry_run else ""
+                msg = (
+                    f"⚖️ {prefix}[토스 2-봇 비중 리밸런싱 알림]\n"
+                    f"목표 비중({target_pct:.0f}:{100.0 - target_pct:.0f}) 대비 ±{drift_limit:.1f}%p 이탈 감지!\n\n"
+                    f"• 1번 봇 ({self.cfg.bull_symbol}+R8): ${self_eq:,.2f} ({self_pct:.1f}%)\n"
+                    f"• 2번 봇 ({self.cfg.peer_rebal_label}): ${peer_eq:,.2f} ({peer_pct:.1f}%)\n"
+                    f"• 합산 평가액: ${total_eq:,.2f} (이탈 {drift_pct:+.1f}%p)\n\n"
+                    f"📌 권장 리밸런싱:\n"
+                    f"• 예산 이동: {direction} ${abs(transfer_usd):,.2f}\n"
+                    f"• 권장 US_MAX_CAPITAL_USD: 1번 ${target_self_usd:,.0f} / 2번 ${target_peer_usd:,.0f}\n"
+                    f"  (적용 시 양 봇 state의 realized_pnl_usd를 0으로 초기화)"
+                )
+                self._notify(msg)
+                self.last_peer_rebal_alert_ts = now_ts
+                self._save_state()
+                snap["alert_sent"] = True
+            return snap
+        except Exception as exc:
+            self.log.warning("Peer rebalance check failed (%s): %s", self.cfg.peer_rebal_url, exc)
+            return self._peer_rebal_snapshot
 
     # -- Session & Regime ------------------------------------------------
     def is_session_allowed(self, session: USMarketSession) -> bool:
@@ -697,9 +910,27 @@ class USSoxlSoxsTrader:
     def _managed_symbols(self) -> List[str]:
         if self.cfg.strategy_mode == "us_1x_r8":
             syms = list(self.cfg.rotation_universe)
+            for s in self.cfg.oil_high_extra_universe:
+                if s and s not in syms:
+                    syms.append(s)
             if self.cfg.safe_symbol and self.cfg.safe_symbol not in syms:
                 syms.append(self.cfg.safe_symbol)
             # Keep tracking active_symbol even after a quarterly universe swap so held shares are never orphaned
+            if self.active_symbol and self.active_symbol not in syms:
+                syms.append(self.active_symbol)
+            return syms
+        if self.cfg.strategy_mode == "h1_r8_hybrid":
+            syms = [self.cfg.bull_symbol]
+            if self.cfg.bear_symbol and self.cfg.bear_symbol not in syms:
+                syms.append(self.cfg.bear_symbol)
+            for s in self.cfg.rotation_universe:
+                if s not in syms:
+                    syms.append(s)
+            for s in self.cfg.oil_high_extra_universe:
+                if s and s not in syms:
+                    syms.append(s)
+            if self.cfg.safe_symbol and self.cfg.safe_symbol not in syms:
+                syms.append(self.cfg.safe_symbol)
             if self.active_symbol and self.active_symbol not in syms:
                 syms.append(self.active_symbol)
             return syms
@@ -717,6 +948,10 @@ class USSoxlSoxsTrader:
             self.last_tick_at = now.astimezone(_KST).isoformat()
             session = detect_us_session(now)
 
+            # Peer 2-bot rebalancing drift monitor (throttled; runs even outside regular session)
+            if self.cfg.peer_rebal_url:
+                self.check_peer_rebalance()
+
             if self.paused:
                 self.last_event = "Paused by user"
                 self._save_state()
@@ -729,6 +964,11 @@ class USSoxlSoxsTrader:
             if self.cfg.strategy_mode == "us_1x_r8":
                 if session != USMarketSession.REGULAR:
                     self.last_event = f"US 1x R8 waits for REGULAR session (current: {session.value})"
+                    return {"action": "closed", "session": session.value}
+            elif self.cfg.strategy_mode == "h1_r8_hybrid":
+                allow_am = self.cfg.allow_after_market and session == USMarketSession.AFTER_MARKET
+                if session != USMarketSession.REGULAR and not allow_am:
+                    self.last_event = f"H1+R8 waits for REGULAR session (current: {session.value})"
                     return {"action": "closed", "session": session.value}
             elif not self.is_session_allowed(session):
                 self.last_event = f"Market session {session.value} not active"
@@ -759,11 +999,11 @@ class USSoxlSoxsTrader:
                 account = self.broker.get_account()
                 positions = self.broker.get_positions()
 
-            # Filter only managed symbols for the active strategy
+            # Filter only managed symbols with >= 1 whole tradable share (prevents <1 fractional dust sell-rejection loops)
             managed = self._managed_symbols()
             held_syms = [
                 s for s in managed
-                if s in positions and positions[s].quantity > 0
+                if s in positions and positions[s].quantity >= 1.0
             ]
             if len(held_syms) > 1:
                 self.log.warning("US_SOXL_TRADER holding multiple managed symbols simultaneously: %s", held_syms)
@@ -779,6 +1019,7 @@ class USSoxlSoxsTrader:
                 self.tranches = 0
                 self.last_buy_price = 0.0
                 self.peak_price = 0.0
+                self.r8_close_peak = 0.0
                 self.tp_trail_active = False
                 self.held_dates = []
             else:
@@ -789,6 +1030,7 @@ class USSoxlSoxsTrader:
                     self.tranches = 1
                     self.last_buy_price = pos.avg_price
                     self.peak_price = pos.avg_price
+                    self.r8_close_peak = pos.avg_price
                     self.tp_trail_active = False
                     self.held_dates = [today_et]
                 else:
@@ -803,6 +1045,10 @@ class USSoxlSoxsTrader:
             # 0a) US 1x R8 Balanced High-Beta Sector Rotation (REGULAR session only)
             if self.cfg.strategy_mode == "us_1x_r8":
                 return self._tick_us_1x_r8(now, today_et, session, account, positions, held_syms)
+
+            # 0a2) H1 3x Trend-Ride (Bull) + R8 Strong Sector Rotation (Bear/Chop) Hybrid
+            if self.cfg.strategy_mode == "h1_r8_hybrid":
+                return self._tick_h1_r8_hybrid(now, today_et, session, account, positions, held_syms)
 
             # Fetch daily regime with graceful fallback to cached regime on Yahoo errors
             regime: Optional[RegimeSnapshot] = None
@@ -1063,10 +1309,13 @@ class USSoxlSoxsTrader:
         if self._uses_default_daily:
             pairs = fetch_yahoo_daily_closes_with_dates(symbol, range_str=self._default_daily_range)
             closes = [c for _, c in pairs]
-            last_dt = pairs[-1][0] if pairs else None
+            dates = [d for d, _ in pairs]
+            last_dt = dates[-1] if dates else None
+            self._rotation_daily_dates_cache[symbol] = dates
         else:
             closes = self._daily_closes_fn(symbol)
             last_dt = None
+            self._rotation_daily_dates_cache.pop(symbol, None)
         self._rotation_daily_cache[symbol] = (now_ts, closes, last_dt)
         return closes, last_dt
 
@@ -1074,12 +1323,277 @@ class USSoxlSoxsTrader:
         closes, _ = self._get_rotation_daily_closes_and_last_date(symbol)
         return closes
 
-    def score_us_1x_r8(self, today_et: Optional[str] = None) -> List[Dict[str, Any]]:
-        """Score the balanced 1x US sector ETF universe using vol-adjusted 1m+3m momentum."""
+    def _get_completed_daily_series_with_dates(
+        self, symbol: str, ref_today: str
+    ) -> tuple[List[float], Optional[List[str]]]:
+        hist, last_dt = self._get_rotation_daily_closes_and_last_date(symbol)
+        raw_dates = self._rotation_daily_dates_cache.get(symbol)
+        if last_dt is not None and last_dt == ref_today and len(hist) > 1:
+            closes = list(hist[:-1])
+            dates = list(raw_dates[:-1]) if (raw_dates and len(raw_dates) == len(hist)) else None
+        else:
+            closes = list(hist)
+            dates = list(raw_dates) if (raw_dates and len(raw_dates) == len(hist)) else None
+        return closes, dates
+
+    @staticmethod
+    def _calc_efficiency_ratio(series: List[float], period: int = 20) -> float:
+        if len(series) < period + 1:
+            return 0.5
+        net = abs(series[-1] - series[-(period + 1)])
+        path = sum(abs(series[j] - series[j - 1]) for j in range(len(series) - period, len(series)))
+        return (net / path) if path > 1e-12 else 0.0
+
+    @staticmethod
+    def _aligned_daily_returns(
+        sym_closes: List[float],
+        sym_dates: Optional[List[str]],
+        ref_closes: List[float],
+        ref_dates: Optional[List[str]],
+        period: int = 60,
+    ) -> tuple[List[float], List[float]]:
+        if sym_dates and ref_dates:
+            ref_map = {d: c for d, c in zip(ref_dates, ref_closes) if c > 0}
+            aligned_s: List[float] = []
+            aligned_r: List[float] = []
+            for d, sc in zip(sym_dates, sym_closes):
+                rc = ref_map.get(d)
+                if sc > 0 and rc is not None:
+                    aligned_s.append(sc)
+                    aligned_r.append(rc)
+        else:
+            n = min(len(sym_closes), len(ref_closes))
+            aligned_s = [float(x) for x in sym_closes[-n:]]
+            aligned_r = [float(x) for x in ref_closes[-n:]]
+        if len(aligned_s) < 16:
+            return [], []
+        use_n = min(len(aligned_s) - 1, period)
+        rs: List[float] = []
+        rr: List[float] = []
+        start_k = len(aligned_s) - use_n
+        for k in range(start_k, len(aligned_s)):
+            s0, s1 = aligned_s[k - 1], aligned_s[k]
+            r0, r1 = aligned_r[k - 1], aligned_r[k]
+            if s0 > 0 and s1 > 0 and r0 > 0 and r1 > 0:
+                rs.append((s1 / s0) - 1.0)
+                rr.append((r1 / r0) - 1.0)
+        return rs, rr
+
+    @classmethod
+    def _calc_beta_and_corr(
+        cls,
+        sym_closes: List[float],
+        sym_dates: Optional[List[str]],
+        bench_closes: List[float],
+        bench_dates: Optional[List[str]],
+        oil_closes: Optional[List[float]] = None,
+        oil_dates: Optional[List[str]] = None,
+        period: int = 60,
+    ) -> tuple[float, float]:
+        beta = 1.0
+        rs_b, rb = cls._aligned_daily_returns(sym_closes, sym_dates, bench_closes, bench_dates, period)
+        if len(rs_b) >= 15:
+            ms = sum(rs_b) / len(rs_b)
+            mb = sum(rb) / len(rb)
+            cov = sum((a - ms) * (b - mb) for a, b in zip(rs_b, rb))
+            var_b = sum((b - mb) ** 2 for b in rb)
+            if var_b > 1e-12:
+                beta = cov / var_b
+
+        oil_corr = 0.0
+        if oil_closes:
+            rs_o, ro = cls._aligned_daily_returns(sym_closes, sym_dates, oil_closes, oil_dates, period)
+            if len(rs_o) >= 15:
+                ms2 = sum(rs_o) / len(rs_o)
+                mo2 = sum(ro) / len(ro)
+                cov2 = sum((a - ms2) * (b - mo2) for a, b in zip(rs_o, ro))
+                vs2 = sum((a - ms2) ** 2 for a in rs_o)
+                vo2 = sum((b - mo2) ** 2 for b in ro)
+                if vs2 > 1e-12 and vo2 > 1e-12:
+                    oil_corr = cov2 / math.sqrt(vs2 * vo2)
+        return beta, oil_corr
+
+    def _evaluate_oil_regime(self, today_et: Optional[str] = None) -> Dict[str, Any]:
+        """Evaluate WTI Oil $80 stateful hysteresis + 20MA/60MA structural trend regime."""
+        ref_today = today_et or self._now_fn().astimezone(_ET).strftime("%Y-%m-%d")
+        if not self.cfg.oil_filter_enabled:
+            snap = {
+                "enabled": False,
+                "symbol": self.cfg.oil_symbol,
+                "oil_high_regime": False,
+                "stage": 1,
+                "stage_label": "DISABLED",
+                "exposure_scale": 1.0,
+                "beta_tilt": 0.0,
+                "wti_rising": False,
+                "struct_uptrend": False,
+                "updated_at": self._now_fn().astimezone(_KST).isoformat(),
+            }
+            self._oil_snapshot = snap
+            return snap
+
+        sma_n = max(1, int(self.cfg.oil_sma_days))
+        fast_n = max(5, int(self.cfg.oil_fast_ma_period))
+        slow_n = max(fast_n + 1, int(self.cfg.oil_slow_ma_period))
+        try:
+            raw_series, _ = self._get_completed_daily_series_with_dates(self.cfg.oil_symbol, ref_today)
+            pos_series = [float(c) for c in raw_series if c is not None and float(c) > 0]
+            if len(pos_series) < fast_n + 1:
+                raise RuntimeError(f"Insufficient {self.cfg.oil_symbol} bars: {len(pos_series)}")
+
+            wti_close = pos_series[-1]
+            wti_sma = sum(pos_series[-sma_n:]) / min(len(pos_series), sma_n)
+            wti_ma20 = sum(pos_series[-fast_n:]) / min(len(pos_series), fast_n)
+            wti_ma60 = sum(pos_series[-slow_n:]) / min(len(pos_series), slow_n)
+            roc20_pct = (
+                ((wti_close / pos_series[-21]) - 1.0) * 100.0
+                if (len(pos_series) >= 21 and pos_series[-21] > 0)
+                else 0.0
+            )
+
+            prev_high = self.oil_high_regime
+            if not self.oil_high_regime and wti_sma >= self.cfg.oil_high_enter:
+                self.oil_high_regime = True
+            elif self.oil_high_regime and wti_sma <= self.cfg.oil_high_exit:
+                self.oil_high_regime = False
+            if self.oil_high_regime != prev_high:
+                self.log.info(
+                    "US_OIL_REGIME transition %s -> %s (%s %dd_SMA=$%.2f, enter=$%.1f/exit=$%.1f)",
+                    "HIGH" if prev_high else "LOW",
+                    "HIGH" if self.oil_high_regime else "LOW",
+                    self.cfg.oil_symbol,
+                    sma_n,
+                    wti_sma,
+                    self.cfg.oil_high_enter,
+                    self.cfg.oil_high_exit,
+                )
+                self._save_state()
+
+            wti_rising = wti_sma > wti_ma20
+            struct_uptrend = (wti_ma20 > wti_ma60) and wti_rising
+
+            if not self.oil_high_regime:
+                if (
+                    wti_sma >= self.cfg.oil_pre_spike_floor
+                    and roc20_pct >= self.cfg.oil_pre_spike_roc20_pct
+                    and wti_rising
+                ):
+                    stage = 2
+                    stage_label = "STAGE2_PRE_SPIKE"
+                    exp_scale = self.cfg.oil_stage2_scale
+                    beta_tilt = 0.25
+                else:
+                    stage = 1
+                    stage_label = "STAGE1_LOW_OIL"
+                    exp_scale = 1.0
+                    beta_tilt = 0.0
+            else:
+                if struct_uptrend:
+                    stage = 4
+                    stage_label = "STAGE4_HIGH_OIL_SHOCK"
+                    exp_scale = self.cfg.oil_stage4_scale
+                    beta_tilt = 1.15
+                else:
+                    stage = 3
+                    stage_label = "STAGE3_HIGH_OIL_COOLING"
+                    exp_scale = self.cfg.oil_stage3_scale
+                    beta_tilt = 0.55
+
+            snap = {
+                "enabled": True,
+                "symbol": self.cfg.oil_symbol,
+                "source": "primary",
+                "wti_close": round(wti_close, 2),
+                "wti_sma": round(wti_sma, 2),
+                "wti_ma_fast": round(wti_ma20, 2),
+                "wti_ma_slow": round(wti_ma60, 2),
+                "roc20_pct": round(roc20_pct, 2),
+                "oil_high_regime": self.oil_high_regime,
+                "stage": stage,
+                "stage_label": stage_label,
+                "exposure_scale": round(float(exp_scale), 2),
+                "beta_tilt": round(float(beta_tilt), 2),
+                "wti_rising": wti_rising,
+                "struct_uptrend": struct_uptrend,
+                "updated_at": self._now_fn().astimezone(_KST).isoformat(),
+            }
+            self._oil_snapshot = snap
+            return snap
+        except Exception as exc:
+            self.log.warning("US oil regime fetch failed for %s -> fallback: %s", self.cfg.oil_symbol, exc)
+            if self._oil_snapshot is not None and self._oil_snapshot.get("enabled"):
+                cached_snap = dict(self._oil_snapshot)
+                cached_snap["source"] = "cached_fallback"
+                cached_snap["fallback_error"] = str(exc)[:120]
+                self._oil_snapshot = cached_snap
+                return cached_snap
+
+            # Cold-start fallback: preserve persisted oil_high_regime; use USO only for relative trend direction
+            wti_rising = False
+            struct_uptrend = False
+            if self.cfg.oil_fallback_symbol:
+                try:
+                    fb_raw, _ = self._get_completed_daily_series_with_dates(self.cfg.oil_fallback_symbol, ref_today)
+                    fb_pos = [float(c) for c in fb_raw if c is not None and float(c) > 0]
+                    if len(fb_pos) >= fast_n + 1:
+                        fb_sma = sum(fb_pos[-sma_n:]) / min(len(fb_pos), sma_n)
+                        fb_ma20 = sum(fb_pos[-fast_n:]) / min(len(fb_pos), fast_n)
+                        fb_ma60 = sum(fb_pos[-slow_n:]) / min(len(fb_pos), slow_n)
+                        wti_rising = fb_sma > fb_ma20
+                        struct_uptrend = (fb_ma20 > fb_ma60) and wti_rising
+                except Exception as fb_exc:
+                    self.log.warning("US oil fallback (%s) also failed: %s", self.cfg.oil_fallback_symbol, fb_exc)
+
+            if self.oil_high_regime:
+                stage = 4 if struct_uptrend else 3
+                stage_label = "STAGE4_HIGH_OIL_SHOCK" if struct_uptrend else "STAGE3_HIGH_OIL_COOLING"
+                exp_scale = self.cfg.oil_stage4_scale if struct_uptrend else self.cfg.oil_stage3_scale
+                beta_tilt = 1.15 if struct_uptrend else 0.55
+            else:
+                stage = 1
+                stage_label = "STAGE1_LOW_OIL"
+                exp_scale = 1.0
+                beta_tilt = 0.0
+            snap = {
+                "enabled": True,
+                "symbol": self.cfg.oil_symbol,
+                "source": "persisted_state_fallback",
+                "fallback_error": str(exc)[:120],
+                "oil_high_regime": self.oil_high_regime,
+                "stage": stage,
+                "stage_label": stage_label,
+                "exposure_scale": round(float(exp_scale), 2),
+                "beta_tilt": round(float(beta_tilt), 2),
+                "wti_rising": wti_rising,
+                "struct_uptrend": struct_uptrend,
+                "updated_at": self._now_fn().astimezone(_KST).isoformat(),
+            }
+            self._oil_snapshot = snap
+            return snap
+
+    def _active_r8_universe(self, oil_high_active: bool) -> List[str]:
+        active = list(self.cfg.rotation_universe)
+        if oil_high_active:
+            for s in self.cfg.oil_high_extra_universe:
+                if s and s not in active:
+                    active.append(s)
+        return active
+
+    def score_us_1x_r8(
+        self,
+        today_et: Optional[str] = None,
+        oil_snap: Optional[Dict[str, Any]] = None,
+    ) -> List[Dict[str, Any]]:
+        """Score the 1x US sector ETF universe (supports V2 Multi-Factor Quant Play & Oil-$80 Beta Gating)."""
         rankings: List[Dict[str, Any]] = []
         ma_n = max(10, int(self.cfg.rotation_ma_days))
         ref_today = today_et or self._now_fn().astimezone(_ET).strftime("%Y-%m-%d")
-        active_univ = list(self.cfg.rotation_universe)
+        if oil_snap is None and self.cfg.oil_filter_enabled:
+            oil_snap = self._evaluate_oil_regime(today_et=ref_today)
+        oil_high_on = bool(self.cfg.oil_filter_enabled and oil_snap and oil_snap.get("oil_high_regime"))
+        quant_on = bool(self.cfg.quant_play_enabled)
+
+        active_univ = self._active_r8_universe(oil_high_on)
         eval_syms = list(active_univ)
         if (
             self.active_symbol
@@ -1087,6 +1601,50 @@ class USSoxlSoxsTrader:
             and self.active_symbol != self.cfg.safe_symbol
         ):
             eval_syms.append(self.active_symbol)
+
+        # Pre-load benchmark (SPY), WTI oil (CL=F), and safe-asset (SGOV/BIL) series when Quant/Oil features are active
+        bench_closes: List[float] = []
+        bench_dates: Optional[List[str]] = None
+        oil_closes: List[float] = []
+        oil_dates: Optional[List[str]] = None
+        if quant_on or oil_high_on:
+            try:
+                bench_closes, bench_dates = self._get_completed_daily_series_with_dates(
+                    self.cfg.quant_benchmark_symbol, ref_today
+                )
+            except Exception as exc:
+                self.log.warning("Quant benchmark (%s) fetch failed: %s", self.cfg.quant_benchmark_symbol, exc)
+            if self.cfg.oil_filter_enabled:
+                try:
+                    oil_closes, oil_dates = self._get_completed_daily_series_with_dates(self.cfg.oil_symbol, ref_today)
+                except Exception:
+                    oil_closes, oil_dates = [], None
+
+        safe_hurdle_pct = 0.0
+        if quant_on and self.cfg.quant_beat_safe_hurdle and self.cfg.safe_symbol:
+            try:
+                shist, slast_dt = self._get_rotation_daily_closes_and_last_date(self.cfg.safe_symbol)
+                s_series = list(shist[:-1]) if (slast_dt is not None and slast_dt == ref_today and len(shist) > 1) else list(shist)
+                try:
+                    sq = self.broker.get_quote(self.cfg.safe_symbol)
+                    if sq and sq.price > 0:
+                        s_series = s_series + [sq.price]
+                except Exception:
+                    pass
+                if len(s_series) >= 127:
+                    sr21 = ((s_series[-1] / s_series[-22]) - 1.0) * 100.0
+                    sr63 = ((s_series[-1] / s_series[-64]) - 1.0) * 100.0
+                    sr126 = ((s_series[-1] / s_series[-127]) - 1.0) * 100.0
+                    safe_hurdle_pct = max(0.0, 0.45 * sr21 + 0.35 * sr63 + 0.20 * sr126)
+                elif len(s_series) >= 64:
+                    sr21 = ((s_series[-1] / s_series[-22]) - 1.0) * 100.0
+                    sr63 = ((s_series[-1] / s_series[-64]) - 1.0) * 100.0
+                    safe_hurdle_pct = max(0.0, (0.45 / 0.80) * sr21 + (0.35 / 0.80) * sr63)
+            except Exception as exc:
+                self.log.debug("Safe hurdle (%s) calc fallback to 0%%: %s", self.cfg.safe_symbol, exc)
+
+        overheat_cap = self.cfg.quant_overheat_21d_pct if quant_on else self.cfg.rotation_overheat_21d_pct
+
         for sym in eval_syms:
             in_universe = sym in active_univ
             try:
@@ -1104,7 +1662,16 @@ class USSoxlSoxsTrader:
                 ma_val = sum(series[-ma_n:]) / ma_n
                 r21 = ((live_px / series[-22]) - 1.0) * 100.0
                 r63 = ((live_px / series[-64]) - 1.0) * 100.0
-                blend_mom = 0.5 * r21 + 0.5 * r63
+                r126: Optional[float] = None
+                if quant_on:
+                    if len(series) >= 127:
+                        r126 = ((live_px / series[-127]) - 1.0) * 100.0
+                        blend_mom = 0.45 * r21 + 0.35 * r63 + 0.20 * r126
+                    else:
+                        blend_mom = (0.45 / 0.80) * r21 + (0.35 / 0.80) * r63
+                else:
+                    blend_mom = 0.5 * r21 + 0.5 * r63
+
                 # 20-day annualized realized volatility
                 drets = [(series[j] / series[j - 1]) - 1.0 for j in range(len(series) - 20, len(series))]
                 mean_r = sum(drets) / len(drets)
@@ -1112,17 +1679,70 @@ class USSoxlSoxsTrader:
                 vol20 = max(0.08, math.sqrt(var_r) * math.sqrt(252.0))
                 score = (blend_mom / 100.0) / vol20
 
+                er20: Optional[float] = None
+                beta_60d: Optional[float] = None
+                oil_corr_60d: Optional[float] = None
+                is_oil_hedge = False
+
+                if quant_on:
+                    er20 = self._calc_efficiency_ratio(series, 20)
+                    if blend_mom > 0 and self.cfg.quant_er_weight > 0:
+                        w_er = self.cfg.quant_er_weight
+                        score *= (1.0 - w_er) + w_er * (2.0 * er20)
+
+                if (quant_on or oil_high_on) and bench_closes:
+                    comp_closes, comp_dates = self._get_completed_daily_series_with_dates(sym, ref_today)
+                    beta_60d, oil_corr_60d = self._calc_beta_and_corr(
+                        comp_closes,
+                        comp_dates,
+                        bench_closes,
+                        bench_dates,
+                        oil_closes if oil_closes else None,
+                        oil_dates,
+                        period=60,
+                    )
+                    if oil_high_on and oil_snap is not None:
+                        clamped_beta = max(0.45, min(2.00, beta_60d))
+                        is_oil_hedge = bool(oil_snap.get("wti_rising")) and (
+                            oil_corr_60d >= self.cfg.oil_hedge_min_corr
+                        )
+                        if score > 0:
+                            if is_oil_hedge:
+                                score *= 1.0 + 0.35 * min(0.70, oil_corr_60d)
+                            else:
+                                tilt = float(oil_snap.get("beta_tilt", 0.0))
+                                if tilt > 0:
+                                    score /= clamped_beta ** (0.75 * tilt)
+
                 reasons: List[str] = []
                 if not in_universe:
                     reasons.append("유니버스 교체 제외(청산 대상)")
-                if live_px < ma_val:
-                    reasons.append(f"{ma_n}MA 이탈(${live_px:.2f}<${ma_val:.2f})")
-                if blend_mom <= 0:
+                entry_ma_floor = ma_val * (1.0 + max(0.0, float(self.cfg.r8_ma_entry_buf_pct)) / 100.0)
+                if sym == self.active_symbol:
+                    exit_ma_floor = ma_val * (1.0 - max(0.0, float(self.cfg.r8_ma_exit_buf_pct)) / 100.0)
+                    if live_px < exit_ma_floor:
+                        reasons.append(f"{ma_n}MA 이탈(${live_px:.2f}<${exit_ma_floor:.2f})")
+                elif live_px < entry_ma_floor:
+                    reasons.append(f"{ma_n}MA 이탈(${live_px:.2f}<${entry_ma_floor:.2f})")
+                if quant_on and self.cfg.quant_beat_safe_hurdle:
+                    if blend_mom <= safe_hurdle_pct:
+                        reasons.append(f"단기채허들 미달({blend_mom:+.1f}%<={safe_hurdle_pct:+.1f}%)")
+                elif blend_mom <= 0:
                     reasons.append(f"복합모멘텀 음수({blend_mom:+.1f}%)")
-                if self.cfg.rotation_overheat_21d_pct > 0 and r21 >= self.cfg.rotation_overheat_21d_pct:
-                    reasons.append(f"단기과열(21d {r21:+.1f}%>={self.cfg.rotation_overheat_21d_pct:.0f}%)")
+                if overheat_cap > 0 and r21 >= overheat_cap:
+                    reasons.append(f"단기과열(21d {r21:+.1f}%>={overheat_cap:.0f}%)")
+                if (
+                    oil_high_on
+                    and oil_snap is not None
+                    and int(oil_snap.get("stage", 1)) == 4
+                    and beta_60d is not None
+                    and not is_oil_hedge
+                    and beta_60d > self.cfg.oil_high_max_beta
+                ):
+                    reasons.append(f"고유가 고베타 제한(Beta60 {beta_60d:.2f}>{self.cfg.oil_high_max_beta:.2f})")
+
                 eligible = len(reasons) == 0
-                rankings.append({
+                row: Dict[str, Any] = {
                     "symbol": sym,
                     "price": round(live_px, 4),
                     "bid": round(quote.bid, 4),
@@ -1135,12 +1755,41 @@ class USSoxlSoxsTrader:
                     "score": round(score, 4),
                     "eligible": eligible,
                     "reason": "적격" if eligible else ", ".join(reasons),
-                })
+                }
+                if r126 is not None:
+                    row["ret126_pct"] = round(r126, 2)
+                if er20 is not None:
+                    row["er20"] = round(er20, 3)
+                if beta_60d is not None:
+                    row["beta_60d"] = round(beta_60d, 2)
+                if oil_corr_60d is not None:
+                    row["oil_corr_60d"] = round(oil_corr_60d, 2)
+                if quant_on and self.cfg.quant_beat_safe_hurdle:
+                    row["safe_hurdle_pct"] = round(safe_hurdle_pct, 2)
+                rankings.append(row)
             except Exception as exc:
                 self.log.warning("US 1x R8 score failed for %s: %s", sym, exc)
         rankings.sort(key=lambda x: (x["eligible"], x["score"]), reverse=True)
         self.last_rankings = [r for r in rankings if r["symbol"] in active_univ]
         return rankings
+
+    def _r8_vol_stop_multiplier(self, symbol: str, ref_today: str, fallback_vol_pct: Optional[float] = None) -> float:
+        if not (self.cfg.quant_play_enabled and self.cfg.quant_vol_scaled_stops):
+            return 1.0
+        vol20_dec = (fallback_vol_pct / 100.0) if (fallback_vol_pct and fallback_vol_pct > 0) else 0.0
+        if vol20_dec <= 0:
+            try:
+                comp, _ = self._get_completed_daily_series_with_dates(symbol, ref_today)
+                if len(comp) >= 21:
+                    drets = [(comp[j] / comp[j - 1]) - 1.0 for j in range(len(comp) - 20, len(comp))]
+                    mean_r = sum(drets) / len(drets)
+                    var_r = sum((x - mean_r) ** 2 for x in drets) / max(1, len(drets) - 1)
+                    vol20_dec = max(0.08, math.sqrt(var_r) * math.sqrt(252.0))
+            except Exception:
+                vol20_dec = 0.22
+        if vol20_dec <= 0:
+            return 1.0
+        return max(1.0, min(1.8, vol20_dec / 0.22))
 
     def _tick_us_1x_r8(
         self,
@@ -1150,8 +1799,14 @@ class USSoxlSoxsTrader:
         account: Any,
         positions: Dict[str, Position],
         held_syms: List[str],
+        oil_snap: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        rankings = self.score_us_1x_r8(today_et=today_et)
+        if oil_snap is None and self.cfg.oil_filter_enabled:
+            oil_snap = self._evaluate_oil_regime(today_et=today_et)
+        oil_high_on = bool(self.cfg.oil_filter_enabled and oil_snap and oil_snap.get("oil_high_regime"))
+        active_univ = self._active_r8_universe(oil_high_on)
+
+        rankings = self.score_us_1x_r8(today_et=today_et, oil_snap=oil_snap)
         rank_map = {r["symbol"]: r for r in rankings}
         eligible = [
             r for r in rankings
@@ -1167,7 +1822,7 @@ class USSoxlSoxsTrader:
             is_safe = bool(safe_sym and sym == safe_sym)
 
             if is_safe:
-                # Holding SGOV (safe asset): exit as soon as an eligible offensive leader emerges
+                # Holding SGOV/BIL (safe asset): exit as soon as an eligible offensive leader emerges
                 if top1 is not None:
                     q = self.broker.get_quote(sym)
                     res = self._execute_sell(
@@ -1182,17 +1837,31 @@ class USSoxlSoxsTrader:
                 self._save_state()
                 return {"action": "hold_safe", "session": session.value, "symbol": sym, "price": q.price}
 
-            # Holding an offensive sector ETF (including any retired symbol after quarterly universe swap)
-            if sym not in self.cfg.rotation_universe:
-                q_out = self.broker.get_quote(sym)
-                next_dest = top1["symbol"] if top1 is not None else (safe_sym or "CASH")
-                res = self._execute_sell(
-                    sym, pos, q_out.price, session,
-                    f"R8_UNIVERSE_SWAP_OUT ({sym} 유니버스 제외 -> {next_dest} 교체 청산)",
-                    bid_price=q_out.bid,
-                )
-                self._save_state()
-                return res
+            # Holding an offensive sector ETF (including any retired symbol or high-oil extra overlay symbol)
+            if sym not in active_univ:
+                if sym in self.cfg.oil_high_extra_universe:
+                    sc_extra = rank_map.get(sym)
+                    ma_broken = sc_extra is not None and float(sc_extra["price"]) < float(sc_extra["ma50"])
+                    if len(self.held_dates) >= max(1, int(self.cfg.oil_low_return_days)) or sc_extra is None or ma_broken:
+                        q_out = self.broker.get_quote(sym)
+                        next_dest = top1["symbol"] if top1 is not None else (safe_sym or "CASH")
+                        res = self._execute_sell(
+                            sym, pos, q_out.price, session,
+                            f"R8_OIL_LOW_RETURN ({sym} 고유가 해제 복귀 -> {next_dest} 교체 청산)",
+                            bid_price=q_out.bid,
+                        )
+                        self._save_state()
+                        return res
+                else:
+                    q_out = self.broker.get_quote(sym)
+                    next_dest = top1["symbol"] if top1 is not None else (safe_sym or "CASH")
+                    res = self._execute_sell(
+                        sym, pos, q_out.price, session,
+                        f"R8_UNIVERSE_SWAP_OUT ({sym} 유니버스 제외 -> {next_dest} 교체 청산)",
+                        bid_price=q_out.bid,
+                    )
+                    self._save_state()
+                    return res
 
             sc = rank_map.get(sym)
             if sc is None:
@@ -1210,11 +1879,15 @@ class USSoxlSoxsTrader:
                 self.peak_price = px
             dd_from_peak = ((px / self.peak_price) - 1.0) * 100.0 if self.peak_price > 0 else 0.0
 
-            # 1a. Hard Stop-Loss (protects against sharp drawdowns when far above 50MA)
-            if self.cfg.r8_hard_sl_pct > 0 and ret_pct <= -self.cfg.r8_hard_sl_pct:
+            v_mult = self._r8_vol_stop_multiplier(sym, today_et, float(sc.get("vol20_pct", 0.0)))
+            eff_hard_sl = self.cfg.r8_hard_sl_pct * v_mult
+            eff_trail_sl = self.cfg.r8_trailing_stop_pct * v_mult
+
+            # 1a. Hard Stop-Loss (intraday protection, vol-scaled when Smart R8+ enabled)
+            if eff_hard_sl > 0 and ret_pct <= -eff_hard_sl:
                 res = self._execute_sell(
                     sym, pos, px, session,
-                    f"R8_HARD_SL (평단 ${pos.avg_price:.2f} 대비 {ret_pct:+.2f}% <= -{self.cfg.r8_hard_sl_pct:.1f}%)",
+                    f"R8_HARD_SL (평단 ${pos.avg_price:.2f} 대비 {ret_pct:+.2f}% <= -{eff_hard_sl:.1f}%)",
                     bid_price=bid,
                     is_urgent_exit=True,
                     cooldown_today=today_et,
@@ -1222,20 +1895,65 @@ class USSoxlSoxsTrader:
                 self._save_state()
                 return res
 
-            # 1b. Trailing Stop from peak price
-            if self.cfg.r8_trailing_stop_pct > 0 and dd_from_peak <= -self.cfg.r8_trailing_stop_pct:
-                res = self._execute_sell(
-                    sym, pos, px, session,
-                    f"R8_TRAILING_STOP (고점 ${self.peak_price:.2f} 대비 {dd_from_peak:+.2f}% <= -{self.cfg.r8_trailing_stop_pct:.1f}%)",
-                    bid_price=bid,
-                    is_urgent_exit=True,
-                    cooldown_today=today_et,
-                )
-                self._save_state()
-                return res
+            # 1b. Trailing Stop (close-based when Smart R8+ vol_scaled_stops active to filter intraday noise wicks)
+            comp_c_for_stops: Optional[List[float]] = None
+            if eff_trail_sl > 0:
+                if self.cfg.quant_play_enabled and self.cfg.quant_vol_scaled_stops:
+                    # Only evaluate completed-close trailing stop after >= 2 held trading days
+                    # so Day-1 entry never compares against pre-entry yesterday's close!
+                    if len(self.held_dates) >= 2:
+                        comp_c_for_stops, _ = self._get_completed_daily_series_with_dates(sym, today_et)
+                        last_cl = float(comp_c_for_stops[-1]) if comp_c_for_stops else px
+                        if self.r8_close_peak <= 0:
+                            self.r8_close_peak = max(pos.avg_price, last_cl)
+                        elif last_cl > self.r8_close_peak:
+                            self.r8_close_peak = last_cl
+                        close_dd = ((last_cl / self.r8_close_peak) - 1.0) * 100.0 if self.r8_close_peak > 0 else 0.0
+                        if close_dd <= -eff_trail_sl:
+                            res = self._execute_sell(
+                                sym, pos, px, session,
+                                f"R8_TRAILING_STOP (종가고점 ${self.r8_close_peak:.2f} 대비 종가 ${last_cl:.2f} {close_dd:+.2f}% <= -{eff_trail_sl:.1f}%)",
+                                bid_price=bid,
+                                is_urgent_exit=True,
+                                cooldown_today=today_et,
+                            )
+                            self._save_state()
+                            return res
+                elif dd_from_peak <= -eff_trail_sl:
+                    res = self._execute_sell(
+                        sym, pos, px, session,
+                        f"R8_TRAILING_STOP (고점 ${self.peak_price:.2f} 대비 {dd_from_peak:+.2f}% <= -{eff_trail_sl:.1f}%)",
+                        bid_price=bid,
+                        is_urgent_exit=True,
+                        cooldown_today=today_et,
+                    )
+                    self._save_state()
+                    return res
 
-            # 1c. Immediate exit on 50MA trend break
-            if px < ma_val:
+            # 1c. Exit on 50MA trend break (completed-close + buffer when r8_ma_close_based=True to prevent intraday whipsaws)
+            ma_exit_floor = ma_val * (1.0 - max(0.0, float(self.cfg.r8_ma_exit_buf_pct)) / 100.0)
+            if self.cfg.r8_ma_close_based:
+                if len(self.held_dates) >= 2:
+                    if comp_c_for_stops is None:
+                        comp_c_for_stops, _ = self._get_completed_daily_series_with_dates(sym, today_et)
+                    ma_ref_px = float(comp_c_for_stops[-1]) if comp_c_for_stops else px
+                    ma_ref_val = (
+                        sum(comp_c_for_stops[-self.cfg.rotation_ma_days :]) / self.cfg.rotation_ma_days
+                        if (comp_c_for_stops and len(comp_c_for_stops) >= self.cfg.rotation_ma_days)
+                        else ma_val
+                    )
+                    ma_close_floor = ma_ref_val * (1.0 - max(0.0, float(self.cfg.r8_ma_exit_buf_pct)) / 100.0)
+                    if ma_ref_px < ma_close_floor:
+                        res = self._execute_sell(
+                            sym, pos, px, session,
+                            f"R8_MA{self.cfg.rotation_ma_days}_BREAK (종가 ${ma_ref_px:.2f} < MA{self.cfg.rotation_ma_days} ${ma_ref_val:.2f} -{self.cfg.r8_ma_exit_buf_pct:.1f}% 버퍼 ${ma_close_floor:.2f})",
+                            bid_price=bid,
+                            is_urgent_exit=True,
+                            cooldown_today=today_et,
+                        )
+                        self._save_state()
+                        return res
+            elif px < ma_exit_floor:
                 res = self._execute_sell(
                     sym, pos, px, session,
                     f"R8_MA{self.cfg.rotation_ma_days}_BREAK (${px:.2f} < MA{self.cfg.rotation_ma_days} ${ma_val:.2f})",
@@ -1257,13 +1975,16 @@ class USSoxlSoxsTrader:
                     self._save_state()
                     return res
                 if top1["symbol"] != sym:
-                    res = self._execute_sell(
-                        sym, pos, px, session,
-                        f"R8_ROTATE_OUT ({len(self.held_dates)}거래일 보유 -> 새 1등 {top1['symbol']} score={top1['score']:.2f} vs {sym} {sc['score']:.2f})",
-                        bid_price=bid,
-                    )
-                    self._save_state()
-                    return res
+                    cur_score = float(sc["score"]) if sc.get("eligible") else -999.0
+                    hyst_ratio = self.cfg.quant_hysteresis_ratio if self.cfg.quant_play_enabled else 1.0
+                    if cur_score <= 0 or float(top1["score"]) >= cur_score * hyst_ratio:
+                        res = self._execute_sell(
+                            sym, pos, px, session,
+                            f"R8_ROTATE_OUT ({len(self.held_dates)}거래일 보유 -> 새 1등 {top1['symbol']} score={top1['score']:.2f} vs {sym} {sc['score']:.2f})",
+                            bid_price=bid,
+                        )
+                        self._save_state()
+                        return res
 
             self.last_event = (
                 f"HOLD {sym} {int(pos.quantity)}주 @ ${px:.2f} (평단 ${pos.avg_price:.2f}, {ret_pct:+.2f}%, "
@@ -1281,7 +2002,7 @@ class USSoxlSoxsTrader:
                 "score": sc["score"],
             }
 
-        # 2) Flat -> Enter Top-1 eligible ETF, or safe_symbol (SGOV) if none eligible
+        # 2) Flat -> Enter Top-1 eligible ETF (always 100% budget), or safe_symbol (SGOV/BIL) if none eligible
         if top1 is not None:
             target = str(top1["symbol"])
             quote = self.broker.get_quote(target)
@@ -1298,6 +2019,7 @@ class USSoxlSoxsTrader:
                 session,
                 f"R8 TOP1 진입 | score={top1['score']:.2f} (1m {top1['ret21_pct']:+.1f}% / 3m {top1['ret63_pct']:+.1f}%, vol {top1['vol20_pct']:.0f}%)",
                 ask_price=quote.ask,
+                exposure_scale=1.0,
             )
             self._save_state()
             return res
@@ -1313,6 +2035,7 @@ class USSoxlSoxsTrader:
                 session,
                 f"R8 SAFE 진입 (적격 공격 ETF 없음 -> {safe_sym} 안전자산 대피)",
                 ask_price=quote.ask,
+                exposure_scale=1.0,
             )
             self._save_state()
             return res
@@ -1320,6 +2043,239 @@ class USSoxlSoxsTrader:
         self.last_event = "R8 적격 ETF 없음 -> 100% USD 현금 관망"
         self._save_state()
         return {"action": "cash_wait", "session": session.value}
+
+    def _evaluate_h1_regime(self, today_et: Optional[str] = None) -> Dict[str, Any]:
+        """Evaluate H1 3x Bull trend-ride regime on completed daily closes: MA10 > MA20 and close >= MA20 and close >= MA60."""
+        fast_n = max(2, int(self.cfg.h1_fast_ma_period))
+        mid_n = max(fast_n + 1, int(self.cfg.h1_mid_ma_period))
+        slow_n = max(mid_n + 1, int(self.cfg.h1_slow_ma_period))
+        closes, last_dt = self._get_rotation_daily_closes_and_last_date(self.cfg.regime_symbol)
+        ref_today = today_et or self._now_fn().astimezone(_ET).strftime("%Y-%m-%d")
+        # Exclude today's unclosed Yahoo intraday bar so H1 evaluates strictly on completed daily closes
+        series = list(closes[:-1]) if (last_dt is not None and last_dt == ref_today) else list(closes)
+        if len(series) < slow_n:
+            raise RuntimeError(
+                f"Insufficient daily bars for H1 regime {self.cfg.regime_symbol}: {len(series)} < {slow_n}"
+            )
+        rc = float(series[-1])
+        ma_fast = sum(series[-fast_n:]) / fast_n
+        ma_mid = sum(series[-mid_n:]) / mid_n
+        ma_slow = sum(series[-slow_n:]) / slow_n
+        rsi = compute_rsi(series, self.cfg.regime_rsi_period)
+
+        h1_bull = (ma_fast > ma_mid) and (rc >= ma_mid) and (rc >= ma_slow)
+        h1_dead_cross = ma_fast < ma_mid
+        h1_nml_exit = bool(self.cfg.h1_nml_exit and (rc < ma_mid * 0.995) and (rc < ma_slow))
+
+        if h1_bull:
+            regime_str = "H1_BULL"
+            target = self.cfg.bull_symbol
+            reason = (
+                f"H1_BULL ({self.cfg.regime_symbol} ${rc:.2f} >= MA{mid_n} ${ma_mid:.2f} & MA{slow_n} ${ma_slow:.2f}, "
+                f"MA{fast_n} ${ma_fast:.2f} > MA{mid_n} ${ma_mid:.2f}) -> {target}"
+            )
+        else:
+            regime_str = "H1_BEAR_R8"
+            target = "R8_ROTATION"
+            reason = (
+                f"H1_BEAR_R8 ({self.cfg.regime_symbol} ${rc:.2f}, MA{fast_n} ${ma_fast:.2f}, "
+                f"MA{mid_n} ${ma_mid:.2f}, MA{slow_n} ${ma_slow:.2f}) -> 강세 섹터 로테이션(R8)"
+            )
+
+        self._regime = RegimeSnapshot(
+            symbol=self.cfg.regime_symbol,
+            close=round(rc, 2),
+            sma=round(ma_mid, 2),
+            rsi=round(rsi, 2),
+            regime=regime_str,
+            target_symbol=target,
+            reason=reason,
+            updated_at=self._now_fn().astimezone(_KST).isoformat(),
+        )
+        self._regime_fetched_ts = time.time()
+        return {
+            "close": rc,
+            "ma_fast": ma_fast,
+            "ma_mid": ma_mid,
+            "ma_slow": ma_slow,
+            "rsi": rsi,
+            "h1_bull": h1_bull,
+            "h1_dead_cross": h1_dead_cross,
+            "h1_nml_exit": h1_nml_exit,
+            "reason": reason,
+        }
+
+    def _tick_h1_r8_hybrid(
+        self,
+        now: datetime,
+        today_et: str,
+        session: USMarketSession,
+        account: Any,
+        positions: Dict[str, Position],
+        held_syms: List[str],
+    ) -> Dict[str, Any]:
+        """H1 3x Bull trend-ride in uptrend + R8 strong 1x sector rotation in downtrend/chop."""
+        bull_sym = self.cfg.bull_symbol
+        safe_sym = self.cfg.safe_symbol
+        sl_only_after = (session == USMarketSession.AFTER_MARKET) and self.cfg.after_market_sl_only
+
+        # After-market SL-only guard: never enter or rotate on thin after-hours quotes, only defend hard SL
+        if sl_only_after:
+            if not held_syms:
+                self.last_event = "AFTER_MARKET (SL-only): 미보유 -> 정규장 대기"
+                self._save_state()
+                return {"action": "hold_after_market", "session": session.value}
+            sym = held_syms[0]
+            pos = positions[sym]
+            if safe_sym and sym == safe_sym:
+                self.last_event = f"AFTER_MARKET (SL-only): HOLD SAFE {sym} {int(pos.quantity)}주"
+                self._save_state()
+                return {"action": "hold_after_market", "session": session.value, "symbol": sym}
+            q = self.broker.get_quote(sym)
+            px = q.price
+            ret_pct = ((px - pos.avg_price) / pos.avg_price * 100.0) if pos.avg_price > 0 else 0.0
+            if sym == bull_sym:
+                sl_limit = self.cfg.h1_hard_sl_pct
+            else:
+                sl_limit = self.cfg.r8_hard_sl_pct * self._r8_vol_stop_multiplier(sym, today_et)
+            if sl_limit > 0 and ret_pct <= -sl_limit:
+                res = self._execute_sell(
+                    sym, pos, px, session,
+                    f"AFTER_MARKET_HARD_SL ({sym} {ret_pct:+.2f}% <= -{sl_limit:.1f}%)",
+                    bid_price=q.bid,
+                    is_urgent_exit=True,
+                    cooldown_today=today_et,
+                )
+                self._save_state()
+                return res
+            self.last_event = (
+                f"AFTER_MARKET (SL-only): HOLD {sym} {int(pos.quantity)}주 @ ${px:.2f} "
+                f"(평단 ${pos.avg_price:.2f}, {ret_pct:+.2f}%, SL -{sl_limit:.1f}%)"
+            )
+            self._save_state()
+            return {"action": "hold_after_market", "session": session.value, "symbol": sym, "return_pct": round(ret_pct, 2)}
+
+        # Regular session: evaluate H1 regime & WTI Oil $80 regime on completed daily closes
+        h1 = self._evaluate_h1_regime(today_et=today_et)
+        oil_snap = self._evaluate_oil_regime(today_et=today_et)
+        h1_bull = bool(h1["h1_bull"])
+        h1_dead_cross = bool(h1["h1_dead_cross"])
+        h1_nml_exit = bool(h1.get("h1_nml_exit", False))
+        bull_cooled = self.stop_cooldown_dates.get(bull_sym) == today_et
+
+        # 1) Manage held position
+        if held_syms:
+            sym = held_syms[0]
+            pos = positions[sym]
+
+            # 1a. Holding H1 3x Bull symbol (e.g. SOXL / CURE): ride trend until MA10 < MA20 or -12% Hard SL
+            #     (No mid-hold oil rebalancing so compounding winners are never cannibalized)
+            if sym == bull_sym:
+                q = self.broker.get_quote(sym)
+                px = q.price
+                ret_pct = ((px - pos.avg_price) / pos.avg_price * 100.0) if pos.avg_price > 0 else 0.0
+                if self.peak_price <= 0:
+                    self.peak_price = max(pos.avg_price, px)
+                elif px > self.peak_price:
+                    self.peak_price = px
+                dd_from_peak = ((px / self.peak_price) - 1.0) * 100.0 if self.peak_price > 0 else 0.0
+
+                if self.cfg.h1_hard_sl_pct > 0 and ret_pct <= -self.cfg.h1_hard_sl_pct:
+                    res = self._execute_sell(
+                        sym, pos, px, session,
+                        f"H1_HARD_SL ({sym} {ret_pct:+.2f}% <= -{self.cfg.h1_hard_sl_pct:.1f}%)",
+                        bid_price=q.bid,
+                        is_urgent_exit=True,
+                        cooldown_today=today_et,
+                    )
+                    self._save_state()
+                    return res
+
+                if h1_dead_cross or h1_nml_exit:
+                    exit_reason = (
+                        f"H1_TREND_EXIT ({self.cfg.regime_symbol} MA{self.cfg.h1_fast_ma_period} ${h1['ma_fast']:.2f} < MA{self.cfg.h1_mid_ma_period} ${h1['ma_mid']:.2f} -> R8 전환)"
+                        if h1_dead_cross
+                        else f"H1_NML_EXIT ({self.cfg.regime_symbol} ${h1['close']:.2f} < MA{self.cfg.h1_mid_ma_period} ${h1['ma_mid']:.2f} & MA{self.cfg.h1_slow_ma_period} ${h1['ma_slow']:.2f} -> R8 전환)"
+                    )
+                    res = self._execute_sell(
+                        sym, pos, px, session,
+                        exit_reason,
+                        bid_price=q.bid,
+                        is_urgent_exit=True,
+                    )
+                    self._save_state()
+                    return res
+
+                self.last_event = (
+                    f"HOLD H1 {sym} {int(pos.quantity)}주 @ ${px:.2f} (평단 ${pos.avg_price:.2f}, {ret_pct:+.2f}%, "
+                    f"고점대비 {dd_from_peak:+.2f}%, {self.cfg.regime_symbol} MA{self.cfg.h1_fast_ma_period} ${h1['ma_fast']:.2f} / MA{self.cfg.h1_mid_ma_period} ${h1['ma_mid']:.2f})"
+                )
+                self._save_state()
+                return {
+                    "action": "hold_h1",
+                    "session": session.value,
+                    "symbol": sym,
+                    "price": px,
+                    "return_pct": round(ret_pct, 2),
+                    "dd_from_peak_pct": round(dd_from_peak, 2),
+                }
+
+            # 1b. Legacy bear symbol (e.g. LABD/SOXS from prior s4b mode): exit cleanly to transition
+            if (
+                sym not in self.cfg.rotation_universe
+                and sym not in self.cfg.oil_high_extra_universe
+                and (not safe_sym or sym != safe_sym)
+            ):
+                q = self.broker.get_quote(sym)
+                res = self._execute_sell(
+                    sym, pos, q.price, session,
+                    f"H1_R8_LEGACY_EXIT ({sym} 기존 포지션 정리 -> H1/R8 전환)",
+                    bid_price=q.bid,
+                )
+                self._save_state()
+                return res
+
+            # 1c. Holding an R8 sector/safe ETF while H1 Bull just triggered -> switch into H1 3x Bull
+            if h1_bull and not bull_cooled:
+                q = self.broker.get_quote(sym)
+                res = self._execute_sell(
+                    sym, pos, q.price, session,
+                    f"H1_BULL_SWITCH ({sym} 청산 -> {bull_sym} 상승추세 전환 | {h1['reason']})",
+                    bid_price=q.bid,
+                )
+                self._save_state()
+                return res
+
+            # 1d. Still in non-H1 regime -> manage held R8/safe position via R8 logic
+            return self._tick_us_1x_r8(now, today_et, session, account, positions, held_syms, oil_snap=oil_snap)
+
+        # 2) Flat -> Enter H1 3x Bull (scaled at entry by WTI Oil $80 x Trend stage), else rotate into R8
+        if h1_bull and not bull_cooled:
+            quote = self.broker.get_quote(bull_sym)
+            skip_res = self._check_entry_quote_safety(bull_sym, quote, session, "H1 Entry")
+            if skip_res is not None:
+                self._save_state()
+                return skip_res
+            h1_scale = float(oil_snap.get("exposure_scale", 1.0)) if self.cfg.oil_filter_enabled else 1.0
+            oil_tag = ""
+            if self.cfg.oil_filter_enabled:
+                w_txt = f" ${oil_snap['wti_sma']:.2f}" if "wti_sma" in oil_snap else ""
+                oil_tag = f" [WTI{w_txt} {oil_snap.get('stage_label', '')} 비중 {int(round(h1_scale * 100))}%]"
+            res = self._execute_buy(
+                bull_sym,
+                account.cash,
+                account.equity,
+                quote.price,
+                1,
+                session,
+                f"H1_BULL 진입{oil_tag} | {h1['reason']}",
+                ask_price=quote.ask,
+                exposure_scale=h1_scale,
+            )
+            self._save_state()
+            return res
+
+        return self._tick_us_1x_r8(now, today_et, session, account, positions, held_syms, oil_snap=oil_snap)
 
     def _tick_ai_momentum(
         self,
@@ -1480,6 +2436,9 @@ class USSoxlSoxsTrader:
         self.active_symbol = sym
         self.tranches = int(po.get("target_tranches", self.tranches + 1))
         self.last_buy_price = fill_px
+        if self.tranches == 1 or self.peak_price <= 0:
+            self.peak_price = fill_px
+            self.r8_close_peak = fill_px
         self.tp_trail_active = False
         self.pending_order = None
         self.unfilled_retry_count = 0
@@ -1506,12 +2465,14 @@ class USSoxlSoxsTrader:
                 str(po.get("reason") or "FILLED"), session, order_id,
                 pnl_usd=pnl_usd, return_pct=ret_pct,
             )
-        if cur_qty <= 1e-9:
+        if cur_qty < 1.0:
             self.active_symbol = None
             self.tranches = 0
             self.last_buy_price = 0.0
             self.peak_price = 0.0
+            self.r8_close_peak = 0.0
             self.tp_trail_active = False
+            self.held_dates = []
         if po.get("cooldown_today"):
             self.stop_cooldown_dates[sym] = str(po["cooldown_today"])
         cd_mins = int(po.get("cooldown_minutes") or 0)
@@ -1662,6 +2623,7 @@ class USSoxlSoxsTrader:
         session: USMarketSession,
         reason: str,
         ask_price: float = 0.0,
+        exposure_scale: float = 1.0,
     ) -> Dict[str, Any]:
         buf = self._limit_offset_pct(is_urgent_exit=False)
         if self.cfg.dry_run:
@@ -1681,7 +2643,7 @@ class USSoxlSoxsTrader:
             managed_mv = 0.0
             for msym in self._managed_symbols():
                 mpos = all_positions.get(msym)
-                if mpos and mpos.quantity > 0:
+                if mpos and mpos.quantity >= 1.0:
                     mpx = price if msym == symbol else (mpos.current_price or mpos.avg_price)
                     managed_cost += mpos.quantity * (mpos.avg_price or mpx)
                     managed_mv += mpos.quantity * mpx
@@ -1690,7 +2652,8 @@ class USSoxlSoxsTrader:
             sub_equity = (budget_rem + managed_mv) if managed_cost > 0 else bot_budget_cap
             eff_equity = min(equity, sub_equity, bot_budget_cap)
 
-        alloc = min(eff_cash, eff_equity / max(1, max_tranches))
+        scale = max(0.05, min(1.0, float(exposure_scale)))
+        alloc = min(eff_cash, (eff_equity / max(1, max_tranches)) * scale)
         effective_alloc = alloc if self.cfg.dry_run else (alloc * 0.995)
         qty = int(effective_alloc / limit_px) if limit_px > 0 else 0
         if qty <= 0 and limit_px > 0 and eff_cash >= limit_px * 1.002:
@@ -1714,6 +2677,9 @@ class USSoxlSoxsTrader:
             self.active_symbol = symbol
             self.tranches += 1
             self.last_buy_price = fill_px
+            if self.tranches == 1 or self.peak_price <= 0:
+                self.peak_price = fill_px
+                self.r8_close_peak = fill_px
             self.tp_trail_active = False
             self.unfilled_retry_count = 0
             self._record_trade(symbol, "buy", result.quantity, fill_px, reason, session, result.order_id or "")
@@ -1769,6 +2735,16 @@ class USSoxlSoxsTrader:
         cooldown_today: Optional[str] = None,
     ) -> Dict[str, Any]:
         qty = int(pos.quantity)
+        if qty <= 0:
+            self.active_symbol = None
+            self.tranches = 0
+            self.last_buy_price = 0.0
+            self.peak_price = 0.0
+            self.r8_close_peak = 0.0
+            self.tp_trail_active = False
+            self.held_dates = []
+            self.last_event = f"Skip fractional dust {symbol} ({pos.quantity:.4f} < 1 whole share)"
+            return {"action": "fractional_dust_skip", "symbol": symbol, "quantity": pos.quantity}
         buf = self._limit_offset_pct(is_urgent_exit=is_urgent_exit)
         if self.cfg.dry_run:
             sell_limit = price
@@ -1792,7 +2768,9 @@ class USSoxlSoxsTrader:
             self.tranches = 0
             self.last_buy_price = 0.0
             self.peak_price = 0.0
+            self.r8_close_peak = 0.0
             self.tp_trail_active = False
+            self.held_dates = []
             self.unfilled_retry_count = 0
             if cooldown_today:
                 self.stop_cooldown_dates[symbol] = cooldown_today
@@ -1874,7 +2852,7 @@ class USSoxlSoxsTrader:
             results = []
             for sym in self._managed_symbols():
                 pos = positions.get(sym)
-                if pos and pos.quantity > 0:
+                if pos and int(pos.quantity) >= 1:
                     q = self.broker.get_quote(sym)
                     results.append(
                         self._execute_sell(
@@ -1889,14 +2867,21 @@ class USSoxlSoxsTrader:
         with self._lock:
             now = self._now_fn()
             session = detect_us_session(now)
+            if self.cfg.oil_filter_enabled and self._oil_snapshot is None:
+                try:
+                    self._evaluate_oil_regime()
+                except Exception:
+                    pass
             account = self.broker.get_account()
             positions = self.broker.get_positions()
             pos_list = []
+            quote_prices: Dict[str, float] = {}
             for sym, pos in positions.items():
                 try:
                     cur_px = self.broker.get_quote(sym).price
                 except Exception:
                     cur_px = pos.avg_price
+                quote_prices[sym] = cur_px
                 ret_pct = ((cur_px - pos.avg_price) / pos.avg_price * 100.0) if pos.avg_price > 0 else 0.0
                 pos_list.append({
                     "symbol": sym,
@@ -1911,6 +2896,9 @@ class USSoxlSoxsTrader:
                     "last_buy_price": self.last_buy_price if sym == self.active_symbol else 0.0,
                     "peak_price": round(self.peak_price, 4) if sym == self.active_symbol else 0.0,
                 })
+            own_bot_eq = self._compute_own_bot_equity(account, positions, quote_prices=quote_prices)
+            if self.cfg.peer_rebal_url and self._peer_rebal_snapshot is None:
+                self.check_peer_rebalance()
             return {
                 "dry_run": self.cfg.dry_run,
                 "paused": self.paused,
@@ -1920,9 +2908,13 @@ class USSoxlSoxsTrader:
                 "now_kst": now.astimezone(_KST).isoformat(),
                 "cash_usd": account.cash,
                 "equity_usd": account.equity,
+                "bot_equity_usd": own_bot_eq,
+                "realized_pnl_usd": round(self.realized_pnl_usd, 2),
+                "peer_rebalance": self._peer_rebal_snapshot if self.cfg.peer_rebal_url else None,
                 "positions": pos_list,
                 "regime": asdict(self._regime) if self._regime else None,
-                "rankings": self.last_rankings if self.cfg.strategy_mode == "us_1x_r8" else None,
+                "oil_regime": self._oil_snapshot if self.cfg.oil_filter_enabled else None,
+                "rankings": self.last_rankings if self.cfg.strategy_mode in ("us_1x_r8", "h1_r8_hybrid") else None,
                 "held_days": len(self.held_dates),
                 "start_date": self.cfg.start_date or None,
                 "live_proxy": self._last_proxy,
@@ -1934,22 +2926,39 @@ class USSoxlSoxsTrader:
                 "last_tick_at": self.last_tick_at,
                 "rules": {
                     "strategy": (
-                        "US 1x R8 Balanced Sector Vol-Adjusted Momentum Rotation"
-                        if self.cfg.strategy_mode == "us_1x_r8"
+                        f"H1 3x Trend-Ride ({self.cfg.bull_symbol}) + R8 Sector Rotation (Bear/Chop)"
+                        if self.cfg.strategy_mode == "h1_r8_hybrid"
                         else (
-                            "AI Live Momentum Long/Short/Cash"
-                            if self.cfg.strategy_mode == "ai_momentum"
-                            else ("20MA Trend-Flip Long/Short" if self.cfg.strategy_mode == "trend_flip" else "S4b Asymmetric Trend Switching & DCA")
+                            "US 1x R8 Balanced Sector Vol-Adjusted Momentum Rotation"
+                            if self.cfg.strategy_mode == "us_1x_r8"
+                            else (
+                                "AI Live Momentum Long/Short/Cash"
+                                if self.cfg.strategy_mode == "ai_momentum"
+                                else ("20MA Trend-Flip Long/Short" if self.cfg.strategy_mode == "trend_flip" else "S4b Asymmetric Trend Switching & DCA")
+                            )
                         )
                     ),
                     "strategy_mode": self.cfg.strategy_mode,
-                    "rotation_universe": list(self.cfg.rotation_universe) if self.cfg.strategy_mode == "us_1x_r8" else None,
-                    "safe_symbol": self.cfg.safe_symbol if self.cfg.strategy_mode == "us_1x_r8" else None,
-                    "rotation_ma_days": self.cfg.rotation_ma_days if self.cfg.strategy_mode == "us_1x_r8" else None,
-                    "rotation_rebalance_days": self.cfg.rotation_rebalance_days if self.cfg.strategy_mode == "us_1x_r8" else None,
-                    "rotation_overheat_21d_pct": self.cfg.rotation_overheat_21d_pct if self.cfg.strategy_mode == "us_1x_r8" else None,
-                    "r8_hard_sl_pct": self.cfg.r8_hard_sl_pct if self.cfg.strategy_mode == "us_1x_r8" else None,
-                    "r8_trailing_stop_pct": self.cfg.r8_trailing_stop_pct if self.cfg.strategy_mode == "us_1x_r8" else None,
+                    "rotation_universe": list(self.cfg.rotation_universe) if self.cfg.strategy_mode in ("us_1x_r8", "h1_r8_hybrid") else None,
+                    "safe_symbol": self.cfg.safe_symbol if self.cfg.strategy_mode in ("us_1x_r8", "h1_r8_hybrid") else None,
+                    "rotation_ma_days": self.cfg.rotation_ma_days if self.cfg.strategy_mode in ("us_1x_r8", "h1_r8_hybrid") else None,
+                    "rotation_rebalance_days": self.cfg.rotation_rebalance_days if self.cfg.strategy_mode in ("us_1x_r8", "h1_r8_hybrid") else None,
+                    "rotation_overheat_21d_pct": (
+                        (self.cfg.quant_overheat_21d_pct if self.cfg.quant_play_enabled else self.cfg.rotation_overheat_21d_pct)
+                        if self.cfg.strategy_mode in ("us_1x_r8", "h1_r8_hybrid")
+                        else None
+                    ),
+                    "r8_hard_sl_pct": self.cfg.r8_hard_sl_pct if self.cfg.strategy_mode in ("us_1x_r8", "h1_r8_hybrid") else None,
+                    "r8_trailing_stop_pct": self.cfg.r8_trailing_stop_pct if self.cfg.strategy_mode in ("us_1x_r8", "h1_r8_hybrid") else None,
+                    "r8_ma_close_based": self.cfg.r8_ma_close_based if self.cfg.strategy_mode in ("us_1x_r8", "h1_r8_hybrid") else None,
+                    "r8_ma_exit_buf_pct": self.cfg.r8_ma_exit_buf_pct if self.cfg.strategy_mode in ("us_1x_r8", "h1_r8_hybrid") else None,
+                    "r8_ma_entry_buf_pct": self.cfg.r8_ma_entry_buf_pct if self.cfg.strategy_mode in ("us_1x_r8", "h1_r8_hybrid") else None,
+                    "h1_fast_ma_period": self.cfg.h1_fast_ma_period if self.cfg.strategy_mode == "h1_r8_hybrid" else None,
+                    "h1_mid_ma_period": self.cfg.h1_mid_ma_period if self.cfg.strategy_mode == "h1_r8_hybrid" else None,
+                    "h1_slow_ma_period": self.cfg.h1_slow_ma_period if self.cfg.strategy_mode == "h1_r8_hybrid" else None,
+                    "h1_hard_sl_pct": self.cfg.h1_hard_sl_pct if self.cfg.strategy_mode == "h1_r8_hybrid" else None,
+                    "h1_nml_exit": self.cfg.h1_nml_exit if self.cfg.strategy_mode == "h1_r8_hybrid" else None,
+                    "after_market_sl_only": self.cfg.after_market_sl_only if self.cfg.strategy_mode == "h1_r8_hybrid" else None,
                     "bull_symbol": self.cfg.bull_symbol,
                     "bear_symbol": self.cfg.bear_symbol,
                     "regime_symbol": self.cfg.regime_symbol,
@@ -1969,6 +2978,15 @@ class USSoxlSoxsTrader:
                     "entry_intraday_filter": self.cfg.entry_intraday_filter,
                     "entry_intraday_rsi_max": self.cfg.entry_intraday_rsi_max if self.cfg.entry_intraday_filter else None,
                     "cooldown_minutes_after_tp": self.cfg.cooldown_minutes_after_tp if self.cfg.cooldown_minutes_after_tp > 0 else None,
+                    "oil_filter_enabled": self.cfg.oil_filter_enabled,
+                    "oil_symbol": self.cfg.oil_symbol if self.cfg.oil_filter_enabled else None,
+                    "oil_high_enter": self.cfg.oil_high_enter if self.cfg.oil_filter_enabled else None,
+                    "oil_high_exit": self.cfg.oil_high_exit if self.cfg.oil_filter_enabled else None,
+                    "oil_high_extra_universe": list(self.cfg.oil_high_extra_universe) if self.cfg.oil_filter_enabled else None,
+                    "quant_play_enabled": self.cfg.quant_play_enabled,
+                    "quant_er_weight": self.cfg.quant_er_weight if self.cfg.quant_play_enabled else None,
+                    "quant_hysteresis_ratio": self.cfg.quant_hysteresis_ratio if self.cfg.quant_play_enabled else None,
+                    "quant_vol_scaled_stops": self.cfg.quant_vol_scaled_stops if self.cfg.quant_play_enabled else None,
                 },
                 "trade_log": self.trade_log[:30],
             }

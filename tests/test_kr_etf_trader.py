@@ -546,4 +546,89 @@ def test_kr_new_year_delayed_open_universe_swap_and_actual_fill_price(tmp_path):
     assert sell_entry["pnl"] == 5500.0
 
 
+def test_kr_etf_v21_smart_r8_quant_day1_guard_ma50_close_and_hysteresis(tmp_path):
+    """KR ETF V2.1: Day-1 close trail guard, intraday MA50 dip hold, close MA50 break exit, and 15% rotation hysteresis."""
+    from types import SimpleNamespace
+
+    class _SimpleKRBroker:
+        def __init__(self):
+            self.positions = {"138540": Position(symbol="138540", quantity=10, avg_price=50000.0)}
+            self.cash = 100000.0
+            self.sells = []
+
+        def get_account(self):
+            mv = sum(p.quantity * p.avg_price for p in self.positions.values())
+            return SimpleNamespace(cash=self.cash, equity=self.cash + mv)
+
+        def get_positions(self):
+            return dict(self.positions)
+
+        def place_order(self, order):
+            if order.side == Side.SELL:
+                self.sells.append(order.symbol)
+                self.positions.pop(order.symbol, None)
+                return SimpleNamespace(order_id="KR-V21-SELL", status=OrderStatus.FILLED, filled_price=order.limit_price, quantity=order.quantity)
+            return SimpleNamespace(order_id="KR-V21-BUY", status=OrderStatus.FILLED, filled_price=order.limit_price, quantity=order.quantity)
+
+    n = 135
+    # 138540 steady uptrend ~40000 -> 44000, today gap-up to 50000 (+13.6% above yesterday close!)
+    hist_a = [40000.0 + i * 30.0 for i in range(n - 1)] + [44000.0]
+    # 449450 slightly stronger (~+8% stronger score, < 15% hysteresis!)
+    hist_b = [40000.0 + i * 32.0 for i in range(n - 1)] + [44300.0]
+    hist_kofr = [100000.0 * (1.0001 ** i) for i in range(n)]
+    hist_map = {"138540": hist_a, "449450": hist_b, "423160": hist_kofr}
+    live = {"138540": 50000.0, "449450": 44500.0, "423160": 101350.0}
+    cur_now = [datetime(2027, 1, 4, 10, 30, tzinfo=KST)]
+
+    broker = _SimpleKRBroker()
+    cfg = KREtfConfig(
+        universe={"138540": "TIGER 현대차그룹+펀더멘털", "449450": "PLUS K방산"},
+        strategy_mode="r8",
+        quant_play_enabled=True,
+        quant_er_weight=0.20,
+        quant_hysteresis_ratio=1.15,
+        quant_overheat_21d_pct=45.0,
+        quant_vol_scaled_stops=True,
+        quant_beat_safe_hurdle=True,
+        r8_ma_close_based=True,
+        r8_ma_exit_buf_pct=1.0,
+        r8_ma_entry_buf_pct=0.5,
+        state_path=str(tmp_path / "kr_v21.json"),
+        dry_run=False,
+        daily_cache_seconds=0,
+    )
+    trader = KREtfMomentumTrader(
+        broker=broker,
+        config=cfg,
+        daily_closes_fn=lambda s: list(hist_map[s]),
+        quote_fn=lambda s: live[s],
+        now_fn=lambda: cur_now[0],
+    )
+    trader.active_symbol = "138540"
+    trader.r8_close_peak = 50000.0
+    trader.held_dates = ["2027-01-04"]
+
+    # 1) Day-1 tick MUST hold (does NOT false-trigger close trailing stop against pre-entry 44000!)
+    r1 = trader.tick()
+    assert r1["action"] == "hold"
+    assert trader.get_status()["rules"]["quant_play_enabled"] is True
+    assert trader.get_status()["rules"]["r8_overheat_21d_pct"] == 45.0
+
+    # 2) Day-2 intraday wick slightly below MA50 (-0.2% intraday, completed close still > MA50) -> MUST hold!
+    ma50_a = sum(hist_a[-50:]) / 50.0
+    cur_now[0] = datetime(2027, 1, 5, 10, 30, tzinfo=KST)
+    broker.positions["138540"] = Position(symbol="138540", quantity=10, avg_price=round(ma50_a * 1.01, 0))
+    trader.r8_close_peak = round(ma50_a * 1.01, 0)
+    live["138540"] = round(ma50_a * 0.998, 0)
+    r2 = trader.tick()
+    assert r2["action"] == "hold"
+
+    # 3) Completed daily close genuinely breaks below MA50 * 0.99 (-1.5%) -> exits via R8_MA50_BREAK!
+    hist_map["138540"][-1] = round(ma50_a * 0.985, 0)
+    live["138540"] = hist_map["138540"][-1]
+    r3 = trader.tick()
+    assert r3["action"] == "sell"
+    assert "R8_MA50_BREAK" in trader.trade_log[0]["reason"]
+
+
 

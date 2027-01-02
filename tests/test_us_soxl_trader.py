@@ -1218,3 +1218,858 @@ def test_us_r8_retired_universe_position_rotates_out_and_timeout_fill_race_keeps
 
 
 
+
+
+def test_h1_r8_hybrid_bull_ride_and_bear_r8_rotation(tmp_path):
+    """H1+R8 hybrid: rotates into R8 TOP1 in bear/chop, switches to 3x Bull in H1 uptrend, rides trend without early TP, exits on MA10<MA20."""
+    # Start in downtrend for SOXX (last < MA60), while CIBR is strong uptrend
+    soxx_hist = [150.0 - i * 0.25 for i in range(70)]
+    cibr_hist = [90.0 + i * 0.45 for i in range(70)]
+    xle_hist = [70.0 - i * 0.1 for i in range(70)]
+    prices = {"SOXL": 40.0, "CIBR": cibr_hist[-1], "XLE": xle_hist[-1], "SGOV": 100.0}
+    cur_now = [datetime(2026, 12, 30, 10, 0, tzinfo=ET)]
+
+    def daily_fn(sym):
+        if sym == "SOXX":
+            return list(soxx_hist)
+        if sym == "CIBR":
+            return list(cibr_hist)
+        if sym == "XLE":
+            return list(xle_hist)
+        return [100.0] * 70
+
+    broker = USPaperBroker(
+        initial_cash_usd=1200.0,
+        fee_rate=0.0,
+        state_path=str(tmp_path / "h1r8_paper.json"),
+        quote_fn=lambda s: USQuote(symbol=s, price=prices[s], bid=prices[s] - 0.01, ask=prices[s] + 0.01, session=USMarketSession.REGULAR, source="kis_us:NAS"),
+        now_fn=lambda: cur_now[0],
+    )
+    cfg = USSoxlConfig(
+        strategy_mode="h1_r8_hybrid",
+        bull_symbol="SOXL",
+        bear_symbol="SOXS",
+        regime_symbol="SOXX",
+        rotation_universe=["CIBR", "XLE"],
+        safe_symbol="SGOV",
+        h1_fast_ma_period=10,
+        h1_mid_ma_period=20,
+        h1_slow_ma_period=60,
+        h1_hard_sl_pct=12.0,
+        state_path=str(tmp_path / "h1r8_state.json"),
+        dry_run=True,
+        regime_refresh_seconds=0,
+    )
+    trader = USSoxlSoxsTrader(broker=broker, config=cfg, daily_closes_fn=daily_fn, now_fn=lambda: cur_now[0])
+
+    # 1) SOXX in bear -> enters R8 TOP1 (CIBR)
+    r1 = trader.tick()
+    assert r1["action"] == "buy"
+    assert r1["symbol"] == "CIBR"
+
+    # 2) SOXX flips to strong H1 Bull (MA10 > MA20 & rc >= MA20 & rc >= MA60) -> switches out of CIBR
+    soxx_hist[:] = [100.0 + i * 0.5 for i in range(70)]
+    trader._rotation_daily_cache.clear()
+    r2 = trader.tick()
+    assert r2["action"] == "sell"
+    assert r2["symbol"] == "CIBR"
+    assert "H1_BULL_SWITCH" in trader.trade_log[0]["reason"]
+
+    # 3) Next tick flat in H1 Bull -> enters SOXL 100%
+    r3 = trader.tick()
+    assert r3["action"] == "buy"
+    assert r3["symbol"] == "SOXL"
+
+    # 4) SOXL rallies +25% -> must HOLD (no early +4% TP!)
+    prices["SOXL"] = 50.0
+    r4 = trader.tick()
+    assert r4["action"] == "hold_h1"
+    assert r4["return_pct"] == pytest.approx(25.0)
+
+    # 5) SOXX dead-crosses (MA10 < MA20) -> exits SOXL via H1_TREND_EXIT
+    soxx_hist[-10:] = [110.0] * 10
+    trader._rotation_daily_cache.clear()
+    r5 = trader.tick()
+    assert r5["action"] == "sell"
+    assert r5["symbol"] == "SOXL"
+    assert "H1_TREND_EXIT" in trader.trade_log[0]["reason"]
+
+
+def test_h1_r8_hybrid_after_market_sl_only_guard(tmp_path):
+    """After-market SL-only mode blocks new entries and normal exits, only executing Hard SL."""
+    soxx_hist = [100.0 + i * 0.5 for i in range(70)]
+    prices = {"SOXL": 40.0, "CIBR": 120.0, "SGOV": 100.0}
+    cur_now = [datetime(2026, 12, 30, 17, 0, tzinfo=ET)]  # 17:00 ET = AFTER_MARKET
+
+    broker = USPaperBroker(
+        initial_cash_usd=1200.0,
+        fee_rate=0.0,
+        state_path=str(tmp_path / "am_paper.json"),
+        quote_fn=lambda s: USQuote(symbol=s, price=prices[s], bid=prices[s] - 0.01, ask=prices[s] + 0.01, session=USMarketSession.AFTER_MARKET),
+        now_fn=lambda: cur_now[0],
+    )
+    cfg = USSoxlConfig(
+        strategy_mode="h1_r8_hybrid",
+        bull_symbol="SOXL",
+        regime_symbol="SOXX",
+        rotation_universe=["CIBR"],
+        safe_symbol="SGOV",
+        h1_hard_sl_pct=12.0,
+        allow_after_market=True,
+        after_market_sl_only=True,
+        state_path=str(tmp_path / "am_state.json"),
+        dry_run=True,
+        regime_refresh_seconds=0,
+    )
+    trader = USSoxlSoxsTrader(broker=broker, config=cfg, daily_closes_fn=lambda _: list(soxx_hist), now_fn=lambda: cur_now[0])
+
+    # 1) Flat in AFTER_MARKET -> must NOT buy
+    r1 = trader.tick()
+    assert r1["action"] == "hold_after_market"
+    assert broker.get_positions() == {}
+
+    # 2) Enter SOXL during REGULAR session
+    cur_now[0] = datetime(2026, 12, 30, 10, 30, tzinfo=ET)
+    r2 = trader.tick()
+    assert r2["action"] == "buy"
+    assert r2["symbol"] == "SOXL"
+
+    # 3) Back in AFTER_MARKET at -5% -> holds
+    cur_now[0] = datetime(2026, 12, 30, 17, 30, tzinfo=ET)
+    prices["SOXL"] = 38.0
+    r3 = trader.tick()
+    assert r3["action"] == "hold_after_market"
+
+    # 4) Drops to -12.5% in AFTER_MARKET -> triggers AFTER_MARKET_HARD_SL
+    prices["SOXL"] = 35.0
+    r4 = trader.tick()
+    assert r4["action"] == "sell"
+    assert "AFTER_MARKET_HARD_SL" in trader.trade_log[0]["reason"]
+
+
+def test_h1_r8_cold_start_legacy_bear_exit_and_fractional_dust_no_infinite_loop(tmp_path):
+    """Cold-start LABD (active_symbol=None) is detected & exited; 5.85 fractional Toss position leaves 0.85 dust without looping."""
+    from stockbot.models import AccountState, Position
+
+    xbi_hist = [150.0 - i * 0.3 for i in range(70)]  # BEAR -> R8
+    qqqm_hist = [200.0 + i * 0.8 for i in range(70)]  # Strong R8 TOP1
+    cur_now = [datetime(2026, 12, 31, 10, 0, tzinfo=ET)]
+    pos_store = {"LABD": Position(symbol="LABD", quantity=5.85, avg_price=6.60)}
+    cash_box = [1200.0]
+    orders = []
+
+    class FractionalTossSimBroker:
+        is_toss_broker = True
+
+        def get_account(self):
+            mv = sum(p.quantity * 6.65 for p in pos_store.values())
+            return AccountState(cash=cash_box[0], equity=cash_box[0] + mv, currency="USD")
+
+        def get_positions(self):
+            return dict(pos_store)
+
+        def get_quote(self, sym):
+            px_map = {"LABD": 6.65, "QQQM": qqqm_hist[-1], "XBI": xbi_hist[-1], "BIL": 91.4}
+            px = px_map[sym]
+            return USQuote(symbol=sym, price=px, bid=px - 0.01, ask=px + 0.01, session=USMarketSession.REGULAR, source="toss:orderbook")
+
+        def place_order(self, order):
+            qty_int = int(order.quantity)
+            if qty_int <= 0:
+                order.status = OrderStatus.REJECTED
+                order.error = "Quantity must be >= 1 whole share"
+                return order
+            orders.append((order.side.value, order.symbol, qty_int))
+            order.order_id = f"TOSS-{len(orders)}"
+            order.filled_price = order.limit_price
+            # Simulate pending order on Toss OpenAPI
+            order.status = OrderStatus.PENDING
+            return order
+
+    cfg = USSoxlConfig(
+        strategy_mode="h1_r8_hybrid",
+        bull_symbol="LABU",
+        bear_symbol="LABD",
+        regime_symbol="XBI",
+        rotation_universe=["QQQM"],
+        safe_symbol="BIL",
+        max_capital_usd=1800.0,
+        state_path=str(tmp_path / "frac_state.json"),
+        dry_run=False,
+        regime_refresh_seconds=0,
+    )
+    trader = USSoxlSoxsTrader(
+        broker=FractionalTossSimBroker(),
+        config=cfg,
+        daily_closes_fn=lambda s: list(xbi_hist if s == "XBI" else qqqm_hist),
+        now_fn=lambda: cur_now[0],
+    )
+    # Cold start: active_symbol is None, yet LABD (bear_symbol) has 5.85 shares on broker
+    assert trader.active_symbol is None
+
+    # Tick 1: detects LABD via _managed_symbols() and submits whole-share sell of 5 shares
+    r1 = trader.tick()
+    assert r1["action"] == "sell_pending"
+    assert r1["symbol"] == "LABD"
+    assert r1["quantity"] == 5
+
+    # Simulate 5 whole shares filled on Toss, leaving 0.85 fractional dust!
+    pos_store["LABD"] = Position(symbol="LABD", quantity=0.85, avg_price=6.60)
+    cash_box[0] += 5 * 6.63
+
+    # Tick 2: reconciles pending sell with 0.85 (<1.0) remaining -> MUST NOT try to sell 0 shares of LABD; rotates cleanly into QQQM!
+    cur_now[0] = cur_now[0] + timedelta(seconds=60)
+    r2 = trader.tick()
+    assert r2["action"] == "buy_pending"
+    assert r2["symbol"] == "QQQM"
+    assert trader.active_symbol is None  # until pending buy fills
+
+
+def test_h1_uses_completed_daily_closes_and_holds_until_dead_cross(tmp_path):
+    """Pure H1 ignores intraday regime dip when MA10 > MA20 (no premature whipsaw exit before dead cross or -12% SL)."""
+    soxx_hist = [150.0] * 40 + [135.0] * 15 + [144.0] * 9 + [139.5]
+    cibr_hist = [100.0 + i * 0.4 for i in range(65)]
+    prices = {"SOXL": 35.4, "SOXX": 137.5, "CIBR": cibr_hist[-1], "SGOV": 100.4}
+    cur_now = [datetime(2026, 12, 31, 10, 0, tzinfo=ET)]
+
+    broker = USPaperBroker(
+        initial_cash_usd=700.0,
+        fee_rate=0.0,
+        state_path=str(tmp_path / "nml_paper.json"),
+        quote_fn=lambda s: USQuote(symbol=s, price=prices[s], bid=prices[s] - 0.01, ask=prices[s] + 0.01, session=USMarketSession.REGULAR),
+        now_fn=lambda: cur_now[0],
+    )
+    from stockbot.models import Position
+
+    broker._positions["SOXL"] = Position(symbol="SOXL", quantity=13, avg_price=37.05)
+
+    cfg = USSoxlConfig(
+        strategy_mode="h1_r8_hybrid",
+        bull_symbol="SOXL",
+        bear_symbol="SOXS",
+        regime_symbol="SOXX",
+        rotation_universe=["CIBR"],
+        safe_symbol="SGOV",
+        state_path=str(tmp_path / "nml_state.json"),
+        dry_run=True,
+        regime_refresh_seconds=0,
+    )
+    trader = USSoxlSoxsTrader(broker=broker, config=cfg, daily_closes_fn=lambda s: list(soxx_hist if s == "SOXX" else cibr_hist), now_fn=lambda: cur_now[0])
+    import time as _time
+
+    # 1) Yesterday's completed close is used (ignores live quote)
+    trader._rotation_daily_cache["SOXX"] = (_time.time() + 9999, list(soxx_hist), "2026-12-30")
+    trader.cfg.regime_refresh_seconds = 9999
+
+    h1_eval = trader._evaluate_h1_regime(today_et="2026-12-31")
+    assert h1_eval["close"] == pytest.approx(139.5)  # Completed daily close, not intraday 137.5
+    assert h1_eval["ma_fast"] > h1_eval["ma_mid"]
+
+    # 2) If Yahoo includes today's unclosed intraday bar (last_dt == today_et), strip it cleanly
+    trader._rotation_daily_cache["SOXX"] = (_time.time() + 9999, list(soxx_hist) + [120.0], "2026-12-31")
+    h1_eval2 = trader._evaluate_h1_regime(today_et="2026-12-31")
+    assert h1_eval2["close"] == pytest.approx(139.5)
+
+    r1 = trader.tick()
+    assert r1["action"] == "hold_h1"
+
+
+def test_toss_quote_integrates_orderbook_bid_ask_and_exchange_map():
+    from stockbot.broker.kis_us import SYMBOL_EXCHANGE_MAP
+    from stockbot.broker.tossinvest import TossInvestBroker
+
+    assert SYMBOL_EXCHANGE_MAP["XLP"] == ("AMEX", "AMS", "BAA")
+    assert SYMBOL_EXCHANGE_MAP["USD"] == ("AMEX", "AMS", "BAA")
+
+    class _OrderbookClient:
+        market = "US"
+
+        def get(self, path, account=False):
+            if path.startswith("/api/v1/prices"):
+                return {"result": [{"symbol": "SOXL", "lastPrice": "35.40", "currency": "USD"}]}
+            if path.startswith("/api/v1/orderbook"):
+                return {
+                    "result": {
+                        "currency": "USD",
+                        "asks": [{"price": "35.50", "volume": "100"}, {"price": "35.55", "volume": "200"}],
+                        "bids": [{"price": "35.30", "volume": "150"}, {"price": "35.25", "volume": "300"}],
+                    }
+                }
+            return {}
+
+    broker = TossInvestBroker.__new__(TossInvestBroker)
+    broker._client = _OrderbookClient()
+    broker._quote_fn = None
+
+    q = broker.get_toss_quote("soxl")
+    assert q.symbol == "SOXL"
+    assert q.bid == pytest.approx(35.30)
+    assert q.ask == pytest.approx(35.50)
+    assert q.spread_pct > 0.50  # Spread guard now sees real 0.56% spread instead of 0.0%!
+    assert q.source == "toss:orderbook"
+
+
+def test_v2_oil_hysteresis_persistence_pre_spike_floor_and_1y_range(tmp_path):
+    """WTI $81/$79 stateful hysteresis persists across restarts, blocks <$68 cheap-oil false alarms, and forces 1y Yahoo range."""
+    prices = {"SOXL": 35.0, "SOXX": 140.0, "SGOV": 100.0}
+    cur_now = [datetime(2026, 12, 31, 10, 0, tzinfo=ET)]
+    state_file = str(tmp_path / "oil_state.json")
+
+    broker = USPaperBroker(
+        initial_cash_usd=1500.0,
+        fee_rate=0.0,
+        state_path=str(tmp_path / "oil_paper.json"),
+        quote_fn=lambda s: USQuote(symbol=s, price=prices[s], session=USMarketSession.REGULAR),
+        now_fn=lambda: cur_now[0],
+    )
+
+    # 1) Default range automatically upgrades to "1y" when oil_filter or quant_play is enabled
+    cfg_default = USSoxlConfig(
+        strategy_mode="h1_r8_hybrid",
+        oil_filter_enabled=True,
+        quant_play_enabled=True,
+        state_path=state_file,
+        dry_run=True,
+    )
+    t_range = USSoxlSoxsTrader(broker=broker, config=cfg_default, now_fn=lambda: cur_now[0])
+    assert t_range._default_daily_range == "1y"
+
+    # 2) Cheap oil rebound ($44 -> $54, +22% ROC20, < $68 floor) MUST stay Stage 1 (100% scale, no false alarm!)
+    wti_series = [44.0] * 50 + [54.0] * 15
+    cfg = USSoxlConfig(
+        strategy_mode="h1_r8_hybrid",
+        oil_filter_enabled=True,
+        state_path=state_file,
+        regime_refresh_seconds=0,
+        dry_run=True,
+    )
+    trader = USSoxlSoxsTrader(broker=broker, config=cfg, daily_closes_fn=lambda _: list(wti_series), now_fn=lambda: cur_now[0])
+    s1 = trader._evaluate_oil_regime(today_et="2026-12-31")
+    assert s1["oil_high_regime"] is False
+    assert s1["stage"] == 1
+    assert s1["exposure_scale"] == pytest.approx(1.0)
+
+    # 3) Pre-$80 inflation-zone spike ($62 -> $75, +21% ROC20, >= $68 floor) -> Stage 2 (85% scale)
+    wti_series[:] = [62.0] * 50 + [75.0] * 5
+    s2 = trader._evaluate_oil_regime(today_et="2026-12-31")
+    assert s2["oil_high_regime"] is False
+    assert s2["stage"] == 2
+    assert s2["exposure_scale"] == pytest.approx(0.85)
+
+    # 4) 2026-12-31 single-day bounce to $80.87 with 3d SMA = $78.72 (< $81.0 enter) -> stays LOW_OIL Stage 1!
+    wti_series[:] = [88.0] * 45 + [80.0] * 17 + [79.0, 76.3, 80.87]
+    s_nye = trader._evaluate_oil_regime(today_et="2026-12-31")
+    assert s_nye["oil_high_regime"] is False
+    assert s_nye["stage"] == 1
+
+    # 5) Structural oil shock (60MA < 20MA < 3d SMA = $84.0 >= $81.0) -> Stage 4 (50% scale) & persisted to state.json
+    wti_series[:] = [72.0] * 40 + [80.0] * 17 + [84.0, 84.0, 84.0]
+    s4 = trader._evaluate_oil_regime(today_et="2026-12-31")
+    assert s4["oil_high_regime"] is True
+    assert s4["stage"] == 4
+    assert s4["exposure_scale"] == pytest.approx(0.50)
+    trader._save_state()
+
+    # 6) Restart trader when WTI cools slightly to $79.8 (between $79 exit and $81 enter):
+    #    Persisted oil_high_regime=True MUST hold, and cooling trend (3MA < 20MA) shifts to Stage 3 (75% scale)
+    wti_series[:] = [75.0] * 40 + [83.0] * 17 + [79.8, 79.8, 79.8]
+    restarted = USSoxlSoxsTrader(broker=broker, config=cfg, daily_closes_fn=lambda _: list(wti_series), now_fn=lambda: cur_now[0])
+    assert restarted.oil_high_regime is True
+    s3 = restarted._evaluate_oil_regime(today_et="2026-12-31")
+    assert s3["oil_high_regime"] is True
+    assert s3["stage"] == 3
+    assert s3["exposure_scale"] == pytest.approx(0.75)
+
+    # 7) WTI 3d SMA drops to $78.5 (<= $79.0 exit) -> exits HIGH_OIL back to Stage 1 (100%)
+    wti_series[:] = [83.0] * 40 + [80.0] * 17 + [78.5, 78.5, 78.5]
+    s_exit = restarted._evaluate_oil_regime(today_et="2026-12-31")
+    assert s_exit["oil_high_regime"] is False
+    assert s_exit["stage"] == 1
+    assert s_exit["exposure_scale"] == pytest.approx(1.0)
+
+
+def test_v2_h1_entry_scales_to_50pct_in_oil_shock_without_mid_hold_whipsaw(tmp_path):
+    """In Stage 4 High-Oil Shock, H1 entry scales budget to 50% (leaving 50% USD cash) and holds without mid-trade resizing."""
+    xlv_bull = [140.0 + i * 0.4 for i in range(75)]
+    wti_shock = [70.0] * 45 + [80.0] * 15 + [86.0] * 10
+    prices = {"CURE": 100.0, "XLV": xlv_bull[-1], "QQQM": 250.0, "BIL": 91.0}
+    cur_now = [datetime(2026, 12, 29, 10, 30, tzinfo=ET)]
+
+    broker = USPaperBroker(
+        initial_cash_usd=1500.0,
+        fee_rate=0.0,
+        state_path=str(tmp_path / "cure_paper.json"),
+        quote_fn=lambda s: USQuote(symbol=s, price=prices[s], bid=prices[s] - 0.02, ask=prices[s] + 0.02, session=USMarketSession.REGULAR),
+        now_fn=lambda: cur_now[0],
+    )
+    cfg = USSoxlConfig(
+        strategy_mode="h1_r8_hybrid",
+        bull_symbol="CURE",
+        bear_symbol="LABD",
+        regime_symbol="XLV",
+        rotation_universe=["QQQM"],
+        safe_symbol="BIL",
+        max_capital_usd=1500.0,
+        oil_filter_enabled=True,
+        state_path=str(tmp_path / "cure_state.json"),
+        dry_run=True,
+        regime_refresh_seconds=0,
+    )
+    hist_map = {"XLV": xlv_bull, "CL=F": wti_shock, "QQQM": [200.0 + i * 0.5 for i in range(75)]}
+    trader = USSoxlSoxsTrader(broker=broker, config=cfg, daily_closes_fn=lambda s: list(hist_map[s]), now_fn=lambda: cur_now[0])
+
+    # Entry in Stage 4 (50% of $1,500 = $750 -> 7 shares @ $100, leaving $800 USD cash reserve!)
+    r1 = trader.tick()
+    assert r1["action"] == "buy"
+    assert r1["symbol"] == "CURE"
+    assert r1["quantity"] == 7
+    assert broker.get_account().cash == pytest.approx(800.0)
+    assert "STAGE4_HIGH_OIL_SHOCK 비중 50%" in trader.trade_log[0]["reason"]
+
+    # Next day WTI drops to $72 (Stage 1) while XLV stays in H1 uptrend -> holds existing 7 shares without whipsaw trade
+    cur_now[0] = cur_now[0] + timedelta(days=1)
+    hist_map["CL=F"] = [72.0] * 70
+    r2 = trader.tick()
+    assert r2["action"] == "hold_h1"
+    assert broker.get_positions()["CURE"].quantity == 7
+
+
+def test_v2_quant_play_negative_beta_clamp_oil_hedge_and_gated_extra_universe(tmp_path):
+    """Verifies negative Beta_60d clamping (GLDM), oil-hedge exemption (XLE), high-beta Stage 4 filter (SMH), and gated USMV."""
+    n = 140
+    # Oscillating SPY (+1.5% / -1.2%)
+    spy = [100.0]
+    wti = [72.0]
+    gldm = [50.0]   # Negative beta to SPY (rises when SPY drops), positive steady return
+    smh = [200.0]   # High beta (~2.2x) to SPY
+    xle = [60.0]    # High oil correlation (+0.85) + steady uptrend
+    usmv = [90.0]   # Low-vol extra universe ETF (only gated in when High-Oil!)
+    sgov = [100.0]
+    soxx_bear = [180.0 - i * 0.3 for i in range(n)]
+
+    for i in range(1, n):
+        spy_r = 0.014 if (i % 2 == 0) else -0.012
+        oil_r = (0.018 if (i % 3 != 0) else -0.006) if i >= 95 else 0.001
+        spy.append(spy[-1] * (1.0 + spy_r))
+        wti.append(wti[-1] * (1.0 + oil_r))
+        # GLDM moves opposite to SPY (negative beta < -0.3) with net upward drift
+        gldm.append(gldm[-1] * (1.0 - 0.5 * spy_r + 0.0022))
+        # SMH moves 2.2x SPY (Beta_60d > 2.0 > 1.15) with net upward drift
+        smh.append(smh[-1] * (1.0 + 2.2 * spy_r + 0.0015))
+        # XLE moves strongly with WTI oil (OilCorr_60d > +0.50) and high beta
+        xle.append(xle[-1] * (1.0 + 1.3 * spy_r + 0.7 * oil_r + 0.0005))
+        usmv.append(usmv[-1] * (1.0 + 0.3 * spy_r + 0.0016))
+        sgov.append(sgov[-1] * 1.00015)
+
+    # Ensure WTI ends in Stage 4 High-Oil Shock (> $85, 20MA > 60MA, 3MA > 20MA)
+    hist_map = {
+        "SPY": spy,
+        "CL=F": wti,
+        "GLDM": gldm,
+        "SMH": smh,
+        "XLE": xle,
+        "USMV": usmv,
+        "SGOV": sgov,
+        "SOXX": soxx_bear,
+    }
+    cur_now = [datetime(2026, 12, 31, 11, 0, tzinfo=ET)]
+    broker = USPaperBroker(
+        initial_cash_usd=1500.0,
+        fee_rate=0.0,
+        state_path=str(tmp_path / "qp_paper.json"),
+        quote_fn=lambda s: USQuote(symbol=s, price=hist_map[s][-1], bid=hist_map[s][-1] - 0.01, ask=hist_map[s][-1] + 0.01, session=USMarketSession.REGULAR),
+        now_fn=lambda: cur_now[0],
+    )
+    cfg = USSoxlConfig(
+        strategy_mode="h1_r8_hybrid",
+        bull_symbol="SOXL",
+        bear_symbol="SOXS",
+        regime_symbol="SOXX",
+        rotation_universe=["SMH", "XLE", "GLDM"],
+        oil_high_extra_universe=["USMV"],
+        safe_symbol="SGOV",
+        oil_filter_enabled=True,
+        quant_play_enabled=True,
+        state_path=str(tmp_path / "qp_state.json"),
+        dry_run=True,
+        regime_refresh_seconds=0,
+    )
+    trader = USSoxlSoxsTrader(broker=broker, config=cfg, daily_closes_fn=lambda s: list(hist_map[s]), now_fn=lambda: cur_now[0])
+
+    # A) In Stage 4 High-Oil Shock:
+    oil_snap = trader._evaluate_oil_regime(today_et="2026-12-31")
+    assert oil_snap["oil_high_regime"] is True
+    assert oil_snap["stage"] == 4
+    ranks_hi = trader.score_us_1x_r8(today_et="2026-12-31", oil_snap=oil_snap)
+    by_sym = {r["symbol"]: r for r in ranks_hi}
+
+    # 1. USMV is dynamically gated INTO active rankings during High-Oil
+    assert "USMV" in by_sym and by_sym["USMV"]["eligible"] is True
+    # 2. GLDM has negative Beta_60d (< 0), yet clamped beta keeps its score strictly POSITIVE (no sign-inversion bug!)
+    assert by_sym["GLDM"]["beta_60d"] < 0.0
+    assert by_sym["GLDM"]["score"] > 0.0
+    assert by_sym["GLDM"]["eligible"] is True
+    # 3. SMH has Beta_60d > 1.15 and low oil correlation -> gated OUT in Stage 4
+    assert by_sym["SMH"]["beta_60d"] > 1.15
+    assert by_sym["SMH"]["eligible"] is False
+    assert "고유가 고베타 제한" in by_sym["SMH"]["reason"]
+    # 4. XLE also has Beta_60d > 1.15, BUT positive oil_corr_60d >= 0.15 -> exempted as inflation hedge!
+    assert by_sym["XLE"]["oil_corr_60d"] >= 0.15
+    assert by_sym["XLE"]["eligible"] is True
+
+    # B) If USMV is held when oil cools back below $79 (LOW_OIL), it is NOT mistaken for a legacy bear symbol
+    from stockbot.models import Position
+
+    broker._positions["USMV"] = Position(symbol="USMV", quantity=14, avg_price=usmv[-1])
+    hist_map["CL=F"] = [65.0] * n
+    r_hold = trader.tick()
+    # Day 1 of holding USMV after Low-Oil return (< 5 held days and > MA50): holds smoothly without legacy-exit panic
+    assert r_hold["action"] == "hold"
+    assert r_hold["symbol"] == "USMV"
+    # After >= 5 held days in Low-Oil, rotates cleanly back into base high-alpha universe
+    trader.held_dates = ["2026-12-23", "2026-12-24", "2026-12-28", "2026-12-29", "2026-12-31"]
+    r_ret = trader.tick()
+    assert r_ret["action"] == "sell"
+    assert "R8_OIL_LOW_RETURN" in trader.trade_log[0]["reason"]
+
+
+def test_v2_oil_outage_fallback_and_15pct_rebalance_hysteresis(tmp_path):
+    """CL=F fetch error falls back safely without blocking trades; 15% hysteresis prevents marginal 10-day churn."""
+    n = 140
+    spy = [100.0 + i * 0.2 for i in range(n)]
+    uso = [70.0 + i * 0.15 for i in range(n)]
+    a_etf = [100.0 * (1.0020 ** i) for i in range(n)]
+    b_etf = [100.0 * (1.0021 ** i) for i in range(n)]  # Only ~5% higher score than A (< 15% hysteresis!)
+    sgov = [100.0 * (1.0001 ** i) for i in range(n)]
+    soxx_bear = [160.0 - i * 0.2 for i in range(n)]
+
+    hist_map = {"SPY": spy, "USO": uso, "CIBR": a_etf, "GLDM": b_etf, "SGOV": sgov, "SOXX": soxx_bear}
+
+    def flaky_daily(sym: str):
+        if sym == "CL=F":
+            raise RuntimeError("Yahoo CL=F timeout")
+        return list(hist_map[sym])
+
+    cur_now = [datetime(2026, 12, 31, 11, 0, tzinfo=ET)]
+    broker = USPaperBroker(
+        initial_cash_usd=200.0,
+        fee_rate=0.0,
+        state_path=str(tmp_path / "fb_paper.json"),
+        quote_fn=lambda s: USQuote(symbol=s, price=hist_map[s][-1], bid=hist_map[s][-1] - 0.01, ask=hist_map[s][-1] + 0.01, session=USMarketSession.REGULAR),
+        now_fn=lambda: cur_now[0],
+    )
+    from stockbot.models import Position
+
+    broker._positions["CIBR"] = Position(symbol="CIBR", quantity=10, avg_price=a_etf[-10])
+    cfg = USSoxlConfig(
+        strategy_mode="h1_r8_hybrid",
+        bull_symbol="SOXL",
+        regime_symbol="SOXX",
+        rotation_universe=["CIBR", "GLDM"],
+        safe_symbol="SGOV",
+        oil_filter_enabled=True,
+        quant_play_enabled=True,
+        quant_hysteresis_ratio=1.15,
+        state_path=str(tmp_path / "fb_state.json"),
+        dry_run=True,
+        regime_refresh_seconds=0,
+    )
+    trader = USSoxlSoxsTrader(broker=broker, config=cfg, daily_closes_fn=flaky_daily, now_fn=lambda: cur_now[0])
+    trader.active_symbol = "CIBR"
+    trader.held_dates = [f"2026-12-{d:02d}" for d in range(15, 26)]  # 11 held days (>= 10 rebalance days)
+
+    # Even though GLDM is slightly #1, score advantage < 15% AND CL=F timed out -> holds CIBR safely without crashing!
+    res = trader.tick()
+    assert res["action"] == "hold"
+    assert res["symbol"] == "CIBR"
+    status = trader.get_status()
+    assert status["oil_regime"]["source"] == "persisted_state_fallback"
+
+    # When GLDM surges to > 15% higher score, 10-day rotation executes cleanly
+    hist_map["GLDM"] = [100.0 * (1.0032 ** i) for i in range(n)]
+    res2 = trader.tick()
+    assert res2["action"] == "sell"
+    assert "R8_ROTATE_OUT" in trader.trade_log[0]["reason"]
+
+
+def test_toss_env_files_retain_primary_symbols_and_zero_symbol_overlap(monkeypatch, tmp_path):
+    """Verifies .env.us.toss_soxl and .env.us.toss_labu preserve SOXL/CURE primary symbols, exchange map, and 0 symbol overlap."""
+    from stockbot.broker.kis_us import SYMBOL_EXCHANGE_MAP
+    from stockbot.us_soxl_server import load_us_env
+
+    assert SYMBOL_EXCHANGE_MAP["PPH"] == ("NASD", "NAS", "BAQ")
+    assert SYMBOL_EXCHANGE_MAP["USMV"] == ("AMEX", "AMS", "BAA")
+    assert SYMBOL_EXCHANGE_MAP["SPLV"] == ("AMEX", "AMS", "BAA")
+    assert SYMBOL_EXCHANGE_MAP["SCHD"] == ("AMEX", "AMS", "BAA")
+
+    def _load_cfg(env_file: str) -> USSoxlConfig:
+        for k in list(__import__("os").environ.keys()):
+            if k.startswith("US_"):
+                monkeypatch.delenv(k, raising=False)
+        load_us_env(env_file)
+        return USSoxlConfig.from_env()
+
+    cfg1 = _load_cfg(".env.us.toss_soxl")
+    cfg2 = _load_cfg(".env.us.toss_labu")
+
+    # Primary symbols & configured universes (Bot 1: SOXL + AI Infra/Power; Bot 2: Option C CURE + AI SW/Medical AI)
+    assert cfg1.bull_symbol == "SOXL" and cfg1.regime_symbol == "SOXX"
+    assert cfg2.bull_symbol == "CURE" and cfg2.regime_symbol == "XLV"
+    assert cfg1.rotation_universe == ["SMH", "CIBR", "URA", "XLE", "GLDM"]
+    assert cfg2.rotation_universe == ["AIQ", "SKYY", "WCLD", "IBB", "HTEC"]
+    assert (cfg1.h1_fast_ma_period, cfg1.h1_mid_ma_period, cfg1.h1_slow_ma_period) == (10, 20, 60)
+    assert (cfg2.h1_fast_ma_period, cfg2.h1_mid_ma_period, cfg2.h1_slow_ma_period) == (20, 60, 120)
+    assert cfg1.h1_nml_exit is False and cfg2.h1_nml_exit is True
+    assert cfg1.r8_ma_close_based is True and cfg2.r8_ma_close_based is True
+    assert cfg1.max_capital_usd == 1500.0 and cfg2.max_capital_usd == 1500.0
+
+    # V2 mechanism enabled on both Toss bots
+    assert cfg1.oil_filter_enabled is True and cfg1.quant_play_enabled is True
+    assert cfg2.oil_filter_enabled is True and cfg2.quant_play_enabled is True
+    assert cfg1.oil_high_extra_universe == ["USMV"]
+    assert cfg2.oil_high_extra_universe == ["PPH", "XLP"]
+
+    # Every configured symbol is registered in SYMBOL_EXCHANGE_MAP and strictly disjoint across Bot 1 & Bot 2
+    b = USPaperBroker(initial_cash_usd=1500.0, state_path=str(tmp_path / "p.json"), quote_fn=lambda s: USQuote(symbol=s, price=10.0))
+    t1 = USSoxlSoxsTrader(broker=b, config=replace_state(cfg1, str(tmp_path / "s1.json")))
+    t2 = USSoxlSoxsTrader(broker=b, config=replace_state(cfg2, str(tmp_path / "s2.json")))
+    m1 = set(t1._managed_symbols())
+    m2 = set(t2._managed_symbols())
+    assert m1.isdisjoint(m2), f"Overlap detected between Toss Bot 1 & Bot 2: {m1 & m2}"
+    for sym in (m1 | m2 | {cfg1.regime_symbol, cfg2.regime_symbol}):
+        assert sym in SYMBOL_EXCHANGE_MAP, f"Missing exchange mapping for {sym}"
+
+
+def replace_state(cfg: USSoxlConfig, state_path: str) -> USSoxlConfig:
+    from dataclasses import replace
+
+    return replace(cfg, state_path=state_path)
+
+
+def test_v21_day1_close_trail_guard_ma50_close_buffer_and_oil_state_persist(tmp_path):
+    """V2.1 fixes: Day-1 gap-up never triggers false trailing stop on yesterday's close; MA50 close+buffer blocks intraday whipsaw; oil flip saves state."""
+    from stockbot.models import Position
+
+    n = 140
+    # Steady uptrend ETF (~$100 -> $112), yesterday close = $112.0, today gap-up open = $126.0 (+12.5%!)
+    etf_hist = [100.0 + i * 0.086 for i in range(n - 1)] + [112.0]
+    sgov_hist = [100.0 * (1.0001 ** i) for i in range(n)]
+    spy_hist = [100.0 + i * 0.1 for i in range(n)]
+    wti_hist = [72.0] * 40 + [80.0] * 15 + [85.0] * (n - 55)  # Stage 4 HIGH_OIL
+    soxx_bear = [160.0 - i * 0.2 for i in range(n)]
+
+    live_px = {"CIBR": 126.0, "SGOV": 101.4}
+    hist_map = {"CIBR": etf_hist, "SGOV": sgov_hist, "SPY": spy_hist, "CL=F": wti_hist, "SOXX": soxx_bear}
+    cur_now = [datetime(2026, 12, 31, 10, 0, tzinfo=ET)]
+    state_file = str(tmp_path / "v21_state.json")
+
+    broker = USPaperBroker(
+        initial_cash_usd=200.0,
+        fee_rate=0.0,
+        state_path=str(tmp_path / "v21_paper.json"),
+        quote_fn=lambda s: USQuote(symbol=s, price=live_px[s], bid=live_px[s] - 0.01, ask=live_px[s] + 0.01, session=USMarketSession.REGULAR),
+        now_fn=lambda: cur_now[0],
+    )
+    broker._positions["CIBR"] = Position(symbol="CIBR", quantity=10, avg_price=126.0)
+
+    cfg = USSoxlConfig(
+        strategy_mode="h1_r8_hybrid",
+        bull_symbol="SOXL",
+        regime_symbol="SOXX",
+        rotation_universe=["CIBR"],
+        safe_symbol="SGOV",
+        oil_filter_enabled=True,
+        quant_play_enabled=True,
+        r8_ma_close_based=True,
+        r8_ma_exit_buf_pct=1.0,
+        r8_ma_entry_buf_pct=0.5,
+        state_path=state_file,
+        dry_run=True,
+        regime_refresh_seconds=0,
+    )
+    trader = USSoxlSoxsTrader(broker=broker, config=cfg, daily_closes_fn=lambda s: list(hist_map[s]), now_fn=lambda: cur_now[0])
+    # Simulate Day-1 holding right after gap-up fill @ $126.0 (yesterday close = $112.0 = -11.1% below $126!)
+    trader.active_symbol = "CIBR"
+    trader.r8_close_peak = 126.0
+    trader.held_dates = ["2026-12-31"]
+
+    # 1) Day-1 tick MUST hold (NOT trigger false R8_TRAILING_STOP against pre-entry $112 close!)
+    r1 = trader.tick()
+    assert r1["action"] == "hold"
+    assert r1["symbol"] == "CIBR"
+
+    # 2) Oil flip to HIGH was persisted immediately to disk even via get_status() / _evaluate_oil_regime()
+    with open(state_file, "r", encoding="utf-8") as f:
+        saved = json.load(f)
+    assert saved["oil_high_regime"] is True
+    assert trader.get_status()["rules"]["rotation_overheat_21d_pct"] == 45.0
+    assert trader.get_status()["rules"]["r8_ma_close_based"] is True
+
+    # 3) Day-2 intraday wick slightly below MA50 (-0.2% intraday, completed close still > MA50) -> MUST hold (no IBB -$9.48 whipsaw!)
+    ma50_approx = sum(etf_hist[-50:]) / 50.0
+    cur_now[0] = datetime(2027, 1, 4, 10, 30, tzinfo=ET)
+    live_px["CIBR"] = round(ma50_approx * 0.998, 2)  # -0.2% intraday dip below MA50
+    broker._positions["CIBR"] = Position(symbol="CIBR", quantity=10, avg_price=round(ma50_approx * 1.01, 2))
+    trader.r8_close_peak = round(ma50_approx * 1.01, 2)
+    r2 = trader.tick()
+    assert r2["action"] == "hold"
+
+    # 4) When completed daily close genuinely breaks below MA50 * 0.99 (-1.5%) -> exits cleanly!
+    hist_map["CIBR"][-1] = round(ma50_approx * 0.985, 2)
+    live_px["CIBR"] = hist_map["CIBR"][-1]
+    r3 = trader.tick()
+    assert r3["action"] == "sell"
+    assert "R8_MA50_BREAK" in trader.trade_log[0]["reason"]
+
+
+def test_v21_h1_nml_exit_guard_and_option_c_exchange_map(tmp_path):
+    """Option C slow-MA H1_NML_EXIT exits CURE when XLV breaks below MA60 & MA120 before MA20<MA60 dead cross; Option C tickers mapped."""
+    from stockbot.broker.kis_us import SYMBOL_EXCHANGE_MAP
+    from stockbot.models import Position
+
+    for sym in ("AIQ", "SKYY", "WCLD", "IBB", "PPH"):
+        assert SYMBOL_EXCHANGE_MAP[sym] == ("NASD", "NAS", "BAQ")
+    for sym in ("HTEC", "CURE", "XLV", "XLP", "BIL"):
+        assert SYMBOL_EXCHANGE_MAP[sym] == ("AMEX", "AMS", "BAA")
+
+    # Build XLV series where MA20 > MA60 (not dead-crossed yet), but last close < MA60*0.995 and < MA120!
+    # 100 bars rising 100 -> 130, then 19 bars at 140, then sudden drop last bar = 110
+    xlv_hist = [100.0 + i * 0.3 for i in range(100)] + [140.0] * 19 + [110.0]
+    ma20 = sum(xlv_hist[-20:]) / 20.0
+    ma60 = sum(xlv_hist[-60:]) / 60.0
+    ma120 = sum(xlv_hist[-120:]) / 120.0
+    assert ma20 > ma60  # No dead cross yet
+    assert xlv_hist[-1] < ma60 * 0.995 and xlv_hist[-1] < ma120
+
+    cur_now = datetime(2027, 1, 4, 10, 30, tzinfo=ET)
+    live_px = {"CURE": 150.0, "BIL": 91.5}
+
+    def _make_trader(nml_on: bool, tag: str) -> USSoxlSoxsTrader:
+        broker = USPaperBroker(
+            initial_cash_usd=200.0,
+            fee_rate=0.0,
+            state_path=str(tmp_path / f"{tag}_paper.json"),
+            quote_fn=lambda s: USQuote(symbol=s, price=live_px[s], bid=live_px[s] - 0.01, ask=live_px[s] + 0.01, session=USMarketSession.REGULAR),
+            now_fn=lambda: cur_now,
+        )
+        broker._positions["CURE"] = Position(symbol="CURE", quantity=10, avg_price=152.0)
+        cfg = USSoxlConfig(
+            strategy_mode="h1_r8_hybrid",
+            bull_symbol="CURE",
+            regime_symbol="XLV",
+            h1_fast_ma_period=20,
+            h1_mid_ma_period=60,
+            h1_slow_ma_period=120,
+            h1_hard_sl_pct=12.0,
+            h1_nml_exit=nml_on,
+            rotation_universe=["AIQ", "SKYY", "WCLD", "IBB", "HTEC"],
+            safe_symbol="BIL",
+            oil_filter_enabled=False,
+            state_path=str(tmp_path / f"{tag}_state.json"),
+            dry_run=True,
+            regime_refresh_seconds=0,
+        )
+        tr = USSoxlSoxsTrader(broker=broker, config=cfg, daily_closes_fn=lambda s: list(xlv_hist), now_fn=lambda: cur_now)
+        tr.active_symbol = "CURE"
+        return tr
+
+    # 1) Legacy (h1_nml_exit=False): holds CURE while MA20 > MA60
+    t_off = _make_trader(False, "nml_off")
+    r_off = t_off.tick()
+    assert r_off["action"] == "hold_h1"
+
+    # 2) Option C (h1_nml_exit=True): exits CURE promptly via H1_NML_EXIT
+    t_on = _make_trader(True, "nml_on")
+    r_on = t_on.tick()
+    assert r_on["action"] == "sell"
+    assert "H1_NML_EXIT" in t_on.trade_log[0]["reason"]
+    assert t_on.get_status()["rules"]["h1_nml_exit"] is True
+
+
+def test_peer_rebalance_drift_alert_cooldown_and_shared_live_equity(tmp_path):
+    """Peer rebalance monitor alerts once when drift >= +/-10%p, respects 24h cooldown, and isolates live shared-account equity."""
+    from types import SimpleNamespace
+    from stockbot.models import Position
+
+    sent_msgs: list[str] = []
+    peer_state = {"bot_equity_usd": 1500.0}
+    cur_now = datetime(2027, 1, 2, 12, 0, tzinfo=ET)  # weekend CLOSED session -> monitor still runs!
+
+    # 1) Dry-run paper mode: Bot 1 = $1,650 vs Bot 2 = $1,500 -> 52.4% (+2.4%p < 10%p) -> NO alert
+    broker = USPaperBroker(
+        initial_cash_usd=1650.0,
+        state_path=str(tmp_path / "rebal_paper.json"),
+        quote_fn=lambda s: USQuote(symbol=s, price=50.0, session=USMarketSession.CLOSED),
+        now_fn=lambda: cur_now,
+    )
+    cfg = USSoxlConfig(
+        strategy_mode="h1_r8_hybrid",
+        bull_symbol="SOXL",
+        regime_symbol="SOXX",
+        rotation_universe=["SMH", "CIBR"],
+        safe_symbol="SGOV",
+        max_capital_usd=1500.0,
+        peer_rebal_url="http://127.0.0.1:8505/api/status",
+        peer_rebal_label="CURE+AI(8505)",
+        peer_rebal_target_pct=50.0,
+        peer_rebal_drift_pct=10.0,
+        peer_rebal_cooldown_hours=24.0,
+        state_path=str(tmp_path / "rebal_state.json"),
+        dry_run=True,
+    )
+    trader = USSoxlSoxsTrader(
+        broker=broker,
+        config=cfg,
+        now_fn=lambda: cur_now,
+        peer_status_fn=lambda url: dict(peer_state),
+    )
+    trader._notify = lambda text: sent_msgs.append(text)  # type: ignore[method-assign]
+
+    snap1 = trader.check_peer_rebalance(force=True)
+    assert snap1 is not None and snap1["needs_rebalance"] is False
+    assert len(sent_msgs) == 0
+
+    # 2) Bot 1 surges to $2,500 vs Bot 2 $1,500 -> 62.5% (+12.5%p >= 10%p) -> sends 1 Telegram alert!
+    broker._cash = 2500.0
+    snap2 = trader.check_peer_rebalance(force=True)
+    assert snap2 is not None and snap2["needs_rebalance"] is True
+    assert snap2["suggested_self_capital_usd"] == 2000.0
+    assert snap2["suggested_peer_capital_usd"] == 2000.0
+    assert len(sent_msgs) == 1
+    assert "리밸런싱 알림" in sent_msgs[0]
+    assert "$2,000" in sent_msgs[0]
+
+    # 3) Immediate re-check within 24h cooldown MUST NOT spam duplicate alert
+    snap3 = trader.check_peer_rebalance(force=True)
+    assert snap3 is not None and snap3["needs_rebalance"] is True
+    assert len(sent_msgs) == 1
+
+    # 4) Live shared-account mode (dry_run=False): isolates own bot_equity_usd via max_capital + realized + managed_unrl
+    class _SharedLiveBroker:
+        def get_account(self):
+            return SimpleNamespace(cash=1000.0, equity=4200.0)  # Combined Toss account ($4,200)
+
+        def get_positions(self):
+            return {
+                "SOXL": Position(symbol="SOXL", quantity=10, avg_price=100.0, current_price=125.0),  # Bot 1 managed (+$250)
+                "CURE": Position(symbol="CURE", quantity=10, avg_price=150.0, current_price=180.0),  # Bot 2 managed (ignored!)
+            }
+
+        def get_quote(self, sym):
+            return USQuote(symbol=sym, price=125.0 if sym == "SOXL" else 180.0)
+
+    cfg_live = USSoxlConfig(
+        strategy_mode="h1_r8_hybrid",
+        bull_symbol="SOXL",
+        regime_symbol="SOXX",
+        rotation_universe=["SMH", "CIBR"],
+        safe_symbol="SGOV",
+        max_capital_usd=1500.0,
+        state_path=str(tmp_path / "rebal_live_state.json"),
+        dry_run=False,
+    )
+    t_live = USSoxlSoxsTrader(broker=_SharedLiveBroker(), config=cfg_live, now_fn=lambda: cur_now)
+    t_live.realized_pnl_usd = 400.0
+    st_live = t_live.get_status()
+    # Own bot equity = $1,500 + $400 realized + $250 unrealized (SOXL only) = $2,150 (NOT $4,200!)
+    assert st_live["bot_equity_usd"] == 2150.0

@@ -122,6 +122,15 @@ class KREtfConfig:
     r8_overheat_21d_pct: float = 35.0
     r8_hard_sl_pct: float = 8.0
     r8_trailing_stop_pct: float = 10.0
+    r8_ma_close_based: bool = False
+    r8_ma_exit_buf_pct: float = 0.0
+    r8_ma_entry_buf_pct: float = 0.0
+    quant_play_enabled: bool = False
+    quant_er_weight: float = 0.20
+    quant_hysteresis_ratio: float = 1.15
+    quant_overheat_21d_pct: float = 45.0
+    quant_vol_scaled_stops: bool = True
+    quant_beat_safe_hurdle: bool = True
     momentum_days: int = 5
     fast_ma_days: int = 5
     slow_ma_days: int = 20
@@ -179,6 +188,15 @@ class KREtfConfig:
             r8_overheat_21d_pct=float(os.getenv("KR_ETF_R8_OVERHEAT_21D_PCT", "35.0")),
             r8_hard_sl_pct=float(os.getenv("KR_ETF_R8_HARD_SL_PCT", "8.0")),
             r8_trailing_stop_pct=float(os.getenv("KR_ETF_R8_TRAILING_STOP_PCT", "10.0")),
+            r8_ma_close_based=_bool("KR_ETF_R8_MA_CLOSE_BASED", False),
+            r8_ma_exit_buf_pct=float(os.getenv("KR_ETF_R8_MA_EXIT_BUF_PCT", "0.0") or "0.0"),
+            r8_ma_entry_buf_pct=float(os.getenv("KR_ETF_R8_MA_ENTRY_BUF_PCT", "0.0") or "0.0"),
+            quant_play_enabled=_bool("KR_ETF_QUANT_PLAY_ENABLED", False),
+            quant_er_weight=float(os.getenv("KR_ETF_QUANT_ER_WEIGHT", "0.20") or "0.20"),
+            quant_hysteresis_ratio=float(os.getenv("KR_ETF_QUANT_HYSTERESIS_RATIO", "1.15") or "1.15"),
+            quant_overheat_21d_pct=float(os.getenv("KR_ETF_QUANT_OVERHEAT_21D_PCT", "45.0") or "45.0"),
+            quant_vol_scaled_stops=_bool("KR_ETF_QUANT_VOL_SCALED_STOPS", True),
+            quant_beat_safe_hurdle=_bool("KR_ETF_QUANT_BEAT_SAFE_HURDLE", True),
             momentum_days=int(os.getenv("KR_ETF_MOM_DAYS", "5")),
             fast_ma_days=int(os.getenv("KR_ETF_FAST_MA", "5")),
             slow_ma_days=int(os.getenv("KR_ETF_SLOW_MA", "20")),
@@ -227,6 +245,7 @@ class KREtfMomentumTrader:
         # Persisted state
         self.active_symbol: Optional[str] = None
         self.peak_price: float = 0.0
+        self.r8_close_peak: float = 0.0
         self.entry_date: Optional[str] = None
         self.held_dates: List[str] = []
         self.pending_order: Optional[Dict[str, Any]] = None
@@ -252,6 +271,7 @@ class KREtfMomentumTrader:
                 data = json.load(f)
             self.active_symbol = data.get("active_symbol")
             self.peak_price = float(data.get("peak_price", 0.0))
+            self.r8_close_peak = float(data.get("r8_close_peak", self.peak_price) or 0.0)
             self.entry_date = data.get("entry_date")
             self.held_dates = list(data.get("held_dates", []))
             self.pending_order = data.get("pending_order")
@@ -268,6 +288,7 @@ class KREtfMomentumTrader:
         payload = {
             "active_symbol": self.active_symbol,
             "peak_price": round(self.peak_price, 2),
+            "r8_close_peak": round(self.r8_close_peak, 2),
             "entry_date": self.entry_date,
             "held_dates": self.held_dates[-30:],
             "pending_order": self.pending_order,
@@ -355,7 +376,10 @@ class KREtfMomentumTrader:
         if not force and cached and (now_ts - cached[0]) < self.cfg.daily_cache_seconds:
             return cached[1], cached[2]
         if self._uses_default_daily:
-            range_str = "6mo" if self.cfg.strategy_mode == "r8" else "3mo"
+            if self.cfg.quant_play_enabled:
+                range_str = "1y"
+            else:
+                range_str = "6mo" if self.cfg.strategy_mode == "r8" else "3mo"
             pairs = fetch_kr_etf_daily_closes_with_dates(symbol, range_str=range_str)
             closes = [c for _, c in pairs]
             last_dt = pairs[-1][0] if pairs else None
@@ -418,11 +442,42 @@ class KREtfMomentumTrader:
         self.last_rankings = [asdict(s) for s in scores]
         return scores
 
+    def _r8_vol_stop_multiplier(self, vol20_pct: float) -> float:
+        if not (self.cfg.quant_play_enabled and self.cfg.quant_vol_scaled_stops):
+            return 1.0
+        v = (vol20_pct / 100.0) if vol20_pct > 0 else 0.22
+        return max(1.0, min(1.8, v / 0.22))
+
+    def _compute_safe_hurdle_pct(self, force_daily: bool, ref_today: str) -> float:
+        if not (self.cfg.quant_play_enabled and self.cfg.quant_beat_safe_hurdle and self.cfg.safe_symbol):
+            return 0.0
+        try:
+            shist, slast = self._get_daily_closes_and_last_date(self.cfg.safe_symbol, force=force_daily)
+            spx = self._get_live_price(self.cfg.safe_symbol)
+            if spx <= 0 and shist:
+                spx = float(shist[-1])
+            if spx <= 0 or not shist:
+                return 0.0
+            sser = (list(shist[:-1]) + [spx]) if (slast is None or slast == ref_today) else (list(shist) + [spx])
+            if len(sser) < 64:
+                return 0.0
+            sr21 = ((spx / sser[-22]) - 1.0) * 100.0
+            sr63 = ((spx / sser[-64]) - 1.0) * 100.0
+            if len(sser) >= 127:
+                sr126 = ((spx / sser[-127]) - 1.0) * 100.0
+                return max(0.0, 0.45 * sr21 + 0.35 * sr63 + 0.20 * sr126)
+            return max(0.0, 0.50 * sr21 + 0.50 * sr63)
+        except Exception:
+            return 0.0
+
     def score_universe_r8(self, force_daily: bool = False, today_str: Optional[str] = None) -> List[Dict[str, Any]]:
-        """Score KR 8 sector ETFs using US-R8 vol-adjusted 1m+3m momentum & 50MA filter."""
+        """Score KR 8 sector ETFs using R8 / V2.1 Smart R8+ vol-adjusted multi-factor momentum & 50MA filter."""
         rankings: List[Dict[str, Any]] = []
         ref_today = today_str or self._now_fn().astimezone(_KST).strftime("%Y-%m-%d")
         ma_n = max(10, int(self.cfg.r8_ma_days))
+        quant_on = bool(self.cfg.quant_play_enabled)
+        eff_overheat = self.cfg.quant_overheat_21d_pct if quant_on else self.cfg.r8_overheat_21d_pct
+        safe_hurdle = self._compute_safe_hurdle_pct(force_daily=force_daily, ref_today=ref_today)
         for sym, name in self.cfg.universe.items():
             try:
                 hist, last_dt = self._get_daily_closes_and_last_date(sym, force=force_daily)
@@ -430,37 +485,68 @@ class KREtfMomentumTrader:
                 if live_px <= 0:
                     continue
                 if last_dt is None or last_dt == ref_today:
+                    completed = list(hist[:-1]) if (last_dt == ref_today and len(hist) >= 2) else list(hist)
                     series = list(hist[:-1]) + [live_px]
                 else:
+                    completed = list(hist)
                     series = list(hist) + [live_px]
                 if len(series) < max(ma_n, 64):
                     continue
                 ma_val = sum(series[-ma_n:]) / ma_n
+                completed_close = float(completed[-1]) if completed else live_px
+                completed_ma = (sum(completed[-ma_n:]) / ma_n) if len(completed) >= ma_n else ma_val
                 r21 = ((live_px / series[-22]) - 1.0) * 100.0
                 r63 = ((live_px / series[-64]) - 1.0) * 100.0
-                blend_mom = 0.5 * r21 + 0.5 * r63
+                r126: Optional[float] = None
+                if quant_on and len(series) >= 127:
+                    r126 = ((live_px / series[-127]) - 1.0) * 100.0
+                    blend_mom = 0.45 * r21 + 0.35 * r63 + 0.20 * r126
+                else:
+                    blend_mom = 0.5 * r21 + 0.5 * r63
                 drets = [(series[j] / series[j - 1]) - 1.0 for j in range(len(series) - 20, len(series))]
                 mean_r = sum(drets) / len(drets)
                 var_r = sum((x - mean_r) ** 2 for x in drets) / max(1, len(drets) - 1)
                 vol20 = max(0.08, math.sqrt(var_r) * math.sqrt(252.0))
                 score = (blend_mom / 100.0) / vol20
 
+                er20 = 0.5
+                if quant_on and len(series) >= 21:
+                    net_chg = abs(series[-1] - series[-21])
+                    path_chg = sum(abs(series[j] - series[j - 1]) for j in range(len(series) - 20, len(series)))
+                    er20 = (net_chg / path_chg) if path_chg > 1e-12 else 0.0
+                    if blend_mom > 0 and self.cfg.quant_er_weight > 0:
+                        w = max(0.0, min(0.5, float(self.cfg.quant_er_weight)))
+                        score *= (1.0 - w) + w * (2.0 * er20)
+
+                ma_floor = (
+                    ma_val * (1.0 - max(0.0, float(self.cfg.r8_ma_exit_buf_pct)) / 100.0)
+                    if sym == self.active_symbol
+                    else ma_val * (1.0 + max(0.0, float(self.cfg.r8_ma_entry_buf_pct)) / 100.0)
+                )
                 reasons: List[str] = []
-                if live_px < ma_val:
-                    reasons.append(f"{ma_n}MA 이탈({live_px:,.0f}<{ma_val:,.0f})")
-                if blend_mom <= 0:
-                    reasons.append(f"복합모멘텀 음수({blend_mom:+.1f}%)")
-                if self.cfg.r8_overheat_21d_pct > 0 and r21 >= self.cfg.r8_overheat_21d_pct:
-                    reasons.append(f"단기과열(21d {r21:+.1f}%>={self.cfg.r8_overheat_21d_pct:.0f}%)")
+                if live_px < ma_floor:
+                    reasons.append(f"{ma_n}MA 이탈({live_px:,.0f}<{ma_floor:,.0f})")
+                if blend_mom <= safe_hurdle:
+                    if safe_hurdle > 0:
+                        reasons.append(f"KOFR허들 미달({blend_mom:+.1f}%<={safe_hurdle:+.1f}%)")
+                    else:
+                        reasons.append(f"복합모멘텀 음수({blend_mom:+.1f}%)")
+                if eff_overheat > 0 and r21 >= eff_overheat:
+                    reasons.append(f"단기과열(21d {r21:+.1f}%>={eff_overheat:.0f}%)")
                 eligible = len(reasons) == 0
                 rankings.append({
                     "symbol": sym,
                     "name": name,
                     "price": round(live_px, 2),
+                    "completed_close": round(completed_close, 2),
                     "ma50": round(ma_val, 2),
+                    "completed_ma50": round(completed_ma, 2),
                     "ret21_pct": round(r21, 2),
                     "ret63_pct": round(r63, 2),
+                    "ret126_pct": round(r126, 2) if r126 is not None else None,
                     "blend_mom_pct": round(blend_mom, 2),
+                    "safe_hurdle_pct": round(safe_hurdle, 2),
+                    "er20": round(er20, 3),
                     "vol20_pct": round(vol20 * 100.0, 1),
                     "score": round(score, 4),
                     "eligible": eligible,
@@ -558,6 +644,7 @@ class KREtfMomentumTrader:
             if not held_etfs:
                 self.active_symbol = None
                 self.peak_price = 0.0
+                self.r8_close_peak = 0.0
                 self.entry_date = None
                 self.held_dates = []
             else:
@@ -567,6 +654,7 @@ class KREtfMomentumTrader:
                     self.active_symbol = cur_sym
                     live_px = self._get_live_price(cur_sym)
                     self.peak_price = max(pos.avg_price, live_px) if live_px > 0 else pos.avg_price
+                    self.r8_close_peak = self.peak_price
                     self.entry_date = today_str
                     self.held_dates = [today_str]
                 elif today_str not in self.held_dates:
@@ -730,41 +818,79 @@ class KREtfMomentumTrader:
                 self.peak_price = px
             dd_from_peak = ((px / self.peak_price) - 1.0) * 100.0 if self.peak_price > 0 else 0.0
             ret_pct = ((px - pos.avg_price) / pos.avg_price * 100.0) if pos.avg_price > 0 else 0.0
+            v_mult = self._r8_vol_stop_multiplier(float(sc.get("vol20_pct", 0.0)) if sc else 0.0)
+            eff_hard_sl = self.cfg.r8_hard_sl_pct * v_mult
+            eff_trail_sl = self.cfg.r8_trailing_stop_pct * v_mult
 
-            # 1a. Hard Stop-Loss (-8.0%)
-            if self.cfg.r8_hard_sl_pct > 0 and ret_pct <= -self.cfg.r8_hard_sl_pct:
+            # 1a. Hard Stop-Loss (intraday protection, vol-scaled when Smart R8+ enabled)
+            if eff_hard_sl > 0 and ret_pct <= -eff_hard_sl:
                 res = self._execute_sell(
                     sym, pos, px,
-                    f"R8_HARD_SL (평단 {pos.avg_price:,.0f}원 대비 {ret_pct:+.2f}% <= -{self.cfg.r8_hard_sl_pct:.1f}%)",
+                    f"R8_HARD_SL (평단 {pos.avg_price:,.0f}원 대비 {ret_pct:+.2f}% <= -{eff_hard_sl:.1f}%)",
                     urgent=True,
                     cooldown_today=today_str,
                 )
                 self._save_state()
                 return res
 
-            # 1b. Trailing Stop (-10.0% from peak)
-            if self.cfg.r8_trailing_stop_pct > 0 and dd_from_peak <= -self.cfg.r8_trailing_stop_pct:
-                res = self._execute_sell(
-                    sym, pos, px,
-                    f"R8_TRAILING_STOP (고점 {self.peak_price:,.0f}원 대비 {dd_from_peak:+.2f}% <= -{self.cfg.r8_trailing_stop_pct:.1f}%)",
-                    urgent=True,
-                    cooldown_today=today_str,
-                )
-                self._save_state()
-                return res
+            # 1b. Trailing Stop (close-based with Day-1 guard when Smart R8+ vol_scaled_stops active)
+            completed_close = float(sc["completed_close"]) if (sc and sc.get("completed_close")) else 0.0
+            if eff_trail_sl > 0:
+                if self.cfg.quant_play_enabled and self.cfg.quant_vol_scaled_stops:
+                    if len(self.held_dates) >= 2 and completed_close > 0:
+                        if self.r8_close_peak <= 0:
+                            self.r8_close_peak = max(pos.avg_price, completed_close)
+                        elif completed_close > self.r8_close_peak:
+                            self.r8_close_peak = completed_close
+                        close_dd = ((completed_close / self.r8_close_peak) - 1.0) * 100.0 if self.r8_close_peak > 0 else 0.0
+                        if close_dd <= -eff_trail_sl:
+                            res = self._execute_sell(
+                                sym, pos, px,
+                                f"R8_TRAILING_STOP (종가고점 {self.r8_close_peak:,.0f}원 대비 {close_dd:+.2f}% <= -{eff_trail_sl:.1f}%)",
+                                urgent=True,
+                                cooldown_today=today_str,
+                            )
+                            self._save_state()
+                            return res
+                elif dd_from_peak <= -eff_trail_sl:
+                    res = self._execute_sell(
+                        sym, pos, px,
+                        f"R8_TRAILING_STOP (고점 {self.peak_price:,.0f}원 대비 {dd_from_peak:+.2f}% <= -{eff_trail_sl:.1f}%)",
+                        urgent=True,
+                        cooldown_today=today_str,
+                    )
+                    self._save_state()
+                    return res
 
-            # 1c. 50MA trend break
-            if sc is not None and px < float(sc["ma50"]):
-                res = self._execute_sell(
-                    sym, pos, px,
-                    f"R8_MA{self.cfg.r8_ma_days}_BREAK (현재가 {px:,.0f}원 < {self.cfg.r8_ma_days}MA {sc['ma50']:,.0f}원)",
-                    urgent=False,
-                    cooldown_today=today_str,
-                )
-                self._save_state()
-                return res
+            # 1c. 50MA trend break (close-based + buffer when r8_ma_close_based enabled; legacy intraday otherwise)
+            if sc is not None:
+                exit_buf = max(0.0, float(self.cfg.r8_ma_exit_buf_pct))
+                if self.cfg.r8_ma_close_based:
+                    if len(self.held_dates) >= 2 and completed_close > 0:
+                        ma_ref = float(sc.get("completed_ma50") or sc["ma50"])
+                        ma_trig = ma_ref * (1.0 - exit_buf / 100.0)
+                        if completed_close < ma_trig:
+                            res = self._execute_sell(
+                                sym, pos, px,
+                                f"R8_MA{self.cfg.r8_ma_days}_BREAK (종가 {completed_close:,.0f}원 < {self.cfg.r8_ma_days}MA {ma_ref:,.0f}원 -{exit_buf:.1f}%)",
+                                urgent=False,
+                                cooldown_today=today_str,
+                            )
+                            self._save_state()
+                            return res
+                else:
+                    ma_trig = float(sc["ma50"]) * (1.0 - exit_buf / 100.0)
+                    if px < ma_trig:
+                        res = self._execute_sell(
+                            sym, pos, px,
+                            f"R8_MA{self.cfg.r8_ma_days}_BREAK (현재가 {px:,.0f}원 < {self.cfg.r8_ma_days}MA {sc['ma50']:,.0f}원)",
+                            urgent=False,
+                            cooldown_today=today_str,
+                        )
+                        self._save_state()
+                        return res
 
-            # 1d. 10-trading-day periodic rotation
+            # 1d. 10-trading-day periodic rotation (with 15% hysteresis when Smart R8+ enabled)
             if len(self.held_dates) >= self.cfg.r8_rebalance_days:
                 if top1 is None:
                     res = self._execute_sell(
@@ -775,14 +901,16 @@ class KREtfMomentumTrader:
                     self._save_state()
                     return res
                 if top1["symbol"] != sym:
-                    cur_sc = float(sc["score"]) if sc else 0.0
-                    res = self._execute_sell(
-                        sym, pos, px,
-                        f"R8_ROTATE_OUT ({len(self.held_dates)}거래일 보유 -> 새 1등 {top1['name']} score={top1['score']:.2f} vs {self._symbol_name(sym)} {cur_sc:.2f})",
-                        urgent=False,
-                    )
-                    self._save_state()
-                    return res
+                    cur_sc = float(sc["score"]) if (sc and sc.get("eligible")) else -999.0
+                    hyst = max(1.0, float(self.cfg.quant_hysteresis_ratio)) if self.cfg.quant_play_enabled else 1.0
+                    if cur_sc <= 0.0 or float(top1["score"]) >= cur_sc * hyst:
+                        res = self._execute_sell(
+                            sym, pos, px,
+                            f"R8_ROTATE_OUT ({len(self.held_dates)}거래일 보유 -> 새 1등 {top1['name']} score={top1['score']:.2f} vs {self._symbol_name(sym)} {cur_sc:.2f})",
+                            urgent=False,
+                        )
+                        self._save_state()
+                        return res
 
             name = self._symbol_name(sym)
             ma_txt = f", MA{self.cfg.r8_ma_days} {sc['ma50']:,.0f}원" if sc else ""
@@ -888,6 +1016,7 @@ class KREtfMomentumTrader:
             fill_px = float(po.get("price", 0.0))
         self.active_symbol = sym
         self.peak_price = max(fill_px, self._get_live_price(sym))
+        self.r8_close_peak = fill_px
         self.entry_date = today_str
         self.held_dates = [today_str]
         self._update_trade_log_on_fill(order_id, "buy", fill_px)
@@ -915,6 +1044,7 @@ class KREtfMomentumTrader:
         if cur_qty <= 0:
             self.active_symbol = None
             self.peak_price = 0.0
+            self.r8_close_peak = 0.0
             self.entry_date = None
             self.held_dates = []
         if po.get("cooldown_today"):
@@ -1044,6 +1174,7 @@ class KREtfMomentumTrader:
         if self.cfg.dry_run:
             self.active_symbol = symbol
             self.peak_price = price
+            self.r8_close_peak = price
             self.entry_date = today_str
             self.held_dates = [today_str]
             self._record_trade(symbol, "buy", qty, price, f"[DRY-RUN] {reason}", "DRY-BUY")
@@ -1057,6 +1188,7 @@ class KREtfMomentumTrader:
             fill_px = result.filled_price or price
             self.active_symbol = symbol
             self.peak_price = fill_px
+            self.r8_close_peak = fill_px
             self.entry_date = today_str
             self.held_dates = [today_str]
             self._record_trade(symbol, "buy", result.quantity, fill_px, reason, result.order_id or "")
@@ -1207,9 +1339,19 @@ class KREtfMomentumTrader:
                         "safe_symbol": self.cfg.safe_symbol or None,
                         "r8_ma_days": self.cfg.r8_ma_days,
                         "r8_rebalance_days": self.cfg.r8_rebalance_days,
-                        "r8_overheat_21d_pct": self.cfg.r8_overheat_21d_pct,
+                        "r8_overheat_21d_pct": (
+                            self.cfg.quant_overheat_21d_pct if self.cfg.quant_play_enabled else self.cfg.r8_overheat_21d_pct
+                        ),
                         "r8_hard_sl_pct": self.cfg.r8_hard_sl_pct,
                         "r8_trailing_stop_pct": self.cfg.r8_trailing_stop_pct,
+                        "r8_ma_close_based": self.cfg.r8_ma_close_based,
+                        "r8_ma_exit_buf_pct": self.cfg.r8_ma_exit_buf_pct,
+                        "r8_ma_entry_buf_pct": self.cfg.r8_ma_entry_buf_pct,
+                        "quant_play_enabled": self.cfg.quant_play_enabled,
+                        "quant_er_weight": self.cfg.quant_er_weight if self.cfg.quant_play_enabled else None,
+                        "quant_hysteresis_ratio": self.cfg.quant_hysteresis_ratio if self.cfg.quant_play_enabled else None,
+                        "quant_vol_scaled_stops": self.cfg.quant_vol_scaled_stops if self.cfg.quant_play_enabled else None,
+                        "quant_beat_safe_hurdle": self.cfg.quant_beat_safe_hurdle if self.cfg.quant_play_enabled else None,
                     }
                     if is_r8
                     else {

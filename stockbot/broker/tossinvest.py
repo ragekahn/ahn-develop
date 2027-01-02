@@ -339,7 +339,7 @@ class TossInvestBroker(Broker):
         return out
 
     def get_toss_quote(self, symbol: str) -> Any:
-        """Fetch live US price directly from Toss OpenAPI ``GET /api/v1/prices``."""
+        """Fetch live US price & bid/ask orderbook from Toss OpenAPI ``/api/v1/prices`` + ``/api/v1/orderbook``."""
         import urllib.parse
         from datetime import datetime
         from zoneinfo import ZoneInfo
@@ -349,20 +349,57 @@ class TossInvestBroker(Broker):
         sym = symbol.strip().upper()
         q = urllib.parse.urlencode({"symbols": sym})
         resp = self._client.get(f"/api/v1/prices?{q}", account=False)
-        rows = _as_rows(resp)
-        for row in rows:
+        px = 0.0
+        for row in _as_rows(resp):
             for key in ("lastPrice", "currentPrice", "price", "closePrice"):
-                px = _to_float(row.get(key))
-                if px > 0:
-                    now_kst = datetime.now(ZoneInfo("Asia/Seoul"))
-                    return USQuote(
-                        symbol=sym,
-                        price=px,
-                        session=detect_us_session(now_kst),
-                        source="toss:prices",
-                        fetched_at=now_kst.isoformat(),
-                    )
-        raise RuntimeError(f"Toss price empty for {sym}")
+                cand = _to_float(row.get(key))
+                if cand > 0:
+                    px = cand
+                    break
+            if px > 0:
+                break
+
+        bid = 0.0
+        ask = 0.0
+        try:
+            ob_q = urllib.parse.urlencode({"symbol": sym})
+            ob_raw = self._client.get(f"/api/v1/orderbook?{ob_q}", account=False)
+            ob = _unwrap_result(ob_raw)
+            if isinstance(ob, dict):
+                bids_raw = ob.get("bids") if isinstance(ob.get("bids"), list) else []
+                asks_raw = ob.get("asks") if isinstance(ob.get("asks"), list) else []
+                bid_vals = [
+                    _to_float(item.get("price"))
+                    for item in bids_raw
+                    if isinstance(item, dict) and _to_float(item.get("price")) > 0
+                ]
+                ask_vals = [
+                    _to_float(item.get("price"))
+                    for item in asks_raw
+                    if isinstance(item, dict) and _to_float(item.get("price")) > 0
+                ]
+                if bid_vals:
+                    bid = max(bid_vals)
+                if ask_vals:
+                    ask = min(ask_vals)
+        except Exception:
+            pass
+
+        now_kst = datetime.now(ZoneInfo("Asia/Seoul"))
+        session = detect_us_session(now_kst)
+        if bid > 0 and ask >= bid and (px <= 0 or session != session.REGULAR):
+            px = (bid + ask) / 2.0
+        if px <= 0:
+            raise RuntimeError(f"Toss price empty for {sym}")
+        return USQuote(
+            symbol=sym,
+            price=round(px, 4),
+            bid=round(bid, 4),
+            ask=round(ask, 4),
+            session=session,
+            source="toss:orderbook" if (bid > 0 and ask >= bid) else "toss:prices",
+            fetched_at=now_kst.isoformat(),
+        )
 
     def get_quote(self, symbol: str) -> Any:
         """Fetch live US quote: primary quote_fn (e.g. KIS bid/ask) -> Toss API -> Yahoo."""

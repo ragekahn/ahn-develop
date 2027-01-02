@@ -59,7 +59,12 @@ class USSoxlRuntime:
         self.poll_seconds = max(10, int(poll_seconds))
         if not bot_label:
             mode = trader.cfg.strategy_mode
-            pair = "R8" if mode == "us_1x_r8" else f"{trader.cfg.bull_symbol}/{trader.cfg.bear_symbol}"
+            if mode == "us_1x_r8":
+                pair = "R8"
+            elif mode == "h1_r8_hybrid":
+                pair = f"{trader.cfg.bull_symbol}+R8"
+            else:
+                pair = f"{trader.cfg.bull_symbol}/{trader.cfg.bear_symbol}"
             tag = "DRY" if trader.cfg.dry_run else "LIVE"
             bot_label = f"{pair}:{tag}"
         self.bot_label = bot_label
@@ -320,7 +325,12 @@ def main() -> None:
     port = int(os.getenv("US_PORT", "8502"))
     poll = int(os.getenv("US_POLL_SECONDS", "60"))
     mode = trader.cfg.strategy_mode
-    pair = "R8" if mode == "us_1x_r8" else f"{trader.cfg.bull_symbol}/{trader.cfg.bear_symbol}"
+    if mode == "us_1x_r8":
+        pair = "R8"
+    elif mode == "h1_r8_hybrid":
+        pair = f"{trader.cfg.bull_symbol}+R8"
+    else:
+        pair = f"{trader.cfg.bull_symbol}/{trader.cfg.bear_symbol}"
     tag = "DRY" if trader.cfg.dry_run else "LIVE"
     runtime = USSoxlRuntime(trader=trader, poll_seconds=poll, bot_label=f"{pair}:{port}:{tag}")
     runtime.start()
